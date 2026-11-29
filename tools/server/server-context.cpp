@@ -35,8 +35,10 @@ static void srv_tt(const char * tag, long long arg = 0) {
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cinttypes>
 #include <exception>
+#include <map>
 #include <memory>
 #include <filesystem>
 #include <random>
@@ -1965,6 +1967,67 @@ private:
                 }
             } else {
                 SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
+            }
+        }
+
+        // Reserve mmproj GPU VRAM headroom before --moe-stream allocates its whole-layer / VRAM-pool
+        // buffers, since mtmd_init_from_file() loads the vision encoder after common_init_from_params().
+        if (has_mmproj && !is_resume && !params_base.moe_stream.empty() && !mmproj_usage.backend_mem_usage.empty()) {
+            constexpr int64_t mmproj_pad = 128LL << 20; // 128 MiB safety pad for CUDA context / graph overhead
+            std::map<std::string, int64_t> mmproj_gpu_need;
+            int64_t max_mmproj_gpu = 0;
+            for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    continue;
+                }
+                const std::string dname = ggml_backend_dev_name(dev);
+                mmproj_gpu_need[dname] += (int64_t) size;
+            }
+            for (auto & [dname, need] : mmproj_gpu_need) {
+                need += mmproj_pad;
+                max_mmproj_gpu = std::max(max_mmproj_gpu, need);
+            }
+            if (max_mmproj_gpu > 0) {
+                if (!params_base.moe_stream_vram_free_dev.empty()) {
+                    std::map<std::string, int64_t> dev_keep;
+                    size_t pos = 0;
+                    const std::string & s = params_base.moe_stream_vram_free_dev;
+                    while (pos <= s.size()) {
+                        const size_t comma = s.find(',', pos);
+                        const std::string item = comma == std::string::npos ? s.substr(pos) : s.substr(pos, comma - pos);
+                        const size_t eq = item.find('=');
+                        if (eq != std::string::npos) {
+                            dev_keep[item.substr(0, eq)] = std::max<int64_t>(0, std::atoll(item.c_str() + eq + 1));
+                        }
+                        if (comma == std::string::npos) {
+                            break;
+                        }
+                        pos = comma + 1;
+                    }
+                    const int64_t base_keep = std::max<int64_t>(0, params_base.moe_stream_vram_free);
+                    for (const auto & [dname, need] : mmproj_gpu_need) {
+                        const auto it = dev_keep.find(dname);
+                        const int64_t prev = it != dev_keep.end() ? it->second : base_keep;
+                        dev_keep[dname] = prev + need;
+                    }
+                    std::string rebuilt;
+                    for (const auto & [dname, val] : dev_keep) {
+                        if (!rebuilt.empty()) {
+                            rebuilt += ',';
+                        }
+                        rebuilt += dname + '=' + std::to_string(val);
+                    }
+                    params_base.moe_stream_vram_free_dev = rebuilt;
+                } else if (params_base.moe_stream_vram_free > 0) {
+                    params_base.moe_stream_vram_free += max_mmproj_gpu;
+                }
+                const int64_t base_margin = params_base.moe_stream_vram_experts_margin > 0
+                    ? params_base.moe_stream_vram_experts_margin
+                    : (512LL << 20);
+                params_base.moe_stream_vram_experts_margin = base_margin + max_mmproj_gpu;
+                params_base.moe_stream_vram_reserve += max_mmproj_gpu;
+                SRV_INF("[mtmd] reserving %.2f MiB VRAM headroom for mmproj in --moe-stream\n",
+                        max_mmproj_gpu / (1024.0 * 1024.0));
             }
         }
 

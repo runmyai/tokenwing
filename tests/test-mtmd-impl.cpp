@@ -70,6 +70,41 @@ MAKE_TEST(test_image_preprocessor_dyn_size) {
     }
 }
 
+MAKE_TEST(test_image_preprocessor_dyn_size_max_tokens_override) {
+    clip_hparams hparams;
+    hparams.patch_size = 16;
+    hparams.n_merge = 2; // align = 32 px (Qwen3-VL)
+    hparams.image_round_half_even = true;
+    hparams.set_limit_image_tokens(8, 4096);
+
+    const clip_image_size src = { 2560, 1440 }; // 3.68 MP (3600 tokens @ 32x32)
+
+    // Default (-1): fits within 4096 tokens, preserves full 2560x1440 (both multiples of 32)
+    const clip_image_size sz_default = mtmd_image_preprocessor_dyn_size::get_target_size(hparams, src, -1);
+    t.assert_equal("default width",  2560, sz_default.width);
+    t.assert_equal("default height", 1440, sz_default.height);
+
+    // detail="low" -> max_tokens_override = 512: downscales cleanly while aligned to 32
+    const clip_image_size sz_low = mtmd_image_preprocessor_dyn_size::get_target_size(hparams, src, 512);
+    t.assert_equal("low align w", 0, sz_low.width % 32);
+    t.assert_equal("low align h", 0, sz_low.height % 32);
+    const int low_tokens = (sz_low.width / 32) * (sz_low.height / 32);
+    t.assert_true("low tokens <= 512", low_tokens > 0 && low_tokens <= 512);
+    t.assert_true("low smaller than default", low_tokens < (sz_default.width / 32) * (sz_default.height / 32));
+
+    // Override higher than model image_max_tokens still clamps to model ceiling (4096)
+    const clip_image_size huge = { 4096, 4096 };
+    const clip_image_size sz_clamped = mtmd_image_preprocessor_dyn_size::get_target_size(hparams, huge, 99999);
+    const int clamped_tokens = (sz_clamped.width / 32) * (sz_clamped.height / 32);
+    t.assert_true("clamped <= 4096", clamped_tokens > 0 && clamped_tokens <= 4096);
+
+    // min_tokens higher than override must not trigger min_pixels > max_pixels
+    hparams.set_limit_image_tokens(1024, 4096);
+    const clip_image_size sz_min_clamped = mtmd_image_preprocessor_dyn_size::get_target_size(hparams, src, 256);
+    const int min_clamped_tokens = (sz_min_clamped.width / 32) * (sz_min_clamped.height / 32);
+    t.assert_true("min-clamped <= 256", min_clamped_tokens > 0 && min_clamped_tokens <= 256);
+}
+
 MAKE_TEST(test_image_preprocessor_lfm2) {
     clip_hparams hparams;
     hparams.patch_size = 16;

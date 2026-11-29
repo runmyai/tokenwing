@@ -6164,6 +6164,8 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_image           */ impl->chat_params.allow_image,
         /* has_inp_audio           */ impl->chat_params.allow_audio,
         /* has_inp_video           */ impl->chat_params.allow_video,
+        /* vision_image_max_tokens */ (impl->mctx && impl->chat_params.allow_image) ? mtmd_get_image_max_tokens(impl->mctx) : -1,
+        /* vision_patch_align      */ (impl->mctx && impl->chat_params.allow_image) ? mtmd_get_image_patch_align(impl->mctx) : -1,
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
@@ -6228,7 +6230,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const json & data,
             const std::vector<raw_buffer> & files,
             task_response_type res_type,
-            const common_chat_session & chat_session) {
+            const common_chat_session & chat_session,
+            const std::vector<int32_t> & file_max_tokens) {
     GGML_ASSERT(type == SERVER_TASK_TYPE_COMPLETION || type == SERVER_TASK_TYPE_INFILL);
 
     auto res = create_response();
@@ -6262,7 +6265,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
-            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, false, file_max_tokens));
         } else {
             // Everything else, including multimodal completions.
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
@@ -6620,6 +6623,8 @@ static json get_res_props(const server_context_meta & meta, const common_params 
             {"video",  meta.has_inp_video},
             {"audio",  meta.has_inp_audio},
         } },
+        { "vision_image_max_tokens",     meta.vision_image_max_tokens },
+        { "vision_patch_align",          meta.vision_patch_align },
         { "media_marker",                get_media_marker() },
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
@@ -6965,6 +6970,7 @@ void server_routes::init_routes() {
     this->post_chat_completions = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<int32_t> file_max_tokens;
         json body = json::parse(req.body);
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
@@ -6972,14 +6978,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &file_max_tokens);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_CHAT,
-            session);
+            session,
+            file_max_tokens);
     };
 
     this->post_chat_completions_tok = [this](const server_http_req & req) {
@@ -7026,6 +7034,7 @@ void server_routes::init_routes() {
     this->post_responses_oai = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<int32_t> file_max_tokens;
         json body = server_chat_convert_responses_to_chatcmpl(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: OpenAI Responses -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -7035,14 +7044,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &file_max_tokens);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_OAI_RESP,
-            session);
+            session,
+            file_max_tokens);
     };
 
     this->post_responses_tok_oai = [this](const server_http_req & req) {
@@ -7084,6 +7095,7 @@ void server_routes::init_routes() {
     this->post_anthropic_messages = [this](const server_http_req & req) {
         auto res = create_response();
         std::vector<raw_buffer> files;
+        std::vector<int32_t> file_max_tokens;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
@@ -7093,14 +7105,16 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &file_max_tokens);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
             body_parsed,
             files,
             TASK_RESPONSE_TYPE_ANTHROPIC,
-            session);
+            session,
+            file_max_tokens);
     };
 
     this->post_anthropic_count_tokens = [this](const server_http_req & req) {
@@ -7883,6 +7897,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_embeddings_impl(cons
 std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const server_http_req & req, task_response_type res_type) {
     auto res = create_response();
     std::vector<raw_buffer> files;
+    std::vector<int32_t> file_max_tokens;
     json body = json::parse(req.body);
     bool is_oai = false;
 
@@ -7911,7 +7926,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            &file_max_tokens);
     json prompt = body_parsed.at("prompt");
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
@@ -7921,7 +7937,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
         if (!prompt.is_string()) {
             throw std::runtime_error("for mtmd, input prompt must be a string.");
         }
-        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true).size();
+        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true, file_max_tokens).size();
     } else {
         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
     }

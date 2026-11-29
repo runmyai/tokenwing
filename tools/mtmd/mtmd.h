@@ -153,6 +153,14 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
 
+// get maximum vision output tokens per image for dynamic-resolution vision models
+// return -1 if vision is not supported or model uses fixed resolution
+MTMD_API int mtmd_get_image_max_tokens(const mtmd_context * ctx);
+
+// get spatial pixel alignment (patch_size * spatial_merge_size) for vision inputs
+// return -1 if vision is not supported
+MTMD_API int mtmd_get_image_patch_align(const mtmd_context * ctx);
+
 // get the current marker string
 MTMD_API const char * mtmd_get_marker(const mtmd_context * ctx);
 
@@ -186,6 +194,9 @@ MTMD_API const char * mtmd_bitmap_get_id(const mtmd_bitmap * bitmap);
 MTMD_API void         mtmd_bitmap_set_id(mtmd_bitmap * bitmap, const char * id);
 // if true, this bitmap can be merged (temporal merge) with an adjacent mergeable bitmap by certain video input models
 MTMD_API void         mtmd_bitmap_set_mergeable(mtmd_bitmap * bitmap, bool mergeable);
+// optional per-image max vision tokens override for dynamic-resolution models (<= 0 uses model/context default)
+MTMD_API void         mtmd_bitmap_set_max_tokens(mtmd_bitmap * bitmap, int32_t max_tokens);
+MTMD_API int32_t      mtmd_bitmap_get_max_tokens(const mtmd_bitmap * bitmap);
 
 // mtmd_bitmap lazy
 //
@@ -508,6 +519,8 @@ struct bitmap {
     size_t n_bytes() const { return mtmd_bitmap_get_n_bytes(ptr.get()); }
     std::string id() const { return mtmd_bitmap_get_id(ptr.get()); }
     void set_id(const char * id) const { mtmd_bitmap_set_id(ptr.get(), id); }
+    void set_max_tokens(int32_t max_tokens) const { mtmd_bitmap_set_max_tokens(ptr.get(), max_tokens); }
+    int32_t max_tokens() const { return mtmd_bitmap_get_max_tokens(ptr.get()); }
 };
 
 struct bitmaps {

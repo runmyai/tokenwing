@@ -1644,10 +1644,19 @@ public:
         for (int i = 0; i < lay.n_gpu_layers && i < LLAMA_MOE_STREAM_MAX_GPU_LAYERS; i++) {
             gpu_layers.push_back(lay.gpu_layers[i]);
         }
+        // a prompt call running layer by layer: how far its pass is (llama-server's own prompt_progress moves once per batch,
+        // and such a call is one batch)
+        int32_t pp_layer = 0, pp_layers = 0;
+        int64_t pp_tokens = 0;
+        json prompt_pass = { { "active", false } };
+        if (llama_moe_stream_get_prompt_pass(ctx_tgt, &pp_layer, &pp_layers, &pp_tokens)) {
+            prompt_pass = { { "active", true }, { "layer", pp_layer }, { "layers", pp_layers }, { "tokens", pp_tokens } };
+        }
         const double mib = 1.0/1048576.0;
         return json {
-            { "moe_stream", true },
-            { "timing",     timing },
+            { "moe_stream",  true },
+            { "timing",      timing },
+            { "prompt_pass", prompt_pass },
             { "request",    request },
             { "total",      moe_stream_figures_json(now, llama_moe_stream_stats{}, ln, moe_layers_t{}, timing) },
             { "layout", {

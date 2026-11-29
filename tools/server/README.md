@@ -1299,6 +1299,7 @@ not wake a sleeping server (that gets 503 `unavailable_error`). In router mode i
 {
   "moe_stream": true,
   "timing": false,                // --moe-stream-timing
+  "prompt_pass": { "active": true, "layer": 7, "layers": 24, "tokens": 8012 },   // or { "active": false }
   "request": { ... } | null,      // the request running now so far ("active": true), else the last one that ended ("active": false)
   "total":   { ... },             // since the engine started
   "layout": {
@@ -1316,6 +1317,13 @@ RAM / VRAM hit rate, misses, MiB read, SSD wait, the guess counts, VRAM follow s
 `time_per_word` with `--moe-stream-timing 1`. The figures grow while a reply is written; `per_layer` is read just after the totals, so while a reply runs its sums can differ from them
 by the work done in between. The counters belong to the engine, so with several requests running at once their figures overlap. `ram_slots_per_layer` and `vram_experts_per_layer` are the actual counts now
 (they differ between layers when the engine gives memory back or the VRAM set follows the replies).
+
+`prompt_pass` is a prompt call that runs layer by layer (`--moe-stream-layer-major 1`, the default with `--moe-stream model`): such a call
+reads the whole prompt as one batch, so llama-server's own `prompt_progress` jumps from 0 to 100 %. While it runs, `layer` counts the
+model layers its pass has finished and reaches `layers` when every layer has run; `tokens` is the prompt tokens of the call. When no
+such call runs it is `{ "active": false }` - also for reply words and prompts of at most one ubatch (`-ub`), which are not layer-major. A long prompt can be
+more than one call (one per `n_batch` tokens, or pieces that fit the VRAM pool), each starting again from layer 0. With a GPU the count
+moves when a layer's work is queued, which can be a little ahead of the card.
 
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 

@@ -1488,6 +1488,11 @@ struct llama_moe_stream {
     bool     lm_call_pe  = false;   // the call ends a prompt (the call-level prompt-end rule)
     int64_t  lm_call_tok = 0;
     int32_t  lm_cur_il   = -1;      // the layer being computed (lm_layer_begin)
+    // The layer-major prompt call's progress for a client's progress bar (llama_moe_stream_get_prompt_pass): written by llama_context
+    // once per layer group, read from another thread without the lock. lm_pp_layers = 0: no layer-major call runs
+    std::atomic<int32_t> lm_pp_layer  { 0 };   // layers the call's pass has finished
+    std::atomic<int32_t> lm_pp_layers { 0 };   // layers the pass goes through
+    std::atomic<int64_t> lm_pp_tokens { 0 };   // tokens of the call
     bool     lm_test_clobber = false;   // MOE_STREAM_TEST_WIN_CLOBBER=1 (test only): a finished layer's slots overwritten and emptied
     bool     lm_test_reads   = false;   // MOE_STREAM_TEST_LM_READS=1 (test only): the reads per streamed layer of each layer-major call
     std::vector<int64_t> lm_reads0;     // [n_layer] the layer's reads at lm_call_begin (lm_test_reads)

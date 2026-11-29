@@ -2256,6 +2256,12 @@ extern "C" {
     // fill out; returns false when streaming is off
     LLAMA_API bool llama_moe_stream_get_layout(const struct llama_context * ctx, struct llama_moe_stream_layout * out);
 
+    // The prompt call that runs layer by layer now (--moe-stream-layer-major), for a progress bar: *layer = the layers its pass has
+    // finished (0 .. *n_layer; it reaches *n_layer when every layer has run), *n_layer = the model layers the pass goes through,
+    // *n_tokens = the tokens of the call. Returns false (all 0) when no such call runs - a call that is not layer-major (a reply
+    // word, a prompt of at most one ubatch) never shows here - or streaming is off. Safe to call from another thread while the call runs: it only reads
+    LLAMA_API bool llama_moe_stream_get_prompt_pass(const struct llama_context * ctx, int32_t * layer, int32_t * n_layer, int64_t * n_tokens);
+
     // For the --cache-disk header: the K / V rotation matrix sizes of the context's attention cache
     // (0 = no rotation) and the sizes the rule gives with the rotation switches left on; false (all 0) when the context's
     // memory has no attention cache of a kind this knows

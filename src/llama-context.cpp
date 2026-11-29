@@ -3616,6 +3616,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             static const bool pe_all = getenv("MOE_STREAM_PROMPT_END_ALL") && atoi(getenv("MOE_STREAM_PROMPT_END_ALL")) != 0;
             ms->lm_call_begin(n_tokens_all, !ms->is_decode() && n_tokens_all > 1 && n_outputs_all > 0 &&
                     (pe_all || n_tokens_all < cparams.n_batch));
+            ms->lm_pp_tokens.store((int64_t) n_tokens_all, std::memory_order_relaxed);
+            ms->lm_pp_layer.store(0, std::memory_order_relaxed);
+            ms->lm_pp_layers.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);
         }
         for (int il0 = 0; il0 < lm_last0; il0 += lm_g) {
             if (auto * ms = ctx_moe_stream()) {
@@ -3718,6 +3721,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
             lm_phase = 0;
             lm_signal_done(il0, il0 + lm_g);   // the group's streamed layers are done with this call
+            if (auto * ms = ctx_moe_stream()) {
+                ms->lm_pp_layer.store(std::min(il0 + lm_g, lm_last0), std::memory_order_relaxed);
+            }
             // MOE_STREAM_TEST_LM_DUMP=1 (test only, read once): the call's hidden state after each layer group, per n_ubatch piece
             static const bool test_dump = getenv("MOE_STREAM_TEST_LM_DUMP") && atoi(getenv("MOE_STREAM_TEST_LM_DUMP")) != 0;
             if (test_dump && lm_hid) {
@@ -4044,6 +4050,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (lm_on && lm_last0 > 0) {   // the last group's streamed layers are done with this call
         lm_signal_done(lm_last0, (int) hparams.n_layer());
         lm_complete = true;
+        if (auto * ms = ctx_moe_stream()) {
+            ms->lm_pp_layer.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);   // (the last group ran per ubatch)
+        }
     }
 
     if (cc_active) {   // a kept cut is complete when every recurrent layer copied its rows there
@@ -7407,6 +7416,15 @@ bool llama_moe_stream_ctx_failed_on_gpu(void) {
 int32_t llama_moe_stream_gpu_layer_to_drop(const llama_model * model) {
     const auto * mstream = model ? model->moe_stream() : nullptr;
     return mstream ? mstream->whole_layer_to_drop(llama_memory_alloc_failed_dev()) : -1;
+}
+
+bool llama_moe_stream_get_prompt_pass(const llama_context * ctx, int32_t * layer, int32_t * n_layer, int64_t * n_tokens) {
+    const auto * mstream = ctx ? ctx->get_model().moe_stream() : nullptr;
+    const int32_t n = mstream ? mstream->lm_pp_layers.load(std::memory_order_relaxed) : 0;
+    if (layer)    { *layer    = n > 0 ? mstream->lm_pp_layer.load(std::memory_order_relaxed)  : 0; }
+    if (n_layer)  { *n_layer  = n; }
+    if (n_tokens) { *n_tokens = n > 0 ? mstream->lm_pp_tokens.load(std::memory_order_relaxed) : 0; }
+    return n > 0;
 }
 
 bool llama_moe_stream_get_layout(const llama_context * ctx, llama_moe_stream_layout * out) {

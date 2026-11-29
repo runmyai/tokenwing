@@ -18777,6 +18777,7 @@ void llama_moe_stream::lm_call_end(bool complete) {
     }
     lm_in_call = false;
     lm_cur_il  = -1;
+    lm_pp_layers.store(0, std::memory_order_relaxed);
 }
 
 // The tail-wave gather, in the wave's remap op after its slot ids are final (the wave's experts are READY: the op has waited for them). The ids

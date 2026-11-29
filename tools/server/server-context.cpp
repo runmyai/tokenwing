@@ -1973,7 +1973,7 @@ private:
         // Reserve mmproj GPU VRAM headroom before --moe-stream allocates its whole-layer / VRAM-pool
         // buffers, since mtmd_init_from_file() loads the vision encoder after common_init_from_params().
         if (has_mmproj && !is_resume && !params_base.moe_stream.empty() && !mmproj_usage.backend_mem_usage.empty()) {
-            constexpr int64_t mmproj_pad = 128LL << 20; // 128 MiB safety pad for CUDA context / graph overhead
+            constexpr int64_t mmproj_pad = 384LL << 20; // 384 MiB safety pad for CUDA context / dynamic vision graph overhead
             std::map<std::string, int64_t> mmproj_gpu_need;
             int64_t max_mmproj_gpu = 0;
             for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {

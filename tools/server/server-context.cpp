@@ -571,6 +571,7 @@ struct server_slot {
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
+    std::vector<mtmd::batch_ptr> mbatches_ready; // --mmproj-on-demand: every media chunk of the prompt, encoded in one load
 
     // The cuts of the call being decoded (position, its n_tokens, whether a checkpoint is taken there)
     std::vector<llama_pos> cc_pos;
@@ -750,6 +751,7 @@ struct server_slot {
 
         // clear multimodal state
         mbatch.reset();
+        mbatches_ready.clear();
     }
 
     void init_sampler() const {
@@ -1449,9 +1451,9 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
     const auto & chunk = input_tokens.find_chunk(idx);
     int32_t res = 0;
 
-    auto try_decode = [&]() -> int32_t {
-        if (mbatch) {
-            float * embd = mtmd_batch_get_output_embd(mbatch.get(), chunk.get());
+    auto try_decode_from = [&](mtmd_batch * from) -> int32_t {
+        if (from) {
+            float * embd = mtmd_batch_get_output_embd(from, chunk.get());
             if (embd) {
                 struct cb_data_t {
                     common_speculative * spec;
@@ -1496,6 +1498,17 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
         }
         return 1; // (non-error) need to create & encode batch
     };
+    auto try_decode = [&]() -> int32_t {
+        return try_decode_from(mbatch.get());
+    };
+
+    // the chunks encoded ahead (--mmproj-on-demand)
+    for (const auto & ready : slot.mbatches_ready) {
+        res = try_decode_from(ready.get());
+        if (res <= 0) {
+            return res;
+        }
+    }
 
     // if the batch is already exist, try searching & encode
     res = try_decode();
@@ -1555,6 +1568,12 @@ public:
 
     mtmd_context * mctx = nullptr;
     mtmd_helper_cap mtmd_cap = {};
+    // --mmproj-on-demand: mctx holds the projector's header only; its weights are loaded to encode a prompt's media and freed
+    // before the reply. mmproj_od_need = what the encode takes on mmproj_od_dev (weights + compute, measured at start)
+    bool               mmproj_od      = false;
+    ggml_backend_dev_t mmproj_od_dev  = nullptr;
+    int64_t            mmproj_od_need = 0;
+    bool               mmproj_od_gave = false;   // the VRAM pool gave memory back for the loaded weights
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
     const llama_vocab * vocab = nullptr;
@@ -1874,6 +1893,143 @@ private:
         return true;
     }
 
+    // --mmproj-on-demand: the projector's weights for one prompt's encode. On its GPU when the room is there - with --moe-stream the
+    // VRAM pool gives back what is missing (its least-used places; their experts stay in RAM) - else on the CPU
+    bool mmproj_od_load(bool cpu_only, bool & on_gpu, std::string & err) {
+        on_gpu = false;
+        if (mtmd_weights_loaded(mctx)) {
+            return true;
+        }
+        const int64_t t0 = ggml_time_us();
+        bool use_gpu = !cpu_only && params_base.mmproj_use_gpu && mmproj_od_dev != nullptr;
+        if (use_gpu) {
+            constexpr int64_t pad = 384LL << 20;   // the backend's own scratch next to the measured buffers (as the start-up headroom)
+            const int64_t need = mmproj_od_need + pad;
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(mmproj_od_dev, &free, &total);
+            const int64_t missing = need - (int64_t) free;
+            if (missing > 0) {
+                const int64_t given = llama_moe_stream_vram_give(ctx_tgt, mmproj_od_dev, missing);
+                mmproj_od_gave = given > 0;
+                if (given < missing) {
+                    SRV_WRN("[mtmd] %.1f MiB of %s are missing for the vision encoder%s - it runs on the CPU\n",
+                            missing/1048576.0, ggml_backend_dev_name(mmproj_od_dev), params_base.moe_stream.empty() ? "" :
+                            given > 0 ? " and the VRAM pool could not give all of it" : " and the VRAM pool cannot give memory back");
+                    mmproj_od_take();
+                    use_gpu = false;
+                }
+            }
+        }
+        bool ok = mtmd_load_weights(mctx, use_gpu);
+        if (!ok && use_gpu) {
+            mmproj_od_take();
+            SRV_WRN("%s", "[mtmd] the vision encoder did not fit on the GPU - it runs on the CPU\n");
+            use_gpu = false;
+            ok = mtmd_load_weights(mctx, false);
+        }
+        if (!ok) {
+            mmproj_od_take();
+            err = "failed to load the multimodal projector for this request (see the server log)";
+            return false;
+        }
+        SRV_INF("[mtmd] vision encoder loaded on %s in %.0f ms\n", use_gpu ? ggml_backend_dev_name(mmproj_od_dev) : "the CPU",
+                (ggml_time_us() - t0)/1000.0);
+        on_gpu = use_gpu;
+        return true;
+    }
+
+    // the chunk at idx has its embeddings in one of the slot's ahead-encoded batches
+    static bool mmproj_od_ready(const server_slot & slot, size_t idx) {
+        const auto & chunk = slot.task->tokens.find_chunk(idx);
+        for (const auto & b : slot.mbatches_ready) {
+            if (mtmd_batch_get_output_embd(b.get(), chunk.get()) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // the room the VRAM pool gave back, taken again (its places refill from RAM in the background)
+    void mmproj_od_take() {
+        if (mmproj_od_gave) {
+            llama_moe_stream_vram_take(ctx_tgt);
+            mmproj_od_gave = false;
+        }
+    }
+
+    void mmproj_od_free() {
+        if (mtmd_weights_loaded(mctx)) {
+            mtmd_free_weights(mctx);
+            SRV_INF("%s", "[mtmd] vision encoder freed\n");
+        }
+        mmproj_od_take();
+    }
+
+    // --mmproj-on-demand: every media chunk of the slot's prompt from token idx on (the ones the cache did not have) encoded in one
+    // load of the projector, which is freed right after; process_mtmd_chunk then decodes each from slot.mbatches_ready
+    int mmproj_od_encode(server_slot & slot, size_t idx0, std::string & err) {
+        const auto & input_tokens = slot.task->tokens;
+        // a second try on the CPU when the GPU could not hold the encode (an image larger than the measured worst case at start)
+        for (int attempt = 0; attempt < 2; attempt++) {
+            slot.mbatches_ready.clear();
+            bool on_gpu = false;
+            if (!mmproj_od_load(attempt > 0, on_gpu, err)) {
+                return -1;
+            }
+            int ret = 0;
+            int n_chunks = 0;
+            size_t idx = idx0;
+            mtmd::batch_ptr cur;
+            const auto flush = [&]() {
+                if (cur && ret == 0) {
+                    if (mtmd_batch_encode(cur.get()) != 0) {
+                        err = "failed to encode the request's media";
+                        ret = -1;
+                    } else {
+                        slot.mbatches_ready.push_back(std::move(cur));
+                    }
+                }
+                cur.reset();
+            };
+            const mtmd::input_chunk_ptr * chunk = &input_tokens.find_chunk(idx);
+            while (chunk != nullptr && ret == 0) {
+                if (!cur) {
+                    cur.reset(mtmd_batch_init(mctx));
+                }
+                if (mtmd_batch_add_chunk(cur.get(), chunk->get()) != 0) {   // full or not batchable with the ones before: encode
+                    flush();                                                  // those, start a new batch with this one
+                    if (ret != 0) {
+                        break;
+                    }
+                    cur.reset(mtmd_batch_init(mctx));
+                    if (mtmd_batch_add_chunk(cur.get(), chunk->get()) != 0) {
+                        err = "the request's media cannot be encoded";
+                        ret = -1;
+                        break;
+                    }
+                }
+                n_chunks += 1;
+                auto [next, next_idx] = input_tokens.find_next_media_chunk(idx);
+                chunk = next;
+                idx   = next_idx;
+            }
+            flush();
+            mmproj_od_free();
+            if (ret == 0) {
+                SLT_INF(slot, "[mtmd] encoded %d media chunk(s) in %zu batch(es) with one load of the vision encoder\n", n_chunks,
+                        slot.mbatches_ready.size());
+                return 0;
+            }
+            slot.mbatches_ready.clear();
+            if (!on_gpu) {
+                break;
+            }
+            SRV_WRN("%s", "[mtmd] encoding on the GPU failed - again on the CPU\n");
+            err.clear();
+        }
+        return -1;
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1889,6 +2045,7 @@ private:
         params_base.n_outputs_max_per_seq = output_limits.per_seq;
 
         const bool has_mmproj = !params.mmproj.path.empty();
+        mmproj_od = has_mmproj && params.mmproj_on_demand;
         const bool has_draft = params.speculative.has_dft();
         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
                                         params_base.speculative.types.end(),
@@ -1928,6 +2085,7 @@ private:
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
             mparams.media_marker     = get_media_marker();
+            mparams.weights_on_demand = mmproj_od;
             // progress callback
             mparams.progress_callback           = load_progress_callback;
             mparams.progress_callback_user_data = &load_progress_mmproj;
@@ -1938,13 +2096,30 @@ private:
         int64_t mmproj_usage_t_us = 0;
         if (has_mmproj) {
             int64_t t_start = ggml_time_us();
-            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mparams);
+            mtmd_context_params mp = mparams;
+            mp.warmup = mp.warmup || mmproj_od;   // (on demand: the compute buffers are part of the room an encode needs)
+            mmproj_usage = mtmd_get_memory_usage(mmproj_path.c_str(), mp);
             mmproj_usage_t_us = ggml_time_us() - t_start;
+        }
+
+        // on demand: nothing is kept free for the projector at start; the encode makes its room (see mmproj_od_load)
+        if (mmproj_od) {
+            mmproj_od_dev  = nullptr;
+            mmproj_od_need = 0;
+            for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    mmproj_od_dev   = mmproj_od_dev ? mmproj_od_dev : dev;
+                    mmproj_od_need += (int64_t) size;
+                }
+            }
+            if (!params_base.moe_stream.empty()) {
+                params_base.moe_stream_vram_release = 1;   // the VRAM pool can give memory back at run time
+            }
         }
 
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && !mmproj_od && params_base.fit_params && !is_resume) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1972,7 +2147,7 @@ private:
 
         // Reserve mmproj GPU VRAM headroom before --moe-stream allocates its whole-layer / VRAM-pool
         // buffers, since mtmd_init_from_file() loads the vision encoder after common_init_from_params().
-        if (has_mmproj && !is_resume && !params_base.moe_stream.empty() && !mmproj_usage.backend_mem_usage.empty()) {
+        if (has_mmproj && !mmproj_od && !is_resume && !params_base.moe_stream.empty() && !mmproj_usage.backend_mem_usage.empty()) {
             constexpr int64_t mmproj_pad = 384LL << 20; // 384 MiB safety pad for CUDA context / dynamic vision graph overhead
             std::map<std::string, int64_t> mmproj_gpu_need;
             int64_t max_mmproj_gpu = 0;
@@ -2135,7 +2310,13 @@ private:
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
             }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            if (mmproj_od) {
+                SRV_INF("multimodal model '%s': header read, its weights are loaded for each prompt with media to encode "
+                        "(%.1f MiB on %s, measured)\n", mmproj_path.c_str(), mmproj_od_need/1048576.0,
+                        mmproj_od_dev ? ggml_backend_dev_name(mmproj_od_dev) : "the CPU");
+            } else {
+                SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+            }
 
             init_opt.video_params.fps_target = params_base.video_fps;
             init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
@@ -5353,13 +5534,20 @@ private:
                         // encode on the worker thread, so we can still handle metrics tasks
                         size_t n_tokens_out = 0;
                         int32_t res = 0;
+                        std::string od_err;
                         queue_tasks.yield_to_queue([&]() {
-                            res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            // on demand: the first chunk not encoded yet loads the projector once for all of the prompt's media
+                            if (mmproj_od && !mmproj_od_ready(slot, cur_token_idx)) {
+                                res = mmproj_od_encode(slot, cur_token_idx, od_err);
+                            }
+                            if (res == 0) {
+                                res = process_mtmd_chunk(slot, slot.mbatch, cur_token_idx, n_tokens_out);
+                            }
                         });
 
                         if (res != 0) {
-                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d\n", res);
-                            send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                            SLT_ERR(slot, "failed to process mtmd chunk, res = %d%s%s\n", res, od_err.empty() ? "" : ": ", od_err.c_str());
+                            send_error(slot, od_err.empty() ? "failed to process mtmd chunk" : od_err, ERROR_TYPE_SERVER);
                             slot.release();
                             return; // the slot is done, skip it entirely
                         }
@@ -6229,6 +6417,7 @@ server_context_meta server_context::get_meta() const {
         /* has_inp_video           */ impl->chat_params.allow_video,
         /* vision_image_max_tokens */ (impl->mctx && impl->chat_params.allow_image) ? mtmd_get_image_max_tokens(impl->mctx) : -1,
         /* vision_patch_align      */ (impl->mctx && impl->chat_params.allow_image) ? mtmd_get_image_patch_align(impl->mctx) : -1,
+        /* vision_on_demand        */ impl->mctx != nullptr && impl->mmproj_od,
         /* json_ui_settings        */ impl->json_ui_settings,
         /* slot_n_ctx              */ impl->n_ctx_slot(),
         /* pooling_type            */ llama_pooling_type(impl->ctx_tgt),
@@ -6688,6 +6877,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         } },
         { "vision_image_max_tokens",     meta.vision_image_max_tokens },
         { "vision_patch_align",          meta.vision_patch_align },
+        { "vision_on_demand",            meta.vision_on_demand },
         { "media_marker",                get_media_marker() },
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },

@@ -26,6 +26,7 @@ struct server_context_meta {
     bool has_inp_video;
     int vision_image_max_tokens;
     int vision_patch_align;
+    bool vision_on_demand; // --mmproj-on-demand: the projector is loaded only to encode a prompt's media
     json json_ui_settings;
     int slot_n_ctx;
     enum llama_pooling_type pooling_type;

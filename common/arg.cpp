@@ -3137,6 +3137,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        string_format("load the multimodal projector only for a request with an image (or audio) to encode, and free it before the "
+            "reply: at start only its header is read, so text-only chats keep the memory. With --moe-stream on a GPU the VRAM expert pool "
+            "gives back the room it needs for the encode and takes it back after (it needs --moe-stream-vram-follow 1); when the pool cannot "
+            "give enough the projector runs on the CPU (default: %s)", params.mmproj_on_demand ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.mmproj_on_demand = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"

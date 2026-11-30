@@ -1948,6 +1948,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_tail_wave_w          = params.moe_stream_tail_wave_w;
     mparams.moe_stream_vram_lend_prompt     = params.moe_stream_vram_lend_prompt;
     mparams.moe_stream_vram_lend_short      = params.moe_stream_vram_lend_short;
+    mparams.moe_stream_vram_release         = params.moe_stream_vram_release;
     mparams.moe_stream_timing               = params.moe_stream_timing;
     mparams.moe_stream_out_check            = params.moe_stream_out_check;
     mparams.moe_stream_vram_device          = params.moe_stream_vram_device.empty() ? NULL : params.moe_stream_vram_device.c_str();

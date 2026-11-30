@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -3235,6 +3236,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     break;
                 }
             }
+        }
+        {   // TEST ONLY: MOE_STREAM_TEST_VRAM_GIVE_MIB=N gives N MiB of the VRAM pool back at every prompt call's start and every
+            // 16th reply call's (held MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS ms, e.g. to read nvidia-smi), then the take below
+            static const int64_t test_give = getenv("MOE_STREAM_TEST_VRAM_GIVE_MIB") ? (int64_t) atoll(getenv("MOE_STREAM_TEST_VRAM_GIVE_MIB")) << 20 : 0;
+            static const int     test_hold = getenv("MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS") ? atoi(getenv("MOE_STREAM_TEST_VRAM_GIVE_HOLD_MS")) : 0;
+            static int64_t       test_n    = 0;
+            if (test_give > 0 && mstream->vx_given == 0 && (!dec || ++test_n % 16 == 0)) {
+                mstream->vx_give(nullptr, test_give);
+                if (test_hold > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(test_hold));
+                }
+            }
+        }
+        if (mstream->vx_given > 0) {   // pool memory given back to the driver: taken back before any graph can read those places
+            mstream->vx_take();
         }
         if (mstream->lend_owner == this && mstream->lend_on) {   // before set_decode (VRAM follow's refill of the places at a reply word)
             mstream->lend_call_begin();   // (no front places yet - they come with the call's tensors and its lend)
@@ -7811,6 +7827,14 @@ void llama_moe_stream_idle(const llama_context * ctx) {
     if (ctx && ctx->ctx_moe_stream()) {
         ctx->ctx_moe_stream()->el_reply_end();
     }
+}
+
+int64_t llama_moe_stream_vram_give(llama_context * ctx, ggml_backend_dev_t dev, int64_t bytes) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->vx_give(dev, bytes) : 0;
+}
+
+bool llama_moe_stream_vram_take(llama_context * ctx) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->vx_take() : true;
 }
 
 void llama_perf_context_reset(llama_context * ctx) {

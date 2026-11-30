@@ -15614,6 +15614,19 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
             p1.vram_copyback = false;
         }
     }
+    // The pool's memory given back at run time needs a releasable buffer from the backend and VRAM follow (it refills the places)
+    if (p1.vram_release) {
+        ggml_backend_reg_t xr = ggml_backend_dev_backend_reg(dev);
+        const auto proc = [&](const char * name) { return xr ? ggml_backend_reg_get_proc_address(xr, name) : nullptr; };
+        vx_rel_alloc   = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t)) proc("ggml_backend_cuda_buffer_alloc_releasable");
+        vx_rel_release = (size_t (*)(ggml_backend_buffer_t, size_t, size_t)) proc("ggml_backend_cuda_buffer_release_range");
+        vx_rel_commit  = (bool (*)(ggml_backend_buffer_t, size_t, size_t)) proc("ggml_backend_cuda_buffer_commit_range");
+        if (vx_rel_alloc == nullptr || vx_rel_release == nullptr || vx_rel_commit == nullptr || !p1.vram_follow) {
+            fprintf(stderr, "llama_moe_stream: the VRAM pool's memory cannot be given back at run time here (%s)\n",
+                    !p1.vram_follow ? "it needs --moe-stream-vram-follow 1" : "the GPU backend has no releasable buffers");
+            vx_rel_alloc = nullptr; vx_rel_release = nullptr; vx_rel_commit = nullptr;
+        }
+    }
 
     uint32_t       N  = p1.vram_experts;   // chosen below when --moe-stream-vram-free asks for the fit
     const int64_t  t0 = ggml_time_us();
@@ -16322,7 +16335,8 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
                 G.vp_table = ggml_new_tensor_3d(G.ctx, GGML_TYPE_I32, n_expert_used, n_expert_total, (int64_t) G.layers.size());
                 ggml_set_name(G.vp_table, "vram_experts.vp_table");
             }
-            G.buf = ggml_backend_alloc_ctx_tensors_from_buft(G.ctx, buft);
+            // (with p1.vram_release a buffer whose memory can be given back; a device without that support gets the plain one)
+            G.buf = vx_rel_alloc != nullptr ? vx_alloc_releasable(G.ctx, buft) : ggml_backend_alloc_ctx_tensors_from_buft(G.ctx, buft);
             if (!G.buf) {
                 alloc_failed = true;   // the caller falls back (a smaller count that fitted, or no pool)
                 return;
@@ -18244,6 +18258,19 @@ int llama_moe_stream::vx_empty_layers(int * n_streamed, int * lo, int * hi) cons
 // Mtx held, VRAM follow's jobs drained - the experts held in places [p_lo, p_hi) of group g step aside (as lm_lend_place's) and the
 // places join the ones VRAM follow's fills look at (lend_lent_g: the front range)
 void llama_moe_stream::lend_vacate(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped) {
+    const auto & G = vx_groups[g];
+    vx_step_aside(g, p_lo, p_hi, n_stepped);
+    if (lend_lent_g.size() != vx_groups.size()) {
+        lend_lent_g.assign(vx_groups.size(), 0);
+    }
+    lend_lent_g[g]   = std::max(lend_lent_g[g], p_hi - G.p0);
+    tail_refill_due = true;
+    vx_pad_mark(g, std::max(p_lo, G.p0), p_hi, std::max(p_lo, G.p0));   // (the range's first place keeps its first bytes: vx_pad_skip)
+}
+
+// Mtx held, VRAM follow's jobs drained - the experts held in places [p_lo, p_hi) of group g step aside: from now on they are ordinary
+// experts (their id-table rows name the zero slices); one without a RAM copy is copied back to RAM when a slot is free
+void llama_moe_stream::vx_step_aside(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped) {
     static const bool tail_cb_off = getenv("MOE_STREAM_TEST_NO_TAIL_COPYBACK") && atoi(getenv("MOE_STREAM_TEST_NO_TAIL_COPYBACK")) != 0;
     const auto & G = vx_groups[g];
     const int64_t t_cb0 = ggml_time_us();
@@ -18275,12 +18302,202 @@ void llama_moe_stream::lend_vacate(size_t g, int32_t p_lo, int32_t p_hi, int32_t
     const int32_t n_cb = run_vacate_cb_jobs((int32_t) g, cb_jobs);
     tail_n_cb  += n_cb;
     tail_cb_us += n_cb > 0 ? ggml_time_us() - t_cb0 : 0;
+}
+
+// The pool's tensors in one releasable buffer, laid out as ggml_backend_alloc_ctx_tensors_from_buft lays them out
+ggml_backend_buffer_t llama_moe_stream::vx_alloc_releasable(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    if (vx_rel_alloc == nullptr) {
+        return nullptr;
+    }
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    size_t size = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->data == nullptr && t->view_src == nullptr) {
+            size += GGML_PAD(ggml_backend_buft_get_alloc_size(buft, t), align);
+        }
+    }
+    ggml_backend_buffer_t buf = vx_rel_alloc(buft, size);
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    ggml_tallocr ta = ggml_tallocr_new(buf);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->data == nullptr && t->view_src == nullptr && ggml_tallocr_alloc(&ta, t) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            return nullptr;
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            return nullptr;
+        }
+    }
+    return buf;
+}
+
+// See the header. Per group (the most held bytes first) one window of places - the one whose held experts were used least (VRAM
+// follow's counts: the recent ones first, the long ones on a tie) - wide enough for its share and the chunks its two ends keep
+int64_t llama_moe_stream::vx_give(ggml_backend_dev_t dev, int64_t bytes) {
+    if (bytes <= 0 || !p1.vram_release || vx_rel_release == nullptr || vx_rel_commit == nullptr || !vx_ready || vx_groups.empty() ||
+            vf_place_il.size() != vx_groups.size() || vf_drain_fn == nullptr || vf_dev_sync == nullptr || (dev != nullptr && dev != vx_dev)) {
+        return 0;
+    }
+    std::unique_lock<std::mutex> lock(mtx);
+    if (vx_given > 0) {
+        return 0;   // (one give at a time: the last one is taken back first)
+    }
+    const size_t ng = vx_groups.size();
+    std::vector<size_t> order;
+    for (size_t g = 0; g < ng; g++) {
+        if (vx_groups[g].buf && vx_groups[g].gate_up && vx_groups[g].down && vx_groups[g].n_real > 0) {
+            order.push_back(g);
+        }
+    }
+    const auto per = [&](size_t g) { return (int64_t) (vx_groups[g].gate_up->nb[2] + vx_groups[g].down->nb[2]); };
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return per(a)*vx_groups[a].n_real > per(b)*vx_groups[b].n_real;
+    });
+    const int64_t edge = (int64_t) 32 << 20;   // two tensors x two ends x one 8 MiB chunk that stays mapped
+    std::vector<int32_t> lo(ng, 0), hi(ng, 0);
+    int64_t left = bytes;
+    for (const size_t g : order) {
+        if (left <= 0) {
+            break;
+        }
+        const auto & G = vx_groups[g];
+        const int32_t n = (int32_t) std::min<int64_t>(G.n_real, (left + edge + per(g) - 1)/per(g));
+        if ((int64_t) n*per(g) <= edge) {
+            continue;
+        }
+        // the window [p, p + n) of the held places with the lowest use (prefix sums over the places)
+        std::vector<uint64_t> rec((size_t) G.n_real + 1, 0), lng((size_t) G.n_real + 1, 0);
+        for (int32_t i = 0; i < G.n_real; i++) {
+            const int32_t p = G.p0 + i, il = vf_place_il[g][(size_t) p], e = vf_place_e[g][(size_t) p];
+            const bool held = il >= 0 && e >= 0;
+            rec[(size_t) i + 1] = rec[(size_t) i] + (held ? layers[il]->vf_recent[e] : 0);
+            lng[(size_t) i + 1] = lng[(size_t) i] + (held ? layers[il]->vf_long[e]   : 0);
+        }
+        int32_t best = 0;
+        for (int32_t i = 1; i + n <= G.n_real; i++) {
+            const uint64_t r = rec[(size_t) (i + n)] - rec[(size_t) i], rb = rec[(size_t) (best + n)] - rec[(size_t) best];
+            const uint64_t l = lng[(size_t) (i + n)] - lng[(size_t) i], lb = lng[(size_t) (best + n)] - lng[(size_t) best];
+            if (r < rb || (r == rb && l < lb)) {
+                best = i;
+            }
+        }
+        lo[g] = G.p0 + best;
+        hi[g] = G.p0 + best + n;
+        left -= (int64_t) n*per(g) - edge;
+    }
+    if (left > 0) {
+        return 0;   // the pool cannot give that much
+    }
+    bool pending = !vf_jobs.empty();
+    {
+        std::lock_guard<std::mutex> lk(vf_mtx);
+        pending = pending || !vf_queue.empty() || !vf_cb_queue.empty() || vf_busy != 0;
+    }
+    if (pending) {
+        (this->*vf_drain_fn)(lock);   // VRAM follow's jobs finished first (none may target or read a given place)
+    }
+    int32_t n_stepped = 0;
+    for (size_t g = 0; g < ng; g++) {
+        if (hi[g] > lo[g]) {
+            vx_step_aside(g, lo[g], hi[g], &n_stepped);
+            for (int32_t p = lo[g]; p < hi[g]; p++) {
+                vf_place_il[g][(size_t) p] = -4;
+                vf_place_e [g][(size_t) p] = -1;
+            }
+        }
+    }
+    if (!vf_dev_sync(vf_dev)) {   // (the last graph, the copy-backs and the id-table writes are done before the memory goes)
+        moe_stream_fail("waiting for the GPU before giving the VRAM pool's memory back failed (the reason is on the line above)");
+    }
+    size_t free0 = 0, free1 = 0, total = 0;
+    ggml_backend_dev_memory(vx_dev, &free0, &total);
+    int64_t released = 0;
+    for (size_t g = 0; g < ng; g++) {
+        if (hi[g] <= lo[g]) {
+            continue;
+        }
+        const auto & G = vx_groups[g];
+        char * base = (char *) ggml_backend_buffer_get_base(G.buf);
+        for (int k = 0; k < 2; k++) {
+            const ggml_tensor * T = k == 0 ? G.gate_up : G.down;
+            // (the first place's first bytes stay: the held place before it reads them as its row padding)
+            const size_t off  = (size_t) ((char *) T->data - base) + (size_t) lo[g]*T->nb[2] + (size_t) vx_pad_skip(g, k);
+            const size_t size = (size_t) (hi[g] - lo[g])*T->nb[2] - (size_t) vx_pad_skip(g, k);
+            released += (int64_t) vx_rel_release(G.buf, off, size);
+        }
+    }
+    vx_give_lo = lo;
+    vx_give_hi = hi;
+    vx_given   = std::max<int64_t>(released, 1);   // (> 0 while places are given: the take puts them back even if no chunk went)
+    n_vx_gives        += 1;
+    n_vx_give_stepped += n_stepped;
+    tail_refill_due = true;
+    ggml_backend_dev_memory(vx_dev, &free1, &total);
+    fprintf(stderr, "llama_moe_stream: gave %.1f MiB of the VRAM pool back to the GPU driver (asked %.1f MiB; %d held experts stepped "
+            "aside; free VRAM %.1f -> %.1f MiB)\n", released/1048576.0, bytes/1048576.0, n_stepped, free0/1048576.0, free1/1048576.0);
+    return released;
+}
+
+// See the header: the chunks mapped again, the places free (their row padding zeroed by the fill) and filled from RAM by
+// VRAM follow's fill - the copies run on its uploader thread and switch in at the next calls' starts
+bool llama_moe_stream::vx_take() {
+    std::unique_lock<std::mutex> lock(mtx);
+    if (vx_given <= 0) {
+        return true;
+    }
+    bool ok = true;
+    for (size_t g = 0; g < vx_give_lo.size(); g++) {
+        if (vx_give_hi[g] <= vx_give_lo[g]) {
+            continue;
+        }
+        const auto & G = vx_groups[g];
+        char * base = (char *) ggml_backend_buffer_get_base(G.buf);
+        for (int k = 0; k < 2; k++) {
+            const ggml_tensor * T = k == 0 ? G.gate_up : G.down;
+            const size_t off  = (size_t) ((char *) T->data - base) + (size_t) vx_give_lo[g]*T->nb[2];
+            const size_t size = (size_t) (vx_give_hi[g] - vx_give_lo[g])*T->nb[2];
+            ok = vx_rel_commit(G.buf, off, size) && ok;
+        }
+    }
+    if (!ok) {
+        static int n_said = 0;
+        if (n_said++ < 3) {
+            fprintf(stderr, "llama_moe_stream: the GPU driver could not give the VRAM pool's memory back yet - those places stay unused "
+                    "until a later try\n");
+        }
+        return false;
+    }
     if (lend_lent_g.size() != vx_groups.size()) {
         lend_lent_g.assign(vx_groups.size(), 0);
     }
-    lend_lent_g[g]   = std::max(lend_lent_g[g], p_hi - G.p0);
+    for (size_t g = 0; g < vx_give_lo.size(); g++) {
+        if (vx_give_hi[g] <= vx_give_lo[g]) {
+            continue;
+        }
+        for (int32_t p = vx_give_lo[g]; p < vx_give_hi[g]; p++) {
+            vf_place_il[g][(size_t) p] = -1;
+        }
+        // the new memory holds anything: the padding zeros go in before a place before it holds an expert, and the fills look at
+        // the range (the front range's scan reaches it)
+        vx_pad_mark(g, vx_give_lo[g], vx_give_hi[g], -1);
+        lend_lent_g[g] = std::max(lend_lent_g[g], vx_give_hi[g] - vx_groups[g].p0);
+    }
+    const int64_t was = vx_given;
+    vx_given = 0;
+    vx_give_lo.clear();
+    vx_give_hi.clear();
     tail_refill_due = true;
-    vx_pad_mark(g, std::max(p_lo, G.p0), p_hi, std::max(p_lo, G.p0));   // (the range's first place keeps its first bytes: vx_pad_skip)
+    const int32_t n_jobs = vf_fill_fn != nullptr ? (this->*vf_fill_fn)(nullptr) : 0;
+    size_t free = 0, total = 0;
+    ggml_backend_dev_memory(vx_dev, &free, &total);
+    fprintf(stderr, "llama_moe_stream: took %.1f MiB of the VRAM pool back (free VRAM %.1f MiB); %d places are being refilled from RAM\n",
+            was/1048576.0, free/1048576.0, n_jobs);
+    return true;
 }
 
 // See the header

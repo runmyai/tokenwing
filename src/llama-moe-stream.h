@@ -277,6 +277,7 @@ struct llama_moe_stream_p1 {
     bool        layer_major = false;   // --moe-stream-layer-major 1 (llama_context's prompt loop; the engine only carries it)
     uint32_t    layer_major_batch = 0; // --moe-stream-layer-major-batch (the cap of llama_context's n_batch raise; 0 = n_ctx)
     bool        vram_lend_prompt  = false; // --moe-stream-vram-lend-prompt 1
+    bool        vram_release      = false; // the VRAM pool in mapped chunks, so its memory can be given back at run time (llama_moe_stream_vram_give)
     int32_t     vram_lend_short   = 64;    // --moe-stream-vram-lend-short N (prompt calls of <= N tokens in the real buffer)
     bool        timing            = false; // --moe-stream-timing 1 (where a call's time goes; see llama_moe_stream::tm_us)
     int32_t     out_check         = 16;    // --moe-stream-out-check N (the output's NaN / Inf check: every prompt call + every Nth reply call; 0 = off)
@@ -1379,6 +1380,20 @@ struct llama_moe_stream {
     std::vector<int32_t> lend_lent_g;        // per group: the front places vacated for VRAM lending since the last fill (the fills scan them)
     int64_t  n_lend_lends = 0, n_lend_calls = 0, n_lend_fallback = 0, n_lend_grow = 0, n_lend_stepped = 0, lend_lent_max = 0;
     void     lend_vacate(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped);   // mtx held, VRAM follow drained
+    void     vx_step_aside(size_t g, int32_t p_lo, int32_t p_hi, int32_t * n_stepped); // mtx held, VRAM follow drained: the held experts there leave
+    // The VRAM pool's memory given back to the GPU driver between calls and taken again (p1.vram_release: the pool's buffers
+    // are mapped in chunks, ggml-cuda's releasable buffer). While given back, places [vx_give_lo[g], vx_give_hi[g]) of group g hold
+    // no expert and are no places (owner -4: no fill, tick, lend or padding write touches them) and the whole chunks inside them have
+    // no memory. A call's start takes the memory back first (llama_context), so no graph ever runs over a released chunk
+    ggml_backend_buffer_t (* vx_rel_alloc)(ggml_backend_buffer_type_t, size_t)          = nullptr;
+    size_t                (* vx_rel_release)(ggml_backend_buffer_t, size_t, size_t)     = nullptr;
+    bool                  (* vx_rel_commit)(ggml_backend_buffer_t, size_t, size_t)      = nullptr;
+    std::vector<int32_t> vx_give_lo, vx_give_hi;
+    int64_t  vx_given = 0;            // bytes the driver has back now (mtx)
+    int64_t  n_vx_gives = 0, n_vx_give_stepped = 0;
+    ggml_backend_buffer_t vx_alloc_releasable(ggml_context * ctx, ggml_backend_buffer_type_t buft);   // vx_setup: nullptr = not possible
+    int64_t  vx_give(ggml_backend_dev_t dev, int64_t bytes);   // no lock held, between calls: the bytes given back (0 = none, nothing changed)
+    bool     vx_take();                                        // no lock held, between calls: false = the driver had too little memory yet
     int      vx_empty_layers(int * n_streamed, int * lo, int * hi) const;   // diagnostic (mtx held)
     bool     lm_expert_graph = false;   // llama_context: the graph being built and split is a layer-major expert graph
     int64_t  tail_cap[3] = { 0, 0, 0 };                   // bytes of the target of a gate / up / down copy

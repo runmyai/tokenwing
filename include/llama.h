@@ -618,6 +618,9 @@ extern "C" {
         float        moe_stream_gpu_layers_cap;          // max fraction of pool-GPU room taken by whole layers (default 0.52)
         int32_t      moe_stream_gpu_layers_uniform_max;  // max uniform whole layers (0 = bounded by cap & floor, -1 = wordstart, > 0 = cap)
         uint32_t     moe_stream_auto_mask;      // bitmask of knobs auto-enabled by umbrella CLI groups (1=vram_free, 2=copy_ahead, 4=correction, 8=vram_list, 16=hip_mmvq, 32=hip_sync, 64=auto_gl, 128=pinned staging ring by a timed copy)
+        int32_t      moe_stream_vram_release;   // 1 = the VRAM expert pool's memory can be given back to the GPU driver between calls and
+                                                //      taken again (llama_moe_stream_vram_give / _take; needs VRAM follow and a CUDA GPU with
+                                                //      virtual memory management), 0 = off
 
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
@@ -2274,6 +2277,14 @@ extern "C" {
     // With --moe-stream-elastic 1: a reply has ended and nothing runs - the engine may take back free RAM now and refill
     // the new slots with the experts a give-back dropped (idle-time reads, cancelled when the next request starts). No-op otherwise
     LLAMA_API void llama_moe_stream_idle(const struct llama_context * ctx);
+
+    // The VRAM expert pool's memory given back to the GPU driver for a while (llama_model_params.moe_stream_vram_release = 1):
+    // about `bytes` from the pool on `dev` (NULL = the pool's GPU) - the least-used places, whose experts step aside (to RAM where
+    // RAM has room for a copy). Returns the bytes given back; 0 = the pool cannot give that much (nothing changed). Only between calls
+    LLAMA_API int64_t llama_moe_stream_vram_give(struct llama_context * ctx, ggml_backend_dev_t dev, int64_t bytes);
+    // The given memory taken back; the places are refilled from RAM in the background. The next decode call takes it back by
+    // itself. false = the driver could not give the memory back yet (the places stay unused, a later call tries again)
+    LLAMA_API bool    llama_moe_stream_vram_take(struct llama_context * ctx);
 
     // what --moe-stream would do for a model and a sidecar
     struct llama_moe_stream_plan {

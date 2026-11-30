@@ -966,6 +966,7 @@ struct common_params {
     int32_t     moe_stream_tail_wave_w       = 0; // > 0 = cap GPU tail wave width to N experts (0 = off)
     int32_t     moe_stream_vram_lend_prompt  = 0; // a prompt's big GPU tensors in lent VRAM pool places (0 = off, 1)
     int32_t     moe_stream_vram_lend_short   = 64; // prompt calls of at most N tokens in the real compute buffer
+    int32_t     moe_stream_vram_release      = 0; // the VRAM pool's memory can be given back at run time (set with --mmproj-on-demand)
     int32_t     moe_stream_timing            = 0; // 1 = measure where a call's time goes (host, device, copies, syncs), report it per word
     int32_t     moe_stream_out_check         = 16; // the output's NaN / Inf check: every prompt call + every Nth reply call, 0 = off
     std::string moe_stream_vram_device;           // the GPU that holds the VRAM expert pool, "" = the first GPU

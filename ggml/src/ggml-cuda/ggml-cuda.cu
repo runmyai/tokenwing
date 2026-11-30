@@ -701,6 +701,50 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
     }
 };
 
+#if defined(GGML_USE_VMM)
+// read / write access to a mapped range for its device - and, with peer access on (GGML_CUDA_P2P or NCCL), for every
+// physical device that can reach it (unlike cudaMalloc memory, a VMM mapping does not become peer-accessible by itself)
+static CUresult ggml_cuda_vmm_set_access(CUdeviceptr ptr, size_t size, int physical_device) {
+    bool use_peer_access = ggml_cuda_p2p_enabled();
+#if defined(GGML_USE_NCCL)
+    use_peer_access = true;
+#endif // defined(GGML_USE_NCCL)
+
+    if (use_peer_access) {
+        // with virtual devices, grant access on the backing *physical* devices (deduplicated, since several
+        // virtual devices can map to the same physical GPU)
+        std::vector<CUmemAccessDesc> access_descs;
+        bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
+        const int device_count = ggml_cuda_info().device_count;
+        for (int id = 0; id < device_count; ++id) {
+            const int id_physical = ggml_cuda_get_physical_device(id);
+            if (id_physical != physical_device) {
+                int can_access_peer = 0;
+                CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
+                if (!can_access_peer) {
+                    continue;
+                }
+            }
+            if (physical_seen[id_physical]) {
+                continue;
+            }
+            physical_seen[id_physical] = true;
+            CUmemAccessDesc access = {};
+            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            access.location.id = id_physical;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            access_descs.push_back(access);
+        }
+        return cuMemSetAccess(ptr, size, access_descs.data(), access_descs.size());
+    }
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = physical_device;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return cuMemSetAccess(ptr, size, &access, 1);
+}
+#endif // defined(GGML_USE_VMM)
+
 // pool with virtual memory
 #if defined(GGML_USE_VMM)
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
@@ -774,49 +818,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CU_CHECK(cuMemRelease(handle));
 
             // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
-            bool use_peer_access = ggml_cuda_p2p_enabled();
-#if defined(GGML_USE_NCCL)
-            use_peer_access = true;
-#endif // defined(GGML_USE_NCCL)
-
-            if (use_peer_access) {
-                // NCCL implicitly enables peer access (cudaDeviceEnablePeerAccess), and
-                // GGML_CUDA_P2P enables it explicitly. Unlike cudaMalloc buffers, VMM
-                // allocations do not become peer-accessible from that alone, so access
-                // must be granted explicitly here. With virtual devices, grant access
-                // on the backing *physical* devices (deduplicated, since several
-                // virtual devices can map to the same physical GPU).
-                std::vector<CUmemAccessDesc> access_descs;
-                bool physical_seen[GGML_CUDA_MAX_DEVICES] = {};
-                const int device_count = ggml_cuda_info().device_count;
-                for (int id = 0; id < device_count; ++id) {
-                    const int id_physical = ggml_cuda_get_physical_device(id);
-                    if (id_physical != physical_device) {
-                        int can_access_peer = 0;
-                        CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id_physical, physical_device));
-                        if (!can_access_peer) {
-                            continue;
-                        }
-                    }
-                    if (physical_seen[id_physical]) {
-                        continue;
-                    }
-                    physical_seen[id_physical] = true;
-                    CUmemAccessDesc access = {};
-                    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                    access.location.id = id_physical;
-                    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                    access_descs.push_back(access);
-                }
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, access_descs.data(), access_descs.size()));
-            } else {
-                // set access for non P2P
-                CUmemAccessDesc access = {};
-                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                access.location.id = physical_device;
-                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                CU_CHECK(cuMemSetAccess(start_ptr, reserve_size, &access, 1));
-            }
+            CU_CHECK(ggml_cuda_vmm_set_access(start_ptr, reserve_size, physical_device));
 
             // add to the pool
             pool_size += reserve_size;
@@ -963,11 +965,18 @@ static bool ggml_cuda_share_q8_1_test_no_drop() {
 
 // cuda buffer
 
+struct ggml_backend_cuda_buffer_context;
+static void ggml_cuda_buffer_vmm_free(ggml_backend_cuda_buffer_context * ctx);
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
     bool owned = true;   // false = a buffer over memory another buffer owns (ggml_backend_cuda_buffer_from_ptr)
+    // a buffer of mapped chunks (ggml_backend_cuda_buffer_alloc_releasable): vmm_chunk bytes each under one reserved address
+    // range at dev_ptr, vmm_mapped[i] = chunk i has memory now; 0 = a plain cudaMalloc buffer
+    size_t vmm_chunk = 0;
+    std::vector<uint8_t> vmm_mapped;
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -975,7 +984,9 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        if (owned) {
+        if (vmm_chunk > 0) {
+            ggml_cuda_buffer_vmm_free(this);
+        } else if (owned) {
             CUDA_CHECK(cudaFree(dev_ptr));
         }
     }
@@ -1190,6 +1201,136 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(ggml_backend_buff
     ctx->owned = false;
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
+
+// A releasable buffer: the device memory is mapped in chunks under one reserved address range, so parts of it can be given
+// back to the driver (ggml_backend_cuda_buffer_release_range) and mapped again later at the same addresses
+// (ggml_backend_cuda_buffer_commit_range) - tensors and graphs over the buffer keep their pointers. Everything else works as
+// a plain CUDA buffer; nothing may read or write a released part. Reached through the registry's proc addresses of the same
+// names; nullptr where the device has no virtual memory management (the caller then allocates a plain buffer)
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static bool ggml_cuda_vmm_map_chunk(int device, CUdeviceptr ptr, size_t size) {
+    const int physical_device = ggml_cuda_get_physical_device(device);
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = physical_device;
+    CUmemGenericAllocationHandle handle;
+    if (cuMemCreate(&handle, size, &prop, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    const CUresult res = cuMemMap(ptr, size, 0, handle, 0);
+    CU_CHECK(cuMemRelease(handle));   // (the mapping keeps the memory until it is unmapped)
+    if (res != CUDA_SUCCESS) {
+        return false;
+    }
+    if (ggml_cuda_vmm_set_access(ptr, size, physical_device) != CUDA_SUCCESS) {
+        CU_CHECK(cuMemUnmap(ptr, size));
+        return false;
+    }
+    return true;
+}
+
+static void ggml_cuda_buffer_vmm_free(ggml_backend_cuda_buffer_context * ctx) {
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
+    for (size_t i = 0; i < ctx->vmm_mapped.size(); i++) {
+        if (ctx->vmm_mapped[i]) {
+            CU_CHECK(cuMemUnmap(base + i*ctx->vmm_chunk, ctx->vmm_chunk));
+        }
+    }
+    CU_CHECK(cuMemAddressFree(base, ctx->vmm_mapped.size()*ctx->vmm_chunk));
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_alloc_releasable(ggml_backend_buffer_type_t buft, size_t size) {
+    if (buft == nullptr || !ggml_backend_buft_is_cuda(buft)) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    if (!ggml_cuda_info().devices[device].vmm) {
+        return nullptr;
+    }
+    ggml_cuda_set_device(device);
+    // chunks of at least 8 MiB: few mappings for a pool of many GiB, and little left mapped at a released range's edges
+    const size_t gran  = ggml_cuda_info().devices[device].vmm_granularity;
+    const size_t chunk = ((std::max<size_t>(gran, 8u << 20) + gran - 1)/gran)*gran;
+    const size_t n     = (std::max<size_t>(size, 1) + chunk - 1)/chunk;
+    CUdeviceptr base = 0;
+    if (cuMemAddressReserve(&base, n*chunk, 0, 0, 0) != CUDA_SUCCESS) {
+        GGML_LOG_ERROR("%s: reserving %.2f MiB of addresses on device %d failed\n", __func__, n*chunk/1048576.0, device);
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) base);
+    ctx->vmm_chunk = chunk;
+    ctx->vmm_mapped.assign(n, 0);
+    for (size_t i = 0; i < n; i++) {
+        if (!ggml_cuda_vmm_map_chunk(device, base + i*chunk, chunk)) {
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d failed after %.2f MiB\n", __func__, size/1048576.0, device,
+                    i*chunk/1048576.0);
+            delete ctx;
+            return nullptr;
+        }
+        ctx->vmm_mapped[i] = 1;
+    }
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+// the chunks inside [offset, offset + size) go back to the driver; the bytes given back (0 for a buffer that is not releasable).
+// The caller makes sure no GPU work still reads or writes them
+static size_t ggml_backend_cuda_buffer_release_range(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return 0;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->vmm_chunk == 0) {
+        return 0;
+    }
+    ggml_cuda_set_device(ctx->device);
+    const size_t c  = ctx->vmm_chunk;
+    const size_t i0 = (offset + c - 1)/c;
+    const size_t i1 = std::min((offset + size)/c, ctx->vmm_mapped.size());
+    size_t released = 0;
+    for (size_t i = i0; i < i1; i++) {
+        if (ctx->vmm_mapped[i]) {
+            CU_CHECK(cuMemUnmap((CUdeviceptr) ctx->dev_ptr + i*c, c));
+            ctx->vmm_mapped[i] = 0;
+            released += c;
+        }
+    }
+    return released;
+}
+
+// memory for every released chunk that touches [offset, offset + size) again (its contents are undefined); false = the driver had
+// too little memory (the chunks that could not be mapped stay released, the call can be repeated)
+static bool ggml_backend_cuda_buffer_commit_range(ggml_backend_buffer_t buffer, size_t offset, size_t size) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return false;
+    }
+    ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    if (ctx->vmm_chunk == 0) {
+        return true;
+    }
+    ggml_cuda_set_device(ctx->device);
+    const size_t c  = ctx->vmm_chunk;
+    const size_t i0 = offset/c;
+    const size_t i1 = std::min((offset + size + c - 1)/c, ctx->vmm_mapped.size());
+    bool ok = true;
+    for (size_t i = i0; i < i1; i++) {
+        if (!ctx->vmm_mapped[i]) {
+            if (ggml_cuda_vmm_map_chunk(ctx->device, (CUdeviceptr) ctx->dev_ptr + i*c, c)) {
+                ctx->vmm_mapped[i] = 1;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+#else
+static void ggml_cuda_buffer_vmm_free(ggml_backend_cuda_buffer_context * ctx) {
+    GGML_UNUSED(ctx);
+}
+#endif
 
 ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     static std::mutex mutex;
@@ -7408,6 +7549,18 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_buffer_from_ptr") == 0) {   // a buffer over the VRAM pool's lent places
         return (void *)ggml_backend_cuda_buffer_from_ptr;
     }
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // the VRAM pool's memory given back to the driver at run time and taken again
+    if (strcmp(name, "ggml_backend_cuda_buffer_alloc_releasable") == 0) {
+        return (void *)ggml_backend_cuda_buffer_alloc_releasable;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_release_range") == 0) {
+        return (void *)ggml_backend_cuda_buffer_release_range;
+    }
+    if (strcmp(name, "ggml_backend_cuda_buffer_commit_range") == 0) {
+        return (void *)ggml_backend_cuda_buffer_commit_range;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_prewarm") == 0) {   // the cuBLAS handle + workspace now
         return (void *)ggml_backend_cuda_prewarm;
     }

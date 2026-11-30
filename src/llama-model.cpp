@@ -2832,6 +2832,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.copy_ahead           = params.moe_stream_copy_ahead;   // copy-ahead for GPU prompts (0 / 1 / 2)
         p1.vram_lend_prompt     = params.moe_stream_vram_lend_prompt != 0;
         p1.vram_lend_short      = std::max(1, params.moe_stream_vram_lend_short);
+        p1.vram_release         = params.moe_stream_vram_release != 0 || getenv("MOE_STREAM_TEST_VRAM_GIVE_MIB") != nullptr;   // (test only: the give switch)
         if ((params.moe_stream_auto_mask & 1u) != 0 && ms_pool_dev == nullptr) {
             p1.vram_free = 0;
             p1.vram_experts = 0;
@@ -5038,6 +5039,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_gpu_layers_cap          =*/ 0.52f,        // 52 % max whole-layer fraction
         /*.moe_stream_gpu_layers_uniform_max  =*/ 0,            // bounded by cap & floor
         /*.moe_stream_auto_mask        =*/ 0,      // no umbrella auto-enabled bits
+        /*.moe_stream_vram_release     =*/ 0,      // off (the VRAM pool in one plain buffer per group)
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

@@ -474,6 +474,7 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* weights_on_demand */ false,
     };
     return params;
 }
@@ -577,6 +578,7 @@ struct mtmd_context {
             /* cb_eval           */ ctx_params.cb_eval,
             /* cb_eval_user_data */ ctx_params.cb_eval_user_data,
             /* no_alloc          */ no_alloc,
+            /* weights_on_demand */ ctx_params.weights_on_demand && !no_alloc,
             /* progress_callback */ ctx_params.progress_callback,
             /* progress_callback_user_data */ ctx_params.progress_callback_user_data,
         };
@@ -2209,6 +2211,40 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
         return -1;
     }
     return clip_get_hparams(ctx->ctx_a)->audio_sample_rate;
+}
+
+bool mtmd_load_weights(mtmd_context * ctx, bool use_gpu) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    for (clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        if (c != nullptr && !clip_load_weights(c, use_gpu)) {
+            mtmd_free_weights(ctx);
+            return false;
+        }
+    }
+    return true;
+}
+
+void mtmd_free_weights(mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return;
+    }
+    for (clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        clip_free_weights(c);
+    }
+}
+
+bool mtmd_weights_loaded(const mtmd_context * ctx) {
+    if (ctx == nullptr) {
+        return false;
+    }
+    for (const clip_ctx * c : { ctx->ctx_v, ctx->ctx_a, ctx->ctx_gen_a }) {
+        if (c != nullptr && !clip_weights_loaded(c)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int mtmd_get_image_max_tokens(const mtmd_context * ctx) {

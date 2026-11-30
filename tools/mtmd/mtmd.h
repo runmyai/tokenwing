@@ -122,6 +122,10 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // if true, the encoders' weights are not loaded at init: tokenizing works from the model's hyperparameters,
+    // encoding needs mtmd_load_weights() first (default: false)
+    bool weights_on_demand;
 };
 
 MTMD_API const char * mtmd_default_marker(void);
@@ -152,6 +156,14 @@ MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 // get audio sample rate in Hz, for example 16000 for Whisper
 // return -1 if audio is not supported
 MTMD_API int mtmd_get_audio_sample_rate(const mtmd_context * ctx);
+
+// weights on demand (mtmd_context_params.weights_on_demand): load the encoders' weights and allocate their compute
+// buffers - on the context's device when use_gpu (and the context was made with use_gpu), else on the CPU; false =
+// not loaded, nothing left allocated. A context made without weights_on_demand has them loaded from the start
+MTMD_API bool mtmd_load_weights(mtmd_context * ctx, bool use_gpu);
+// free the weights, the compute buffers and the backends (tokenizing keeps working)
+MTMD_API void mtmd_free_weights(mtmd_context * ctx);
+MTMD_API bool mtmd_weights_loaded(const mtmd_context * ctx);
 
 // get maximum vision output tokens per image for dynamic-resolution vision models
 // return -1 if vision is not supported or model uses fixed resolution

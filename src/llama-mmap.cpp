@@ -715,7 +715,13 @@ struct llama_win_read_region {
                 if (filled[p] != 2) { p++; continue; }
                 size_t e = p;
                 while (e < b && filled[e] == 2) { e++; }
-                const DWORD rc = reclaim_fn ? reclaim_fn(base + p*PAGE, (e - p)*PAGE) : ERROR_BUSY;
+                DWORD rc = reclaim_fn ? reclaim_fn(base + p*PAGE, (e - p)*PAGE) : ERROR_BUSY;
+                if (rc != ERROR_SUCCESS && rc != ERROR_BUSY) {
+                    // a failed reclaim (ERROR_INVALID_PARAMETER for a range not wholly offered) leaves the pages offered, which
+                    // faults on touch and refuses a read into them: decommitted, they are committed fresh and read again as if taken
+                    VirtualFree(base + p*PAGE, (e - p)*PAGE, MEM_DECOMMIT);
+                    rc = ERROR_BUSY;
+                }
                 std::fill(filled.begin() + p, filled.begin() + e, rc == ERROR_SUCCESS ? 1 : 0);   // ERROR_BUSY: taken, to be read again
                 (rc == ERROR_SUCCESS ? n_reclaimed : n_taken) += e - p;
                 p = e;

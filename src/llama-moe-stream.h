@@ -1862,6 +1862,16 @@ struct llama_moe_stream {
     int64_t  el_psi_base = (int64_t) 128 << 20;    // opts psi=: a PSI event's give-back (doubling while the pressure goes on)
     int32_t  el_psi_run = 0; int64_t el_psi_last_us = 0;   // the PSI events in a row (each within 10 s of the last)
     int64_t  el_n_need_a = 0, el_n_need_psi = 0;   // mtx: the give-backs asked by reason (the other programs took RAM; a pressure event)
+    // Free RAM under keep-free beyond what is planned for, whoever took it (the other programs or this process's own growth) is given back
+    // at the next look, as a file cache shrinks to its free-memory target. A shortage under el_low_min is left alone (keep-free's slack)
+    int64_t  el_low_min = -1;                      // opts lowmin=: the least shortage given back (-1 = an eighth of keep-free, >= one slot)
+    int64_t  el_n_need_low = 0;                    // mtx: give-backs asked because free RAM was under keep-free
+    int64_t  el_low_owed = 0;                      // mtx: what those asked and no take-back has brought back yet: a take-back may start for it
+                                                   // with no release of the other programs (once the room is there and the settle time passed)
+    // Memory running out with every layer at its safety floor: the floor drops to the built-in minimum (2k + 4 per layer) until free RAM
+    // is back over keep-free - slower, but the engine keeps running
+    std::atomic<bool> el_emergency{false};
+    int64_t  el_n_emergency = 0;                   // elastic RAM's thread: the times the floor dropped
     void     el_ask_r(int64_t bytes, int reason, int64_t allowed);   // mtx held: el_ask with its reason (the checks)
     bool     el_test_give_oversize = false;        // TEST ONLY: the failure test
     bool     el_test_psi_off = false;   // TEST ONLY: MOE_STREAM_TEST_PSI_OFF - the PSI triggers not armed (identity runs)
@@ -1978,6 +1988,7 @@ struct llama_moe_stream {
     uint32_t rg_off_max   = 0;
     uint32_t rest_share() const { return n_slots - rg_off - np_off; }   // a layer's share at rest (the window's home size)
     void     rg_call_start(bool decode, int32_t n_tok);   // set_decode, after the window's call start
+    int64_t  ram_lend(int64_t bytes);                     // API (llama_moe_stream_ram_lend), no lock held, between calls
     // --moe-stream-nonpool-measured 1: the memory outside the pools from the run's own needs; a record next to the sidecar, one line per key
     bool        np_started = false;        // the first context's np_start ran
     std::string np_key, np_sidecar;        // the record's key; the sidecar's path

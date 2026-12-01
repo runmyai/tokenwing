@@ -7837,6 +7837,10 @@ bool llama_moe_stream_vram_take(llama_context * ctx) {
     return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->vx_take() : true;
 }
 
+int64_t llama_moe_stream_ram_lend(llama_context * ctx, int64_t bytes) {
+    return ctx && ctx->ctx_moe_stream() ? ctx->ctx_moe_stream()->ram_lend(bytes) : 0;
+}
+
 void llama_perf_context_reset(llama_context * ctx) {
     ctx->perf_reset();
 }

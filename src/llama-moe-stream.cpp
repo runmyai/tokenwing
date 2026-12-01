@@ -768,7 +768,8 @@ bool llama_moe_stream_win_job_capped() {
 // Windows, under a job memory cap: an allocation refused late in the load (another program in the job, or the plan's estimate short of the
 // margin) can fail anywhere - a small malloc in ggml_init asserts, an unchecked one faults - so no single place can stop cleanly. When the
 // process dies (a crash, or abort from an assert) with less room under the cap than the plan's margin, one line says so with the numbers,
-// so the cause is not a mystery (the job keeps no record of a hard limit hit). Installed once by the RAM plan when there is a cap
+// so the cause is not a mystery (the job keeps no record of a hard limit hit). The same without a cap when the system's commit room (RAM +
+// page file) is used up: Windows refuses the allocation, it does not stop a program for memory. Installed once by the RAM plan
 #ifdef _WIN32
 static const int64_t OS_CAP_DIE_ROOM = (int64_t) 1 << 30;   // = the Windows MOE_STREAM_CAP_MARGIN (defined below)
 static void os_cap_say_if_hit() {
@@ -777,13 +778,21 @@ static void os_cap_say_if_hit() {
         return;
     }
     const os_mem_cap c = os_mem_cap_get();
-    if (!c.has || c.room() >= OS_CAP_DIE_ROOM) {
+    if (c.has && c.room() < OS_CAP_DIE_ROOM) {
+        fprintf(stderr, "moe-stream: out of memory under the process memory cap (the job object's %s, %lld MiB; in use %lld MiB): an allocation "
+                "was refused and the engine cannot go on. Raise the cap, or close what else runs in it\n",
+                c.max_file.c_str(), (long long) (c.max >> 20), (long long) (c.cur >> 20));
+        fflush(stderr);
         return;
     }
-    fprintf(stderr, "moe-stream: out of memory under the process memory cap (the job object's %s, %lld MiB; in use %lld MiB): an allocation "
-            "was refused and the engine cannot go on. Raise the cap, or close what else runs in it\n",
-            c.has ? c.max_file.c_str() : "memory limit", (long long) (c.max >> 20), (long long) (c.cur >> 20));
-    fflush(stderr);
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && (int64_t) ms.ullAvailPageFile < OS_CAP_DIE_ROOM) {
+        fprintf(stderr, "moe-stream: out of memory: the computer's memory (RAM + page file) is used up (%lld MiB of commit left of %lld MiB): "
+                "an allocation was refused and the engine cannot go on\n", (long long) (ms.ullAvailPageFile >> 20),
+                (long long) (ms.ullTotalPageFile >> 20));
+        fflush(stderr);
+    }
 }
 static LONG WINAPI os_cap_crash_filter(EXCEPTION_POINTERS * e) {
     GGML_UNUSED(e);
@@ -3025,9 +3034,7 @@ llama_moe_stream::llama_moe_stream(
     const double pt_frac = os_page_table_fraction();
     // what the cap allows for pools + other_bytes together: (room - margin - the VRAM it also charges)/(1 + page tables); -1 = no cap
     const int64_t cap_gpu = own_cap.has ? os_cap_gpu_charge() : 0;
-    if (own_cap.has) {
-        os_cap_install_crash_note();
-    }
+    os_cap_install_crash_note();   // (Windows: a line when the process dies with its memory used up; elsewhere nothing)
 #ifdef _WIN32
     // a job's commit limit counts the zero block too, although it holds no RAM (charged by the plan below only when it is written)
     const int64_t cap_zero = own_cap.has && zero_block_free(hugepages || pin) ? (int64_t) block_total*n_expert_use : 0;
@@ -10247,8 +10254,33 @@ void llama_moe_stream::vx_pad_clean() {
     vx_pad_us     += ggml_time_us() - t0;
 }
 
+// TEST ONLY: MOE_STREAM_TEST_GRAB=N@K[:R] - at the end of reply word K this process takes N MiB of RAM of its own (written, so it is
+// really held), let go at word R if given: the engine's own growth outside the RAM plan, for the free-memory rule's tests
+static void moe_stream_test_grab(int64_t word) {
+    static const char * env = getenv("MOE_STREAM_TEST_GRAB");
+    if (env == nullptr) {
+        return;
+    }
+    static long long mib = 0, at = -1, rel = -1;
+    static const bool parsed = sscanf(env, "%lld@%lld:%lld", &mib, &at, &rel) >= 2;
+    static std::vector<char> held;
+    if (!parsed || mib <= 0) {
+        return;
+    }
+    if (word == at && held.empty()) {
+        held.assign((size_t) mib << 20, 1);
+        fprintf(stderr, "llama_moe_stream: TEST ONLY: GRAB - %lld MiB of this process's own taken at reply word %lld\n", mib, (long long) word);
+    } else if (word == rel && !held.empty()) {
+        std::vector<char>().swap(held);
+        fprintf(stderr, "llama_moe_stream: TEST ONLY: GRAB - let go at reply word %lld\n", (long long) word);
+    }
+}
+
 void llama_moe_stream::end_call(bool complete) {
     const bool tt = moe_tt_on() && !decode_phase;   // TEST ONLY (prompt calls)
+    if (complete && decode_phase) {
+        moe_stream_test_grab(n_tok_outer);
+    }
     if (vx_test_pad_check && complete) {
         std::lock_guard<std::mutex> lock(mtx);
         vx_pad_check(decode_phase ? "after a decode call" : "after a prompt call");
@@ -22076,6 +22108,7 @@ void llama_moe_stream::el_parse_opts() {
         else if (k == "refillio") { el_refill_io = atoi(v.c_str()); }
         else if (k == "bandpace") { el_band_pace = std::max<int64_t>(1, atoll(v.c_str())); }
         else if (k == "psifloor") { el_psi_floor = el_parse_size(v); }
+        else if (k == "lowmin")  { el_low_min  = el_parse_size(v); }
         else if (k == "settle")  { el_cool_s = atof(v.c_str()); }
         else if (k == "min")     { el_min_opt = v == "auto" ? -1 : el_parse_size(v); }
         else if (k == "softmin") { el_soft_min_pct = atof(v.c_str()); el_soft_min_set = true; }
@@ -22089,7 +22122,7 @@ void llama_moe_stream::el_parse_opts() {
         else if (k == "lookmax") { el_look_max_ms = atoi(v.c_str()); }
         else if (k == "refillstep") { el_refill_step = el_parse_size(v); }
         else if (k == "refillms")   { el_refill_ms = atoi(v.c_str()); }
-        else { fprintf(stderr, "llama_moe_stream: --moe-stream-elastic-opts: unknown key '%s' ignored (keys: keep, follow, psi, psifloor, settle, min, softmin, discard, band, age, bandpace, refillio, idlelook, wide, fill, step, refillstep, refillms, cool, stall, ceiling, lookmin, lookmax)\n", k.c_str()); }
+        else { fprintf(stderr, "llama_moe_stream: --moe-stream-elastic-opts: unknown key '%s' ignored (keys: keep, follow, lowmin, psi, psifloor, settle, min, softmin, discard, band, age, bandpace, refillio, idlelook, wide, fill, step, refillstep, refillms, cool, stall, ceiling, lookmin, lookmax)\n", k.c_str()); }
     });
     el_parse_kv(p1.share_opts, [this](const std::string & k, const std::string & v) {
         if      (k == "step")  { sh_step_pct  = atof(v.c_str()); }
@@ -22141,6 +22174,9 @@ void llama_moe_stream::el_parse_opts() {
         }
         if (el_psi_floor < 0) {   // not set: under keep-free
             el_psi_floor = p1.ram_margin;
+        }
+        if (el_low_min < 0) {     // not set: an eighth of keep-free (a smaller dip stays inside keep-free's own slack)
+            el_low_min = p1.ram_margin/8;
         }
         fix(el_cool_s < 0, el_cool_s, 30.0, "settle");
         fix(el_stall_us <= 0 || el_stall_us > 2000000, el_stall_us, 100000, "stall");
@@ -22262,12 +22298,14 @@ void llama_moe_stream::el_parse_opts() {
         el_dz_on = el_dz_ok;   // (off again in create_pool if a pool is not fresh)
         el_dz_touch = os_dio_needs_touch();
         fprintf(stderr, "%s: elastic RAM on - the pools start as the fixed pools do (keep-free %.0f MiB%s) and then follow the other "
-                "programs' memory (what they hold in RAM or in swap, without the file cache; the engine's own memory does not move it): "
-                "once they hold %.0f MiB more than the pools' size is matched to, that much is given back; once they hold that much less "
-                "and nothing needed RAM for %.0f s, it is taken back in steps of %.0f MiB, never past keep-free; a memory-pressure event "
+                "programs' memory (what they hold in RAM or in swap, without the file cache): once they hold %.0f MiB more than the pools' "
+                "size is matched to, that much is given back; once they hold that much less and nothing needed RAM for %.0f s, it is taken "
+                "back in steps of %.0f MiB, never past keep-free; free RAM %.0f MiB or more under keep-free beyond what is planned for, "
+                "whoever took it (this process too), is given back at once; a memory-pressure event "
                 "with less than %.0f MiB free gives back %.0f MiB (doubling while it goes on); a look every %d ms (%d ms with no request "
                 "running, %d ms while the other programs' memory moves); %s\n", __func__,
                 p1.ram_margin/1048576.0, p1.ram_margin_set ? ", set" : "", el_follow/1048576.0, el_cool_s, el_refill_step/1048576.0,
+                el_low_min/1048576.0,
                 el_psi_floor/1048576.0, el_psi_base/1048576.0, el_look_max_ms, el_idle_look_ms, el_look_min_ms,
                 el_dz_ok ? format("the discardable BAND: up to %.0f %% of each layer's slots marked discardable, least valuable first, once their "
                 "expert went unused for %lld reply words (fewer as the other programs' growth nears the follow step) (MADV_FREE: the OS takes "
@@ -22307,7 +22345,11 @@ uint32_t llama_moe_stream::el_cap_slots(uint32_t n0, size_t block_total, int32_t
 
 int32_t llama_moe_stream::el_floor(const llama_moe_stream_layer & sl) const {
     GGML_UNUSED(sl);
-    const int32_t hard = std::max<int32_t>(2*(int32_t) n_expert_used + 4, el_min_layer);   // the min= option (el_start)
+    const int32_t base = 2*(int32_t) n_expert_used + 4;   // the built-in minimum: what a token's experts and its guesses need
+    if (el_emergency.load(std::memory_order_relaxed)) {
+        return base;   // memory running out with every layer at its safety floor (el_loop): down to the minimum, slower but running
+    }
+    const int32_t hard = std::max<int32_t>(base, el_min_layer);   // the min= option (el_start)
     if (!sh_on || il_of_moe.empty()) {
         return hard;
     }
@@ -23456,11 +23498,14 @@ void llama_moe_stream::el_take(int mode, const el_mem & m) {
     const int64_t xc   = el_test_fake_squeeze > 0 ? 0 : el_x_committed();
     // What a take-back may take: what the other programs released since the pools' size last matched them - a release of the follow
     // step or more starts one, and once started it goes on until all of it is taken - and never more than leaves keep-free free
-    // (TEST ONLY KEEP_SKIP: two steps past keep-free, whatever was released)
+    // (TEST ONLY KEEP_SKIP: two steps past keep-free, whatever was released). What was given back for free RAM under keep-free (the
+    // give counted it as held by the others, el_give) starts one too, once the room is there: a shortage of the process's own may be
+    // smaller than the follow step, and that room would never come back
     const int64_t room  = free_now - xc - p1.ram_margin + (el_test_keep_skip ? 2*el_step : 0);
     const int64_t freed = el_test_keep_skip ? room : el_ref_others != INT64_MIN && el_others_seen != INT64_MIN ? el_ref_others - el_others_seen : 0;
     const int64_t avail_now = m.avail;
-    if ((!el_taking && freed < el_follow) || freed < (int64_t) blk || room < (int64_t) blk) {
+    const bool    may_start = freed >= el_follow || el_low_owed >= (int64_t) blk;
+    if ((!el_taking && !may_start) || freed < (int64_t) blk || room < (int64_t) blk) {
         if (freed >= el_follow && room < (int64_t) blk) {
             // released, but the free room is not there (it was held in swap, or the engine's own memory grew): nothing to follow
             el_ref_others = el_others_seen;
@@ -23508,6 +23553,7 @@ void llama_moe_stream::el_take(int mode, const el_mem & m) {
     }
     el_recount();
     el_ref_others      -= el_ref_others != INT64_MIN && !el_test_keep_skip ? got*(int64_t) blk : 0;   // the size matches that much less held by the others
+    el_low_owed         = std::max<int64_t>(0, el_low_owed - got*(int64_t) blk);
     el_taken_slots     += got;
     el_n_take          += 1;
     el_last_change_word = n_tok_outer;
@@ -23985,13 +24031,13 @@ void llama_moe_stream::rg_call_start(bool decode, int32_t n_tok) {
     if (test_log && !decode) {
         fprintf(stderr, "llama_moe_stream: RG_LOG prompt call of %d words: need %.1f MiB, %u slots per layer given back\n", n_tok, need/1048576.0, rg_off);
     }
-    if (test_off || il_of_moe.empty() || n_slots == 0 || (need == 0 && (rg_off == 0 || !decode) && (test_give == 0 || decode))) {
+    // Every prompt call looks, and every 32nd reply word: memory may also run short with no prompt - this process's own growth (a table
+    // read into RAM, the GPU driver's buffers) or another program - and the fixed pools then give way too instead of the process
+    // running out (an emergency only: a shortage under lowmin stays inside keep-free's slack). The first word after a prompt looks
+    if (test_off || il_of_moe.empty() || n_slots == 0 || (decode && rg_wait-- > 0)) {
         return;
     }
-    if (need == 0 && rg_wait-- > 0) {
-        return;
-    }
-    rg_wait = decode ? 256 : 0;   // (the first word after a prompt looks)
+    rg_wait = decode ? 32 : 0;
     int64_t room = -1;
     const os_mem_cap cap = os_mem_cap_get();
     if (cap.has) {
@@ -24001,7 +24047,8 @@ void llama_moe_stream::rg_call_start(bool decode, int32_t n_tok) {
         if (avail < 0) {
             return;   // no way to know the room on this system: the pools stay as planned
         }
-        room = avail - p1.ram_margin;
+        // (Windows: the commit room too - RAM + page file; when it is used up an allocation fails even with RAM free)
+        room = std::min(avail, el_win_commit_free()) - p1.ram_margin;
     }
     std::unique_lock<std::mutex> lock(mtx);
     int64_t promised = 0, row = 0;   // row: one slot in every streamed layer
@@ -24021,7 +24068,9 @@ void llama_moe_stream::rg_call_start(bool decode, int32_t n_tok) {
         fprintf(stderr, "llama_moe_stream: RG_LOG %s call: room %.0f MiB (cap %s), promised %.0f MiB, short %.0f MiB\n", decode ? "decode" : "prompt",
                 room/1048576.0, cap.has ? cap.path.c_str() : "none", promised/1048576.0, short_b/1048576.0);
     }
-    if (short_b > 0) {
+    // A prompt's own need is met at once; a shortage with no need (memory taken since) from lowmin up
+    const bool give = short_b > 0 && (need > 0 || (test_give > 0 && !decode) || short_b >= std::max(el_low_min, row));
+    if (give) {
         const uint32_t floor = (uint32_t) std::min<int64_t>(rest_share(), el_low_keep());
         int64_t n = std::min<int64_t>((short_b + row - 1)/row, (int64_t) rest_share() - floor);
         std::vector<std::vector<int32_t>> cand(il_of_moe.size());
@@ -24065,11 +24114,19 @@ void llama_moe_stream::rg_call_start(bool decode, int32_t n_tok) {
             n_rg_give  += 1;
             el_recount();   // the waves' width follows (graph_gen moves with it)
         }
-        fprintf(stderr, "llama_moe_stream: gave back %lld slots per layer for a %d-word prompt (the call needs %.0f MiB of its own, %.0f MiB "
-                "free under the memory limit after %.0f MiB promised to empty slots; %u of %u slots per layer on)%s\n", (long long) std::max<int64_t>(n, 0),
-                n_tok, need/1048576.0, room/1048576.0, promised/1048576.0, rest_share(), n_slots,
-                n*row < short_b ? " - short of what it needs (the floor or slots in use)" : "");
-    } else if (rg_off > 0 && decode) {
+        if (need > 0) {
+            fprintf(stderr, "llama_moe_stream: gave back %lld slots per layer for %s (it needs %.0f MiB of its own, %.0f MiB "
+                    "free under the memory limit after %.0f MiB promised to empty slots; %u of %u slots per layer on)%s\n", (long long) std::max<int64_t>(n, 0),
+                    n_tok > 0 ? format("a %d-word prompt", n_tok).c_str() : "memory this process is about to use outside the RAM plan",
+                    need/1048576.0, room/1048576.0, promised/1048576.0, rest_share(), n_slots,
+                    n*row < short_b ? " - short of what it needs (the floor or slots in use)" : "");
+        } else {
+            fprintf(stderr, "llama_moe_stream: memory is running short (%.0f MiB under keep-free %.0f MiB): gave back %lld slots per layer of the "
+                    "fixed pools - they are read from the SSD again when needed (%u of %u slots per layer on)%s\n", short_b/1048576.0,
+                    p1.ram_margin/1048576.0, (long long) std::max<int64_t>(n, 0), rest_share(), n_slots,
+                    n*row < short_b ? " - short of what it needs (the floor or slots in use)" : "");
+        }
+    } else if (rg_off > 0 && decode && short_b <= 0) {
         int64_t n = std::min<int64_t>(rg_off, (room - promised)/row);   // room - promised >= 0 here
         if (n > 0) {
             // The same count in every layer (one home size, one wave width), and only what was really
@@ -24106,6 +24163,29 @@ void llama_moe_stream::rg_call_start(bool decode, int32_t n_tok) {
             fprintf(stderr, "llama_moe_stream: took back %lld slots per layer (%u of %u on)\n", (long long) n, rest_share(), n_slots);
         }
     }
+}
+
+// See the header (llama_moe_stream_ram_lend). Elastic RAM lends as for a prompt's own working memory (given back at the next call's end,
+// el_self_release); the fixed pools give back as for a prompt's need and take it back at a later reply word (rg_call_start)
+int64_t llama_moe_stream::ram_lend(int64_t bytes) {
+    if (bytes <= 0 || il_of_moe.empty() || n_slots == 0) {
+        return 0;
+    }
+    const int64_t blk = (int64_t) layers[il_of_moe[0]]->block_bytes;
+    if (el_on) {
+        const el_mem m = el_read_mem();
+        std::lock_guard<std::mutex> lock(mtx);
+        const int64_t lent0 = el_self_lent_slots;
+        el_self_call_start(bytes, m);
+        return (el_self_lent_slots - lent0)*blk;
+    }
+    if (sh_on) {
+        return 0;
+    }
+    const uint32_t off0 = rg_off;
+    rg_need = bytes;
+    rg_call_start(/* decode = */ false, 0);
+    return (int64_t) (rg_off - off0)*(int64_t) il_of_moe.size()*blk;
 }
 
 void llama_moe_stream::el_at_layer(llama_moe_stream_layer & sl, bool decode, int32_t wave, int64_t n_tok) {
@@ -24566,7 +24646,7 @@ void llama_moe_stream::el_check_wave_need(const char * where) const {
     }
 }
 
-// mtx held: an ask with its reason (1: the other programs took RAM, 3: a memory-pressure event). The check: never more asked than that
+// mtx held: an ask with its reason (1: the other programs took RAM, 2: free RAM under keep-free, 3: a memory-pressure event). The check: never more asked than that
 // need (+ one slot)
 void llama_moe_stream::el_ask_r(int64_t bytes, int reason, int64_t allowed) {
     if (bytes <= 0) {
@@ -24575,9 +24655,9 @@ void llama_moe_stream::el_ask_r(int64_t bytes, int reason, int64_t allowed) {
     const int64_t blk = il_of_moe.empty() ? 0 : (int64_t) layers[il_of_moe[0]]->block_bytes;
     if (el_check && bytes > allowed + blk) {
         moe_stream_fail("elastic check (the rule): a give-back of %.0f MiB, more than its need asked (%.0f MiB, %s)", bytes/1048576.0,
-                allowed/1048576.0, reason == 1 ? "what the other programs took" : "a memory-pressure event");
+                allowed/1048576.0, reason == 1 ? "what the other programs took" : reason == 2 ? "free RAM under keep-free" : "a memory-pressure event");
     }
-    (reason == 1 ? el_n_need_a : el_n_need_psi) += 1;
+    (reason == 1 ? el_n_need_a : reason == 2 ? el_n_need_low : el_n_need_psi) += 1;
     el_ask(bytes);
 }
 
@@ -24694,7 +24774,8 @@ void llama_moe_stream::el_short(int64_t bytes, int reason, int64_t allowed) {
         return;   // (said already: the same need, still waiting for the running call's end)
     }
     fprintf(stderr, "llama_moe_stream: elastic RAM %s %.0f MiB at %.3f s: our empty slots switched off first %.0f MiB; %.1f ms; %s%s\n",
-            reason == 3 ? "memory-pressure event," : "the other programs took", bytes/1048576.0, t0/1e6, eg/1048576.0,
+            reason == 3 ? "memory-pressure event," : reason == 2 ? "free RAM under keep-free by" : "the other programs took", bytes/1048576.0,
+            t0/1e6, eg/1048576.0,
             (ggml_time_us() - t0)/1e3, what, ask > 0 ? format(": give back %.0f MiB", ask/1048576.0).c_str() : "");
 }
 
@@ -24864,6 +24945,7 @@ void llama_moe_stream::el_loop() {
 #endif
         el_looks += 1;
         int64_t short_bytes = 0, short_allow = 0;
+        int     short_reason = 1;
         if (!stop_now) {
             int64_t taken = 0;
             const int64_t prev_room = el_last_room_bytes.load(std::memory_order_relaxed);
@@ -24943,6 +25025,43 @@ void llama_moe_stream::el_loop() {
                 el_last_obj_us = now;
                 el_n_trigger  += 1;
             }
+            // (c) free RAM under keep-free beyond what is planned for, whoever took it - the other programs, or this process's own growth
+            // (the GPU driver's buffers, a table read into RAM, a buffer larger than its estimate): that much goes back now, as a file
+            // cache shrinks to its free-memory target, and no take-back until it has been over keep-free for the settle time. What is
+            // planned does not count: a prompt's own working memory is lent for before the call (el_self_call_start), the start fill's
+            // and a take-back's switched-on empty slots are in `committed`. A shortage under lowmin stays inside keep-free's slack
+            const int64_t blk_b     = il_of_moe.empty() ? 0 : (int64_t) layers[il_of_moe[0]]->block_bytes;
+            const int64_t low_short = room >= 0 && !filling ? p1.ram_margin - x : 0;
+            if (low_short <= 0 && el_emergency.load(std::memory_order_relaxed)) {
+                el_emergency.store(false, std::memory_order_relaxed);
+                fprintf(stderr, "llama_moe_stream: elastic RAM: free RAM is over keep-free again at %.3f s - the safety floor is back\n", now/1e6);
+            }
+            // Memory running out (under half of keep-free free) with every layer at its safety floor: the floor drops to the built-in
+            // minimum until free RAM is over keep-free again - slower replies, but the engine keeps running
+            bool above_low = above;
+            if (!above && low_short > p1.ram_margin/2 && !el_emergency.load(std::memory_order_relaxed) && !el_test_give_ignore) {
+                bool at_floor = true;
+                for (const int32_t il : il_of_moe) {
+                    at_floor = at_floor && (int32_t) layers[il]->share <= el_floor(*layers[il]);
+                }
+                if (at_floor) {
+                    el_emergency.store(true, std::memory_order_relaxed);
+                    el_n_emergency += 1;
+                    above_low = el_givable_any();
+                    fprintf(stderr, "llama_moe_stream: elastic RAM: memory is running out at %.3f s (free %.0f MiB, keep-free %.0f MiB) with every "
+                            "layer at its safety floor - cached experts go below it, down to %d per layer: slower, the engine keeps running\n",
+                            now/1e6, x/1048576.0, p1.ram_margin/1048576.0, 2*(int32_t) n_expert_used + 4);
+                }
+            }
+            if (low_short >= std::max(el_low_min, blk_b) && above_low && !el_test_give_ignore) {
+                el_last_obj_us = now;
+                el_low_owed    = std::max(el_low_owed, low_short);
+                if (low_short > short_bytes) {   // (one ask covers both rules: the larger need)
+                    short_bytes  = low_short;
+                    short_allow  = std::max(short_allow, low_short);
+                    short_reason = 2;
+                }
+            }
             // the check: with that much taken by the other programs and a layer above its floor, a look must ask for a give-back
             below = grown >= el_follow && above && !trig ? below + 1 : 0;
             if (el_check && below >= 3) {
@@ -24965,7 +25084,7 @@ void llama_moe_stream::el_loop() {
             }
         }
         if (short_bytes > 0) {
-            el_short(short_bytes, 1, short_allow);
+            el_short(short_bytes, short_reason, short_allow);
         }
         if (wait_failed) {
             fprintf(stderr, "llama_moe_stream: elastic RAM's thread ends: wait failed (%s) - no more give-backs on pressure or swap\n",
@@ -24986,8 +25105,9 @@ void llama_moe_stream::el_loop() {
 #if EL_OS_WIN32
         // Windows' low-memory notification is a level (free RAM under a threshold the system picks, about 1 GiB on a 32 GB PC), not Linux's
         // stall signal: a long prompt's own working memory reaches it on a quiet PC (free 1.9 -> 1.14 GiB at a 32k Ling prompt's end, elastic
-        // off too), and the answer was a 1.1 s tidy-up for 128 MiB. So it is a need only when the other programs hold more than the pools'
-        // size is matched to by a quarter of the follow step - the engine's own memory does not move elastic RAM
+        // off too), and the answer was a 1.1 s tidy-up for 128 MiB. So the event's fixed give-back is only for the other programs holding
+        // more than the pools' size is matched to by a quarter of the follow step; a shortage of the engine's own was answered by the look
+        // the event woke (rule (c)), sized to what is missing
         const bool others_took = el_others_grown.load(std::memory_order_relaxed) >= el_follow/4;
 #else
         const bool others_took = true;
@@ -25077,10 +25197,11 @@ void llama_moe_stream::el_print_stats() const {
                 (long long) el_n_self_lend, (long long) el_self_lent_slots, (long long) el_n_self_restore);
     }
     fprintf(stderr, "llama_moe_stream: elastic RAM: the rule: give-backs asked because the other programs took RAM %lld (looks that found it "
-            "%lld), on a memory-pressure event %lld; frees during a call by elastic RAM's thread %lld (%lld slots); take-backs while idle %lld, "
+            "%lld), because free RAM was under keep-free %lld (the safety floor dropped %lld times), on a memory-pressure event %lld; frees during a call by elastic RAM's thread %lld (%lld slots); take-backs while idle %lld, "
             "at a reply word's end %lld, looks that waited for the settle time %lld; the thread: %lld looks (%lld with no request running, "
             "%lld at the fastest pace), %.3f s of CPU over %.1f s\n",
-            (long long) el_n_need_a, (long long) el_n_trigger, (long long) el_n_need_psi, (long long) el_n_now_give, (long long) el_n_now_slots,
+            (long long) el_n_need_a, (long long) el_n_trigger, (long long) el_n_need_low, (long long) el_n_emergency, (long long) el_n_need_psi,
+            (long long) el_n_now_give, (long long) el_n_now_slots,
             (long long) el_n_idle_take, (long long) el_n_word_take, (long long) el_n_settle_wait, (long long) el_looks.load(),
             (long long) el_n_looks_idle, (long long) el_n_fast_looks, el_thread_cpu_s, el_thread_wall_s);
     if (el_on) {   // the discardable band

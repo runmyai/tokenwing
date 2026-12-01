@@ -1573,6 +1573,7 @@ public:
     bool               mmproj_od      = false;
     ggml_backend_dev_t mmproj_od_dev  = nullptr;
     int64_t            mmproj_od_need = 0;
+    int64_t            mmproj_od_need_ram = 0;   // what the encode takes in RAM when it runs on the CPU (every device's part, measured at start)
     bool               mmproj_od_gave = false;   // the VRAM pool gave memory back for the loaded weights
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
@@ -1920,11 +1921,21 @@ private:
                 }
             }
         }
+        // on the CPU: the RAM pools make room for it first, so it does not push the process past the RAM it keeps free
+        const auto lend_ram = [&]() {
+            if (!params_base.moe_stream.empty() && mmproj_od_need_ram > 0) {
+                llama_moe_stream_ram_lend(ctx_tgt, mmproj_od_need_ram);
+            }
+        };
+        if (!use_gpu) {
+            lend_ram();
+        }
         bool ok = mtmd_load_weights(mctx, use_gpu);
         if (!ok && use_gpu) {
             mmproj_od_take();
             SRV_WRN("%s", "[mtmd] the vision encoder did not fit on the GPU - it runs on the CPU\n");
             use_gpu = false;
+            lend_ram();
             ok = mtmd_load_weights(mctx, false);
         }
         if (!ok) {
@@ -2104,13 +2115,15 @@ private:
 
         // on demand: nothing is kept free for the projector at start; the encode makes its room (see mmproj_od_load)
         if (mmproj_od) {
-            mmproj_od_dev  = nullptr;
-            mmproj_od_need = 0;
+            mmproj_od_dev      = nullptr;
+            mmproj_od_need     = 0;
+            mmproj_od_need_ram = 0;
             for (const auto & [dev, size] : mmproj_usage.backend_mem_usage) {
                 if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     mmproj_od_dev   = mmproj_od_dev ? mmproj_od_dev : dev;
                     mmproj_od_need += (int64_t) size;
                 }
+                mmproj_od_need_ram += (int64_t) size;   // (on the CPU every part is in RAM)
             }
             if (!params_base.moe_stream.empty()) {
                 params_base.moe_stream_vram_release = 1;   // the VRAM pool can give memory back at run time

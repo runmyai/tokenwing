@@ -2286,6 +2286,11 @@ extern "C" {
     // itself. false = the driver could not give the memory back yet (the places stay unused, a later call tries again)
     LLAMA_API bool    llama_moe_stream_vram_take(struct llama_context * ctx);
 
+    // `bytes` of RAM this process is about to use for a while outside the RAM plan (a vision encoder loaded on the CPU): with --moe-stream
+    // the RAM pools make room for it now - elastic RAM lends it until the next call has ended, the fixed pools give back what free RAM
+    // lacks and take it back once the room is there again. Returns the bytes made free (0: there was room, or no pools). Only between calls
+    LLAMA_API int64_t llama_moe_stream_ram_lend(struct llama_context * ctx, int64_t bytes);
+
     // what --moe-stream would do for a model and a sidecar
     struct llama_moe_stream_plan {
         char model_path[256];

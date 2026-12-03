@@ -12684,7 +12684,7 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
         }
         us_dirty = true;
     }
-    if (!sl.vf_recent.empty() && wave == 0) {   // VRAM follow: AI-der's counts, +1 per pick (prompts and replies)
+    if (!sl.vf_recent.empty() && decode_phase && wave == 0) {   // VRAM follow: decode counts only (prompt bulk never decays and would poison ranks + hysteresis)
         for (int64_t i = 0; i < n; i++) {
             const int32_t e = ids[i];
             sl.vf_recent[e] += sl.vf_recent[e] < UINT32_MAX ? 1 : 0;
@@ -16145,28 +16145,6 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
                 fprintf(stderr, "%s: tail waves (the gather copy) are off: %s - GPU waves keep the scheduler's pool copy\n", __func__, tailw_why.c_str());
             }
         }
-        // Copy-ahead: one set needs the GPU's "gate/up done" marks (registered with needed-early's GPU producer). The set count
-        // is decided by the GPU's room, not by the free RAM - value 1 = two sets when one set costs at most a quarter of the pool's room
-        // (free VRAM - the zero slices - keep-free - growth; Flint: ~835 MiB of ~5.1 GiB), else one; 2 = one set; 3 = two sets.
-        // (The quarter is a start value for the tuner.) Two sets serve every GPU-wave prompt: each step alternates the set
-        if (p1.copy_ahead) {
-            const auto & Gt  = vx_groups[(size_t) tail_group];
-            const int64_t set_b = T*((int64_t) (2*ggml_row_size(Gt.t_gate, Gt.ne_gate[0])*Gt.ne_gate[1]) +
-                                     (int64_t) (ggml_row_size(Gt.t_down, Gt.ne_down[0])*Gt.ne_down[1]));
-            const int64_t room  = (int64_t) vfree - bytes_zero - p1.vram_free - vx_growth_used;
-            ca_two_room = room > 0 && 4*set_b <= room;
-            const bool two = p1.copy_ahead == 3 || (p1.copy_ahead == 1 && ca_two_room);
-            fprintf(stderr, "%s: --moe-stream-copy-ahead %d: one set of copy places = %lld places, %.1f MiB; the pool's room %.1f MiB -> %s\n", __func__,
-                    p1.copy_ahead, (long long) T, set_b/1048576.0, room/1048576.0, two ? "two sets" : "one set");
-            const char * why = !tailw_ready ? (tailw_why.empty() ? "tail waves do not run here" : tailw_why.c_str())
-                             : !two && !ca_done_ok ? "one copy set needs the GPU's \"gate/up done\" marks (needed-early's GPU producer, NVIDIA)" : "";
-            ca_want     = why[0] == 0;
-            ca_p2       = ca_want && !two;
-            ca_one_wave = ca_want && ca_all_held;
-            if (!ca_want) {
-                fprintf(stderr, "%s: --moe-stream-copy-ahead: off - %s\n", __func__, why);
-            }
-        }
         if (!same_ne) {
             tail_why = "a layer's three pools differ in size";
             tail_proj.clear();
@@ -16205,6 +16183,26 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
                 const int64_t a  = std::max<int64_t>((gu + pd[1] + 2*nb_g0 - 1)/(2*nb_g0), (T*sd + pd[2] + nb_d0 - 1)/nb_d0);   // down in the down tail
                 const int64_t b  = (gu + gap(pd[1]) + T*sd + pd[2] + 2*nb_g0 - 1)/(2*nb_g0);                                // down right after up
                 n_need = std::max<int64_t>(n_need, std::min(a, b));
+            }
+            // Copy-ahead: require both the base quarter-room bound on T (4*set_b_t <= room, preserving single-format
+            // behavior) AND that two multi-format sets (2*set_b) consume at most 3/4 of pool room (8*set_b <= 3*room,
+            // leaving >= 25% for permanent hot experts on mixed-quant models). Value 1 = auto; 2 = one set; 3 = two sets.
+            if (p1.copy_ahead) {
+                const int64_t set_b_t = T*(2*nb_g0 + nb_d0);
+                const int64_t set_b   = n_need*(2*nb_g0 + nb_d0);
+                const int64_t room    = (int64_t) vfree - bytes_zero - p1.vram_free - vx_growth_used;
+                ca_two_room = room > 0 && 4*set_b_t <= room && 8*set_b <= 3*room;
+                const bool two = p1.copy_ahead == 3 || (p1.copy_ahead == 1 && ca_two_room);
+                fprintf(stderr, "%s: --moe-stream-copy-ahead %d: one set of copy places = %lld places (T=%lld), %.1f MiB; the pool's room %.1f MiB -> %s\n", __func__,
+                        p1.copy_ahead, (long long) n_need, (long long) T, set_b/1048576.0, room/1048576.0, two ? "two sets" : "one set");
+                const char * why = !tailw_ready ? (tailw_why.empty() ? "tail waves do not run here" : tailw_why.c_str())
+                                 : !two && !ca_done_ok ? "one copy set needs the GPU's \"gate/up done\" marks (needed-early's GPU producer, NVIDIA)" : "";
+                ca_want     = why[0] == 0;
+                ca_p2       = ca_want && !two;
+                ca_one_wave = ca_want && ca_all_held;
+                if (!ca_want) {
+                    fprintf(stderr, "%s: --moe-stream-copy-ahead: off - %s\n", __func__, why);
+                }
             }
             tail_off_g.assign(vx_groups.size(), { 0, 0, 0 });
             tail_dn_r1.assign(vx_groups.size(), 0);
@@ -17274,11 +17272,16 @@ void llama_moe_stream::vf_setup(ggml_backend_dev_t dev) {
         bounce = format("pageable (--moe-stream-vram-follow-pinned 0): copies straight from the RAM slot");
         if (p1.vram_follow_pinned) {
             ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
-            vf_bounce_buf = hbt ? ggml_backend_buft_alloc_buffer(hbt, nb) : nullptr;
+            const size_t stride = GGML_PAD(nb, 256);
+            vf_bounce_buf = hbt ? ggml_backend_buft_alloc_buffer(hbt, 2*stride) : nullptr;
             // CUDA's host buffer type falls back to a pageable CPU buffer - then copy straight from the slot
             if (vf_bounce_buf && ggml_backend_buffer_get_type(vf_bounce_buf) == hbt && ggml_backend_buffer_is_host(vf_bounce_buf)) {
-                vf_bounce = (uint8_t *) ggml_backend_buffer_get_base(vf_bounce_buf);
-                bounce = format("pinned %.2f MB (%s)", nb/1e6, ggml_backend_buft_name(hbt));
+                vf_bounce        = (uint8_t *) ggml_backend_buffer_get_base(vf_bounce_buf);
+                vf_bounce_stride = stride;
+                for (int h = 0; h < 2; ++h) {
+                    vf_up_ev[h] = ggml_backend_event_new(dev);
+                }
+                bounce = format("pinned 2x%.2f MB (%s)", stride/1e6, ggml_backend_buft_name(hbt));
             } else {
                 if (vf_bounce_buf) {
                     ggml_backend_buffer_free(vf_bounce_buf);
@@ -17722,9 +17725,46 @@ void llama_moe_stream::vf_cb_take(vf_job_t & j) {
         return;
     }
     if (B.slot_state[v] != MOE_STREAM_SLOT_EMPTY) {
-        // decay: the values; lru (the only other policy the copy-back allows): the last-use stamps
-        const bool above = policy == MOE_STREAM_POLICY_DECAY && decode_phase ? vf_keep_value(B, e) > p1_value(B, v)
-                                                                             : B.vf_cb_stamp[e] > B.slot_last_use[v];
+        // decay: the values; lru (the only other policy the copy-back allows): the last-use stamps.
+        // When both leaving VRAM expert and RAM victim tie (e.g. both 0.0 during early decode), break ties on
+        // unused-prefetch / vram-experts.json rank / usage-seed count so top global experts leaving VRAM are kept in RAM.
+        bool above = false;
+        if (policy == MOE_STREAM_POLICY_DECAY && decode_phase) {
+            const float ev_e = vf_keep_value(B, e);
+            const float ev_v = p1_value(B, v);
+            if (ev_e != ev_v) {
+                above = ev_e > ev_v;
+            } else if (B.slot_prefetch[v] != 0 && B.slot_covered[v] == 0) {
+                above = true;
+            } else {
+                const int32_t ve = B.slot_expert[v];
+                const std::vector<int16_t> * rk = (size_t) B.il < vx_rank_of.size() && !vx_rank_of[B.il].empty() ? &vx_rank_of[B.il] : nullptr;
+                const std::vector<uint32_t> * uc = us_on && (size_t) B.il < us_cnt.size() && !us_cnt[B.il].empty() ? &us_cnt[B.il] : nullptr;
+                const auto rank_of = [&](int32_t ex) -> int32_t {
+                    if (rk == nullptr || ex < 0 || (size_t) ex >= rk->size()) {
+                        return INT32_MAX;
+                    }
+                    const int16_t r = (*rk)[(size_t) ex];
+                    return r >= 0 ? (int32_t) r : INT32_MAX;
+                };
+                const auto usage_of = [&](int32_t ex) -> uint32_t {
+                    return (uc != nullptr && ex >= 0 && (size_t) ex < uc->size()) ? (*uc)[(size_t) ex] : 0u;
+                };
+                const int32_t  rk_e = rank_of(e);
+                const int32_t  rk_v = rank_of(ve);
+                const uint32_t uc_e = usage_of(e);
+                const uint32_t uc_v = usage_of(ve);
+                if (rk_e != rk_v) {
+                    above = rk_e < rk_v;
+                } else if (uc_e != uc_v) {
+                    above = uc_e > uc_v;
+                } else {
+                    above = B.vf_cb_stamp[e] > B.slot_last_use[v];
+                }
+            }
+        } else {
+            above = B.vf_cb_stamp[e] > B.slot_last_use[v];
+        }
         if (!above) {
             vf_cb_skip_value += 1;
             return;
@@ -18834,9 +18874,94 @@ bool llama_moe_stream::tail_claim_cb_slot(int32_t g, int32_t p, int32_t il, int3
     auto & B = *layers[il];
     int32_t v = -1;
     const uint32_t n = std::min<uint32_t>(B.n_slots, n_slots);
+    const auto slot_free_to_take = [&](uint32_t s) -> bool {
+        return !B.keep[s] && !B.slot_off[s] &&
+               (B.vf_mark.empty() || !B.vf_mark[s]) &&
+               (B.slot_cb.empty() || !(B.slot_cb[s] & 1)) &&
+               (B.slot_pending.empty() || B.slot_pending[s] == 0) &&
+               (B.pl_bound_word.empty() || B.pl_bound_word[s] < 0);
+    };
     for (uint32_t s = 0; s < n && v < 0; s++) {
-        if (B.slot_state[s] == MOE_STREAM_SLOT_EMPTY && !B.keep[s] && !B.slot_off[s] && (B.vf_mark.empty() || !B.vf_mark[s])) {
+        if (B.slot_state[s] == MOE_STREAM_SLOT_EMPTY && slot_free_to_take(s)) {
             v = (int32_t) s;
+        }
+    }
+    // When RAM is warm/full (e.g. idle-loaded or long prompts), displace the coldest eligible READY RAM slot
+    // iff the vacated VRAM expert is strictly hotter, avoiding discarding top VRAM experts to slow SSD re-reads.
+    if (v < 0) {
+        const std::vector<int16_t> * rk = (size_t) il < vx_rank_of.size() && !vx_rank_of[il].empty() ? &vx_rank_of[il] : nullptr;
+        const std::vector<uint32_t> * uc = us_on && (size_t) il < us_cnt.size() && !us_cnt[il].empty() ? &us_cnt[il] : nullptr;
+        const auto rank_of = [&](int32_t ex) -> int32_t {
+            if (rk == nullptr || ex < 0 || (size_t) ex >= rk->size()) {
+                return INT32_MAX;
+            }
+            const int16_t r = (*rk)[(size_t) ex];
+            return r >= 0 ? (int32_t) r : INT32_MAX;
+        };
+        const auto usage_of = [&](int32_t ex) -> uint32_t {
+            return (uc != nullptr && ex >= 0 && (size_t) ex < uc->size()) ? (*uc)[(size_t) ex] : 0u;
+        };
+        const bool use_decay = decode_phase && policy == MOE_STREAM_POLICY_DECAY && !B.p1_dval.empty();
+        int32_t  best_s    = -1;
+        bool     best_pref = false;
+        float    best_val  = 0.0f;
+        int32_t  best_rk   = -1;
+        uint32_t best_uc   = UINT32_MAX;
+        uint64_t best_lu   = UINT64_MAX;
+        for (uint32_t s = 0; s < n; s++) {
+            if (B.slot_state[s] != MOE_STREAM_SLOT_READY || !slot_free_to_take(s)) {
+                continue;
+            }
+            const int32_t  se   = B.slot_expert[s];
+            const bool     pref = B.slot_prefetch[s] != 0 && B.slot_covered[s] == 0;
+            const float    val  = use_decay ? p1_value(B, (int32_t) s) : 0.0f;
+            const int32_t  srk  = rank_of(se);
+            const uint32_t suc  = usage_of(se);
+            const uint64_t slu  = B.slot_last_use[s];
+            bool colder = best_s < 0;
+            if (!colder) {
+                if (pref != best_pref) {
+                    colder = pref;
+                } else if (use_decay && val != best_val) {
+                    colder = val < best_val;
+                } else if (srk != best_rk) {
+                    colder = srk > best_rk;   // larger rank (or INT32_MAX unranked) = colder
+                } else if (suc != best_uc) {
+                    colder = suc < best_uc;
+                } else {
+                    colder = slu < best_lu;
+                }
+            }
+            if (colder) {
+                best_s    = (int32_t) s;
+                best_pref = pref;
+                best_val  = val;
+                best_rk   = srk;
+                best_uc   = suc;
+                best_lu   = slu;
+            }
+        }
+        if (best_s >= 0) {
+            const float    ev_e = use_decay ? vf_keep_value(B, e) : 0.0f;
+            const int32_t  rk_e = rank_of(e);
+            const uint32_t uc_e = usage_of(e);
+            const uint64_t st_e = !B.vf_cb_stamp.empty() ? B.vf_cb_stamp[e] : 0u;
+            bool hotter = false;
+            if (best_pref) {
+                hotter = true;
+            } else if (use_decay && ev_e != best_val) {
+                hotter = ev_e > best_val;
+            } else if (rk_e != best_rk) {
+                hotter = rk_e < best_rk;
+            } else if (uc_e != best_uc) {
+                hotter = uc_e > best_uc;
+            } else if (st_e > best_lu) {
+                hotter = true;
+            }
+            if (hotter) {
+                v = best_s;
+                vf_cb_evict += 1;
+            }
         }
     }
     if (v < 0) {
@@ -20799,7 +20924,8 @@ uint64_t llama_moe_stream::vf_key(const llama_moe_stream_layer & sl, uint32_t e)
     if (sl.p1_pe_seq != call_seq || sl.p1_pe_w.empty()) {
         return 0;
     }
-    const float v = sl.p1_pe_w[e]*16.0f;
+    // Require repeated prompt-end weight (>= 1.5) before overriding global vram-experts.json rank
+    const float v = sl.p1_pe_w[e] >= 1.5f ? sl.p1_pe_w[e]*16.0f : 0.0f;
     const uint32_t q = v > 0.0f ? (uint32_t) std::min(v, 4.0e9f) : 0u;
     return ((uint64_t) q << 32) | sl.vf_long[e];
 }
@@ -21298,6 +21424,65 @@ void llama_moe_stream::vf_loop() {
         if (vf_queue.empty()) {
             break;   // vf_stop
         }
+        if (vf_queue.size() >= 2 && vf_bounce != nullptr && vf_bounce_stride > 0 && vf_up_ev[0] != nullptr && vf_up_ev[1] != nullptr &&
+                vf_test_slow_copy_us <= 0) {
+            constexpr size_t VF_UP_BATCH = 16;
+            std::vector<vf_job_t *> batch;
+            batch.reserve(std::min(vf_queue.size(), VF_UP_BATCH));
+            while (!vf_queue.empty() && batch.size() < VF_UP_BATCH) {
+                vf_job_t * j = vf_queue.front();
+                GGML_ASSERT(j->cb_done.load() && "VRAM follow: an incoming copy before its place's copy-back");
+                vf_queue.pop_front();
+                batch.push_back(j);
+            }
+            vf_busy += 1;
+            lk.unlock();
+            if (vf_ev_on) {
+                ggml_backend_event_wait(vf_be, vf_ev);   // once per batch instead of once per expert
+            }
+            vf_job_t * prev[2] = { nullptr, nullptr };
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const size_t h = i & 1;
+                if (prev[h] != nullptr) {
+                    ggml_backend_event_synchronize(vf_up_ev[h]);
+                    prev[h]->done.store(true);
+                    vf_copies.fetch_add(1);
+                    prev[h] = nullptr;
+                }
+                vf_job_t * j = batch[i];
+                auto & A = *layers[j->il];
+                const auto & G    = vx_groups[j->group];
+                const size_t nb_g = ggml_row_size(G.t_gate, G.ne_gate[0])*G.ne_gate[1];
+                const size_t nb_d = ggml_row_size(G.t_down, G.ne_down[0])*G.ne_down[1];
+                const size_t o_g  = (size_t) j->place*2*nb_g;
+                const size_t o_d  = (size_t) j->place*nb_d;
+                uint8_t * dst = vf_bounce + h*vf_bounce_stride;
+                const uint8_t * gate = (const uint8_t *) A.weights[0].pool->data + (size_t) j->src*A.weights[0].size;
+                const uint8_t * up   = (const uint8_t *) A.weights[1].pool->data + (size_t) j->src*A.weights[1].size;
+                const uint8_t * down = (const uint8_t *) A.weights[2].pool->data + (size_t) j->src*A.weights[2].size;
+                memcpy(dst,          gate, nb_g);
+                memcpy(dst + nb_g,   up,   nb_g);
+                memcpy(dst + 2*nb_g, down, nb_d);
+                ggml_backend_tensor_set_async(vf_be, G.gate_up, dst,          o_g, 2*nb_g);
+                ggml_backend_tensor_set_async(vf_be, G.down,    dst + 2*nb_g, o_d, nb_d);
+                ggml_backend_event_record(vf_up_ev[h], vf_be);
+                prev[h] = j;
+            }
+            for (int h = 0; h < 2; ++h) {
+                if (prev[h] != nullptr) {
+                    ggml_backend_event_synchronize(vf_up_ev[h]);
+                    prev[h]->done.store(true);
+                    vf_copies.fetch_add(1);
+                }
+            }
+            lk.lock();
+            vf_busy -= 1;
+            vf_cv_done.notify_all();
+            if (!vf_in_call.load()) {
+                vf_copies_outside += (int64_t) batch.size();
+            }
+            continue;
+        }
         vf_job_t * j = vf_queue.front();
         GGML_ASSERT(j->cb_done.load() && "VRAM follow: an incoming copy before its place's copy-back");
         vf_queue.pop_front();
@@ -21331,6 +21516,10 @@ void llama_moe_stream::vf_stop_uploader() {
         vf_thread.join();
     }
     for (int h = 0; h < 2; ++h) {
+        if (vf_up_ev[h]) {
+            ggml_backend_event_free(vf_up_ev[h]);
+            vf_up_ev[h] = nullptr;
+        }
         if (vac_d2h_ev[h]) {
             ggml_backend_event_free(vac_d2h_ev[h]);
             vac_d2h_ev[h] = nullptr;
@@ -21344,8 +21533,9 @@ void llama_moe_stream::vf_stop_uploader() {
     }
     if (vf_bounce_buf) {
         ggml_backend_buffer_free(vf_bounce_buf);
-        vf_bounce_buf = nullptr;
-        vf_bounce     = nullptr;
+        vf_bounce_buf    = nullptr;
+        vf_bounce        = nullptr;
+        vf_bounce_stride = 0;
     }
     for (int s = 0; s < PRING_SLICES; ++s) {
         if (vf_pring_ev[s]) {

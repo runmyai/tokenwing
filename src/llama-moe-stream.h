@@ -1207,7 +1207,9 @@ struct llama_moe_stream {
     int32_t                    vf_busy = 0;           // jobs taken by the uploader and not finished (vf_mtx)
     ggml_backend_t             vf_be = nullptr;       // a second backend instance of the GPU: the uploader's own stream
     ggml_backend_buffer_t      vf_bounce_buf = nullptr;
-    uint8_t *                  vf_bounce = nullptr;   // one expert block, pinned (--moe-stream-vram-follow-pinned 1)
+    uint8_t *                  vf_bounce = nullptr;   // 2x expert block, pinned (--moe-stream-vram-follow-pinned 1) for double-buffered H2D upload
+    size_t                     vf_bounce_stride = 0;
+    ggml_backend_event_t       vf_up_ev[2] = {};
     static constexpr int       VAC_D2H_HALF = 8;      // double-buffered pipelined vacate D2H (8 experts/half = 16 total)
     ggml_backend_buffer_t      vac_d2h_buf = nullptr;
     uint8_t *                  vac_d2h_ptr = nullptr;

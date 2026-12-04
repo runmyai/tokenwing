@@ -39,7 +39,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* optional attn offload override (-1 = follow offload, 0 = host RAM for tiered QSA KV) */
+                      int   offload_attn_override = -1);
 
     ~llama_memory_hybrid() = default;
 

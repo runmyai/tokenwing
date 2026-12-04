@@ -131,13 +131,41 @@ static std::string json_escape(const std::string & s) {
 }
 
 // Direct zero-plugin GGUF v2/v3 metadata & tensor-offset reader.
-// Works on standard GGUFs AND custom --quant-plugin GGUFs (GGML_TYPE_EXT0..EXT5 / WV-v5) without loading any plugin DLL,
-// because exact tensor byte sizes are derived from sorted GGUF data offsets rather than ggml_blck_size().
+// Works on standard GGUFs AND custom --quant-plugin GGUFs (GGML_TYPE_EXT0..EXT5 / WV-v5 / WV-v6.4 / NVFP4) without loading any
+// plugin DLL, because exact tensor byte sizes are derived from sorted GGUF data offsets rather than ggml_blck_size().
 struct GgufModelInfo {
-    size_t   piece_bytes   = 2u << 20;   // median 4 KiB-aligned single expert projection (gate, up, or down)
-    uint32_t n_experts     = 0;
-    uint32_t n_used        = 0;
-    bool     parsed        = false;
+    size_t      piece_bytes            = 2u << 20;   // median 4 KiB-aligned single expert projection (gate, up, or down)
+    uint32_t    n_experts              = 0;
+    uint32_t    n_used                 = 0;
+    std::string arch;                                // general.architecture (e.g. "qwen4exp")
+    uint32_t    n_layer                = 0;
+    uint32_t    n_qsa_layers           = 0;          // full/sparse attention layers (every 4th on qwen4exp)
+    uint32_t    n_gdn_layers           = 0;          // recurrent GDN layers
+    uint32_t    n_moe_layers           = 0;
+    uint32_t    full_attn_interval     = 0;
+    uint32_t    n_ctx_train            = 0;
+    uint32_t    n_embd                 = 0;
+    uint32_t    n_head_kv              = 0;
+    uint32_t    head_k                 = 0;
+    uint32_t    head_v                 = 0;
+    uint32_t    indexer_n_head         = 0;
+    uint32_t    indexer_head_size      = 0;
+    uint32_t    indexer_top_k          = 0;
+    uint32_t    indexer_kpool          = 0;
+    uint32_t    ssm_d_conv             = 0;
+    uint32_t    ssm_d_inner            = 0;
+    uint32_t    ssm_d_state            = 0;
+    uint32_t    ssm_dt_rank            = 0;
+    uint32_t    ssm_n_group            = 0;
+    uint32_t    n_embd_ple             = 0;
+    bool        has_ple                = false;
+    bool        is_wv_quant            = false;
+    uint64_t    total_weight_bytes     = 0;
+    uint64_t    ple_bytes              = 0;
+    uint64_t    routed_expert_bytes    = 0;
+    uint64_t    dense_trunk_bytes      = 0;
+    uint64_t    expert_bytes_per_layer = 0;          // median gate+up+down bytes for one expert in one MoE layer
+    bool        parsed                 = false;
 };
 
 // The model's header, read in order. On Windows without the file cache: a buffered read leaves the file with a cache section for
@@ -280,6 +308,10 @@ static GgufModelInfo inspect_gguf(const std::string & path) {
     }
 
     uint64_t alignment = 32;
+    auto ends_with = [](const std::string & s, const char * suf) -> bool {
+        const size_t sl = strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
     for (uint64_t i = 0; i < n_kv; i++) {
         std::string key;
         uint32_t vtype = 0;
@@ -287,27 +319,84 @@ static GgufModelInfo inspect_gguf(const std::string & path) {
         auto rd_u32_like = [&](uint32_t & dst) -> bool {
             if (vtype == 4 || vtype == 5) return rd(&dst, 4);
             if (vtype == 10 || vtype == 11) { uint64_t v = 0; if (!rd(&v, 8)) return false; dst = (uint32_t) v; return true; }
+            if (vtype == 9) {
+                // Per-layer array (e.g. attention.head_count_kv): take max non-zero element.
+                uint32_t et = 0; uint64_t cnt = 0;
+                if (!rd(&et, 4) || !rd(&cnt, 8) || cnt > (1ull << 20)) return false;
+                uint32_t best = 0;
+                for (uint64_t k = 0; k < cnt; k++) {
+                    uint32_t elem = 0;
+                    if (et == 4 || et == 5) { if (!rd(&elem, 4)) return false; }
+                    else if (et == 10 || et == 11) { uint64_t v = 0; if (!rd(&v, 8)) return false; elem = (uint32_t) v; }
+                    else { if (!skip_val(skip_val, et)) return false; continue; }
+                    if (elem > best) best = elem;
+                }
+                if (best > 0) dst = best;
+                return true;
+            }
             return skip_val(skip_val, vtype);
         };
         if (key == "general.alignment") {
             uint32_t a = 32;
             if (!rd_u32_like(a)) { hdr_close(f); return info; }
             if (a >= 4 && (a & (a - 1)) == 0) alignment = a;
-        } else if (key.size() > 13 && key.compare(key.size() - 13, 13, ".expert_count") == 0) {
+        } else if (key == "general.architecture" && vtype == 8) {
+            if (!rd_str(info.arch)) { hdr_close(f); return info; }
+        } else if (key == "tokenwing.wv_format" || key == "general.wv_format") {
+            info.is_wv_quant = true;
+            if (!skip_val(skip_val, vtype)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".expert_count")) {
             if (!rd_u32_like(info.n_experts)) { hdr_close(f); return info; }
-        } else if (key.size() > 18 && key.compare(key.size() - 18, 18, ".expert_used_count") == 0) {
+        } else if (ends_with(key, ".expert_used_count")) {
             if (!rd_u32_like(info.n_used)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".block_count")) {
+            if (!rd_u32_like(info.n_layer)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".full_attention_interval")) {
+            if (!rd_u32_like(info.full_attn_interval)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".context_length")) {
+            if (!rd_u32_like(info.n_ctx_train)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".embedding_length")) {
+            if (!rd_u32_like(info.n_embd)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.head_count_kv")) {
+            if (!rd_u32_like(info.n_head_kv)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.key_length")) {
+            if (!rd_u32_like(info.head_k)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.value_length")) {
+            if (!rd_u32_like(info.head_v)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.indexer.head_count")) {
+            if (!rd_u32_like(info.indexer_n_head)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.indexer.key_length")) {
+            if (!rd_u32_like(info.indexer_head_size)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.indexer.top_k")) {
+            if (!rd_u32_like(info.indexer_top_k)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".attention.indexer.kpool")) {
+            if (!rd_u32_like(info.indexer_kpool)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".ssm.conv_kernel")) {
+            if (!rd_u32_like(info.ssm_d_conv)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".ssm.inner_size")) {
+            if (!rd_u32_like(info.ssm_d_inner)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".ssm.state_size")) {
+            if (!rd_u32_like(info.ssm_d_state)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".ssm.time_step_rank")) {
+            if (!rd_u32_like(info.ssm_dt_rank)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".ssm.group_count")) {
+            if (!rd_u32_like(info.ssm_n_group)) { hdr_close(f); return info; }
+        } else if (ends_with(key, ".embedding_length_per_layer_input")) {
+            if (!rd_u32_like(info.n_embd_ple)) { hdr_close(f); return info; }
+            if (info.n_embd_ple > 0) info.has_ple = true;
         } else {
             if (!skip_val(skip_val, vtype)) { hdr_close(f); return info; }
         }
     }
 
-    struct RawTensor { std::string name; uint64_t ne2 = 1; uint64_t offset = 0; bool is_exp = false; };
+    struct RawTensor { std::string name; uint64_t ne2 = 1; uint64_t offset = 0; uint32_t ttype = 0; bool is_exp = false; bool is_ple = false; };
     std::vector<RawTensor> tensors;
     tensors.reserve((size_t) n_tensors);
     std::vector<uint64_t> offsets;
     offsets.reserve((size_t) n_tensors + 1);
 
+    uint32_t qsa_attn_tensors = 0;
+    uint32_t moe_gate_tensors = 0;
     for (uint64_t i = 0; i < n_tensors; i++) {
         RawTensor rt;
         uint32_t n_dims = 0, ttype = 0;
@@ -316,7 +405,13 @@ static GgufModelInfo inspect_gguf(const std::string & path) {
         for (uint32_t d = 0; d < n_dims; d++) { if (!rd(&ne[d], 8)) { hdr_close(f); return info; } }
         if (!rd(&ttype, 4) || !rd(&rt.offset, 8)) { hdr_close(f); return info; }
         rt.ne2 = ne[2];
+        rt.ttype = ttype;
         rt.is_exp = (rt.name.find("_exps.weight") != std::string::npos && rt.ne2 > 1);
+        rt.is_ple = (rt.name == "per_layer_token_embd.weight");
+        if (rt.is_ple) info.has_ple = true;
+        if (ttype >= 112 && ttype <= 117) info.is_wv_quant = true;   // GGML_TYPE_EXT0..EXT5 (WV-v5/v6)
+        if (rt.name.find(".attn_q.weight") != std::string::npos) qsa_attn_tensors++;
+        if (rt.name.find(".ffn_gate_exps.weight") != std::string::npos && rt.ne2 > 1) moe_gate_tensors++;
         offsets.push_back(rt.offset);
         tensors.push_back(std::move(rt));
     }
@@ -328,6 +423,7 @@ static GgufModelInfo inspect_gguf(const std::string & path) {
     const uint64_t data_start = (((uint64_t) hdr_end) + alignment - 1) / alignment * alignment;
     if (data_start >= file_size) return info;
     const uint64_t data_bytes = file_size - data_start;
+    info.total_weight_bytes = data_bytes;
 
     offsets.push_back(data_bytes);
     std::sort(offsets.begin(), offsets.end());
@@ -335,19 +431,40 @@ static GgufModelInfo inspect_gguf(const std::string & path) {
 
     std::vector<double> pieces;
     for (const auto & rt : tensors) {
-        if (!rt.is_exp) continue;
         auto it = std::upper_bound(offsets.begin(), offsets.end(), rt.offset);
         if (it == offsets.end() || *it <= rt.offset) continue;
         const uint64_t tbytes = *it - rt.offset;
+        if (rt.is_ple) info.ple_bytes += tbytes;
+        if (!rt.is_exp) continue;
+        info.routed_expert_bytes += tbytes;
         const size_t p = (size_t) (((tbytes / rt.ne2) + 4095ull) / 4096ull * 4096ull);
         if (p >= 4096 && p <= (64u << 20)) pieces.push_back((double) p);
         if (info.n_experts == 0) info.n_experts = (uint32_t) rt.ne2;
+    }
+
+    info.dense_trunk_bytes = (info.total_weight_bytes > info.ple_bytes + info.routed_expert_bytes)
+                             ? (info.total_weight_bytes - info.ple_bytes - info.routed_expert_bytes) : 0;
+    info.n_moe_layers = moe_gate_tensors > 0 ? moe_gate_tensors : (info.n_experts > 1 ? info.n_layer : 0);
+    if (info.arch == "qwen4exp") {
+        const uint32_t interval = info.full_attn_interval > 0 ? info.full_attn_interval : 4u;
+        if (qsa_attn_tensors > 0) info.n_qsa_layers = qsa_attn_tensors;
+        else if (info.n_layer > 0) info.n_qsa_layers = info.n_layer / interval;
+        info.n_gdn_layers = (info.n_layer >= info.n_qsa_layers) ? (info.n_layer - info.n_qsa_layers) : 0;
+    } else {
+        info.n_qsa_layers = qsa_attn_tensors > 0 ? qsa_attn_tensors : info.n_layer;
+        info.n_gdn_layers = (info.n_layer >= info.n_qsa_layers) ? (info.n_layer - info.n_qsa_layers) : 0;
     }
 
     info.parsed = true;
     if (!pieces.empty()) {
         const size_t med = ((size_t) std::llround(median_of(pieces)) + 4095u) / 4096u * 4096u;
         info.piece_bytes  = std::max<size_t>(4096u, med);
+        // 3 projections (gate, up, down) per expert per layer (or routed_expert_bytes / (n_moe_layers * n_experts)).
+        if (info.n_moe_layers > 0 && info.n_experts > 0 && info.routed_expert_bytes > 0) {
+            info.expert_bytes_per_layer = info.routed_expert_bytes / ((uint64_t) info.n_moe_layers * info.n_experts);
+        } else {
+            info.expert_bytes_per_layer = (uint64_t) info.piece_bytes * 3ull;
+        }
     }
     return info;
 }
@@ -644,12 +761,23 @@ static CpuTopology discover_cpu_topology() {
 }
 
 struct StorageProbe {
-    bool   readable       = false;
-    int    io_threads     = 8;
-    double rd_gbps[6]     = {};
-    double rd_spread[6]   = {};
-    double io_cpu_cores   = 0.0;
-    double latency_us     = 0.0;   // lone single-piece read latency at QD=1
+    bool   readable          = false;
+    int    io_threads        = 8;
+    int    qd_knee           = 8;     // measured volume queue-depth knee
+    double rd_gbps[6]        = {};
+    double rd_spread[6]      = {};
+    double io_cpu_cores      = 0.0;
+    double latency_us        = 0.0;   // lone single-piece read latency at QD=1
+    double lambda_nvme_us    = 100.0; // affine large-block latency intercept (us)
+    double d_nvme_gbps       = 3.2;   // affine large-block asymptotic bandwidth (GB/s)
+    // Step 2: Small-block (8 KiB / 32 KiB) unbuffered random Direct-I/O probe for QSA KV fetches
+    bool   kv_small_probed   = false;
+    double kv_8k_latency_us  = 0.0;   // lone 8 KiB Direct-I/O read latency (us)
+    double kv_8k_gbps        = 0.0;   // 8 KiB saturated Direct-I/O rate (GB/s)
+    double kv_32k_latency_us = 0.0;   // lone 32 KiB Direct-I/O read latency (us)
+    double kv_32k_gbps       = 0.0;   // 32 KiB saturated Direct-I/O rate (GB/s)
+    double lambda_nvme_8k_us = 95.0;  // affine small-block latency intercept (us)
+    double d_nvme_8k_gbps    = 2.0;   // affine small-block bandwidth slope (GB/s)
 };
 
 // Synchronized single-window read probe across `qd` concurrent Direct-I/O readers.
@@ -840,9 +968,40 @@ static StorageProbe probe_storage(const std::string & path, size_t piece, int ph
         }
     }
     res.io_threads = std::min(max_readers, std::max(min_readers, qds[chosen_j]));
+    res.qd_knee    = res.io_threads;
     int io_idx = 0;
     for (int j = 0; j < n_qds; j++) { if (qds[j] <= res.io_threads) io_idx = j; }
     res.io_cpu_cores = median_of(cores[io_idx]);
+    res.d_nvme_gbps  = std::max(0.05, res.rd_gbps[top_j]);
+    // Approximate large-block affine intercept from lone QD=1 piece time minus saturated b/D.
+    res.lambda_nvme_us = std::max(10.0, res.latency_us - ((double) piece / (res.d_nvme_gbps * 1e9)) * 1e6);
+
+    // Step 2: Small-block (8 KiB / 32 KiB) unbuffered random Direct-I/O probe (< 0.35s extra).
+    // QSA KV fetches are latency- (lambda_nvme_8k) dominated; NEVER opens CreateFileMapping/mmap on Windows NTFS.
+    double g8_qd1 = 0.0, c8_qd1 = 0.0, g32_qd1 = 0.0, c32_qd1 = 0.0;
+    const int kv_qd_sat = std::max(1, std::min(4, res.qd_knee));
+    if (probe_qd_once(path, 8192u, 1, 0.07, 701ull, &g8_qd1, &c8_qd1) && g8_qd1 > 0.0 &&
+        probe_qd_once(path, 32768u, 1, 0.07, 709ull, &g32_qd1, &c32_qd1) && g32_qd1 > 0.0) {
+        double g8_sat = g8_qd1, c8_sat = c8_qd1, g32_sat = g32_qd1, c32_sat = c32_qd1;
+        if (kv_qd_sat > 1) {
+            (void) probe_qd_once(path, 8192u,  kv_qd_sat, 0.06, 719ull, &g8_sat,  &c8_sat);
+            (void) probe_qd_once(path, 32768u, kv_qd_sat, 0.06, 727ull, &g32_sat, &c32_sat);
+        }
+        res.kv_small_probed   = true;
+        res.kv_8k_latency_us  = (8192.0  / (g8_qd1  * 1e9)) * 1e6;
+        res.kv_32k_latency_us = (32768.0 / (g32_qd1 * 1e9)) * 1e6;
+        res.kv_8k_gbps        = std::max(g8_qd1, g8_sat);
+        res.kv_32k_gbps       = std::max(g32_qd1, g32_sat);
+        // Two-point affine fit through (8 KiB, t8) and (32 KiB, t32): t(b) = lambda_nvme_8k + b / D_nvme_8k.
+        const double dt_us = res.kv_32k_latency_us - res.kv_8k_latency_us;
+        if (dt_us > 1.0) {
+            res.d_nvme_8k_gbps    = std::max(0.05, (24576.0 / (dt_us * 1e-6)) / 1e9);
+            res.lambda_nvme_8k_us = std::max(5.0, res.kv_8k_latency_us - (8192.0 / (res.d_nvme_8k_gbps * 1e9)) * 1e6);
+        } else {
+            res.d_nvme_8k_gbps    = std::max(0.05, res.kv_32k_gbps);
+            res.lambda_nvme_8k_us = std::max(5.0, res.kv_8k_latency_us);
+        }
+    }
     return res;
 }
 
@@ -908,6 +1067,552 @@ struct TuneGpuInfo {
     double      gbps = 0.0;
 };
 
+// Host RAM discovery (total physical + available RAM, respecting Linux cgroup v2 memory.max when set).
+struct HostRamInfo {
+    uint64_t total_bytes = 32ull << 30;
+    uint64_t avail_bytes = 24ull << 30;
+    bool     is_windows  = false;
+};
+
+static HostRamInfo discover_host_ram() {
+    HostRamInfo r;
+#ifdef _WIN32
+    r.is_windows = true;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        r.total_bytes = (uint64_t) ms.ullTotalPhys;
+        r.avail_bytes = (uint64_t) ms.ullAvailPhys;
+    }
+#elif defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    uint64_t mem_total = 0, mem_avail = 0;
+    while (std::getline(f, line)) {
+        uint64_t kb = 0;
+        if (sscanf(line.c_str(), "MemTotal: %llu kB", (unsigned long long *) &kb) == 1) mem_total = kb * 1024ull;
+        else if (sscanf(line.c_str(), "MemAvailable: %llu kB", (unsigned long long *) &kb) == 1) mem_avail = kb * 1024ull;
+    }
+    if (mem_total > 0) r.total_bytes = mem_total;
+    if (mem_avail > 0) r.avail_bytes = mem_avail;
+    std::ifstream fc("/sys/fs/cgroup/memory.max");
+    std::string sm;
+    if (fc >> sm && sm != "max") {
+        const uint64_t cap = std::strtoull(sm.c_str(), nullptr, 10);
+        if (cap > 0) {
+            r.total_bytes = std::min(r.total_bytes, cap);
+            r.avail_bytes = std::min(r.avail_bytes, cap);
+        }
+    }
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t sz = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &sz, nullptr, 0) == 0 && mem > 0) {
+        r.total_bytes = mem;
+        r.avail_bytes = (mem * 3) / 4;
+    }
+#endif
+    return r;
+}
+
+// Lightweight WV-v6.4 / NVFP4 Qwen4 safetensors directory inspector (parses config.json + sums shard sizes).
+static GgufModelInfo inspect_wv_dir(const std::string & dir) {
+    GgufModelInfo info;
+    if (dir.empty()) return info;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return info;
+
+    std::string cfg_txt;
+    {
+        std::ifstream f(fs::path(dir) / "config.json");
+        if (f) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            cfg_txt = ss.str();
+        }
+    }
+    auto find_u32 = [&](const char * key, uint32_t def) -> uint32_t {
+        const std::string pat = std::string("\"") + key + "\"";
+        const size_t pos = cfg_txt.find(pat);
+        if (pos == std::string::npos) return def;
+        const size_t col = cfg_txt.find(':', pos + pat.size());
+        if (col == std::string::npos) return def;
+        const char * p = cfg_txt.c_str() + col + 1;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (*p < '0' || *p > '9') return def;
+        return (uint32_t) std::strtoul(p, nullptr, 10);
+    };
+
+    info.arch               = "qwen4exp";
+    info.is_wv_quant        = true;
+    info.n_layer            = find_u32("num_hidden_layers", 40u);
+    info.full_attn_interval = find_u32("full_attention_interval", 4u);
+    info.n_qsa_layers       = info.n_layer / std::max(1u, info.full_attn_interval);
+    info.n_gdn_layers       = info.n_layer - info.n_qsa_layers;
+    info.n_ctx_train        = find_u32("max_position_embeddings", 262144u);
+    info.n_embd             = find_u32("hidden_size", 2048u);
+    info.n_head_kv          = find_u32("num_key_value_heads", 2u);
+    info.head_k             = find_u32("head_dim", 256u);
+    info.head_v             = info.head_k;
+    info.indexer_head_size  = find_u32("indexer_head_dim", 128u);
+    info.indexer_top_k      = find_u32("indexer_top_k", 512u);
+    info.indexer_kpool      = find_u32("indexer_kpool", 4u);
+    info.n_experts          = find_u32("num_experts", 256u);
+    info.n_used             = find_u32("num_experts_per_tok", 8u);
+    info.n_moe_layers       = info.n_layer;
+    info.n_embd_ple         = find_u32("per_layer_input_dim", 256u);
+    info.has_ple            = info.n_embd_ple > 0;
+
+    uint64_t total_st = 0, ple_st = 0;
+    for (const auto & entry : fs::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fn = entry.path().filename().string();
+        if (fn.size() >= 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
+            const uint64_t sz = entry.file_size(ec);
+            total_st += sz;
+            if (fn.find("ple") != std::string::npos || fn.find("per_layer") != std::string::npos) {
+                ple_st += sz;
+            }
+        }
+    }
+    if (total_st == 0) return info;
+    info.total_weight_bytes  = total_st;
+    info.ple_bytes           = ple_st;
+    if (ple_st > 0) info.has_ple = true;
+    const uint64_t non_ple   = total_st > ple_st ? (total_st - ple_st) : total_st;
+    // Approximate dense trunk (~18%) vs routed experts (~82%) for WV safetensors when per-tensor index isn't parsed.
+    info.dense_trunk_bytes   = (non_ple * 18ull) / 100ull;
+    info.routed_expert_bytes = non_ple - info.dense_trunk_bytes;
+    if (info.n_moe_layers > 0 && info.n_experts > 0) {
+        info.expert_bytes_per_layer = info.routed_expert_bytes / ((uint64_t) info.n_moe_layers * info.n_experts);
+        info.piece_bytes = (size_t) std::max<uint64_t>(4096ull, ((info.expert_bytes_per_layer / 3ull + 4095ull) / 4096ull) * 4096ull);
+    }
+    info.parsed = true;
+    return info;
+}
+
+// Step 1: 3-Pool QSA KV Metadata Decomposition for Qwen4 / QFN (GDN + QSA).
+struct QsaKvPools {
+    bool     is_qsa_hybrid         = false;
+    uint32_t n_qsa_layers          = 0;
+    uint32_t n_gdn_layers          = 0;
+    uint32_t kpool                 = 4;       // 4-token QSA micro-blocks
+    uint32_t indexer_budget_tokens = 2048;    // top-512 blocks * 4 tokens = 2,048 tokens
+    uint32_t v_kv_hot_min_tokens   = 4096;    // 2 * indexer_budget strictly required in VRAM
+    uint64_t b_gdn_state           = 0;       // always VRAM, fixed (~60 MiB regardless of -c)
+    uint64_t b_idx_k_per_tok       = 0;       // compressed 4-token QSA indexer keys (640 B/tok BF16, 320 B/tok FP8 on 10L QSA)
+    uint64_t b_qsa_kv_per_tok      = 0;       // tierable raw QSA K+V (20 KiB/tok BF16, 10 KiB/tok FP8 on 10L QSA)
+    uint64_t b_idx_k_total         = 0;       // always VRAM, NEVER offloaded
+    uint64_t b_qsa_kv_total        = 0;       // tierable across VRAM / RAM / NVMe
+    uint64_t b_kv_hot_min          = 0;       // 4,096 tok * b_qsa_kv_per_tok (80 MiB BF16 on 10L QSA)
+    uint64_t b_microblock_layer    = 8192;    // 4-token micro-block per QSA layer (8 KiB BF16 / 4 KiB FP8, native 4K aligned)
+};
+
+static QsaKvPools compute_qsa_kv_pools(const GgufModelInfo & gm, uint32_t ctx_tokens, bool kv_fp8) {
+    QsaKvPools p;
+    const bool is_q4 = (gm.arch == "qwen4exp") || (gm.indexer_head_size > 0 && gm.n_qsa_layers > 0);
+    p.is_qsa_hybrid = is_q4;
+    if (!is_q4) return p;
+
+    p.n_qsa_layers = gm.n_qsa_layers > 0 ? gm.n_qsa_layers : (gm.n_layer > 0 ? std::max(1u, gm.n_layer / 4u) : 10u);
+    p.n_gdn_layers = gm.n_gdn_layers > 0 ? gm.n_gdn_layers : (gm.n_layer > p.n_qsa_layers ? (gm.n_layer - p.n_qsa_layers) : 30u);
+    p.kpool        = gm.indexer_kpool > 0 ? gm.indexer_kpool : 4u;
+
+    const uint32_t topk_raw = gm.indexer_top_k > 0 ? gm.indexer_top_k : 512u;
+    // GGUF may encode top_k as pool count (512) or token count (2048); normalize to token budget.
+    p.indexer_budget_tokens = (topk_raw <= 1024u) ? (topk_raw * p.kpool) : topk_raw;
+    p.v_kv_hot_min_tokens   = std::max<uint32_t>(4096u, 2u * p.indexer_budget_tokens);
+
+    const uint64_t elem_b = kv_fp8 ? 1ull : 2ull;
+    const uint32_t n_hk   = gm.n_head_kv > 0 ? gm.n_head_kv : 2u;
+    const uint32_t dk     = gm.head_k > 0 ? gm.head_k : 256u;
+    const uint32_t dv     = gm.head_v > 0 ? gm.head_v : dk;
+    const uint32_t d_idx  = gm.indexer_head_size > 0 ? gm.indexer_head_size : 128u;
+
+    // Pool 1: B_gdn_state (always VRAM, fixed regardless of -c; ~60 MiB on Qwen4-35B).
+    if (gm.ssm_d_inner > 0 && gm.ssm_d_state > 0) {
+        const uint64_t conv_ch = (uint64_t) gm.ssm_d_inner + 2ull * (uint64_t) std::max(1u, gm.ssm_n_group) * gm.ssm_d_state;
+        const uint64_t conv_b  = (uint64_t) std::max(1u, gm.ssm_d_conv > 0 ? gm.ssm_d_conv - 1u : 3u) * conv_ch * 4ull;
+        const uint64_t rec_b   = (uint64_t) gm.ssm_d_inner * (uint64_t) gm.ssm_d_state * 4ull;
+        p.b_gdn_state = (uint64_t) p.n_gdn_layers * (conv_b + rec_b);
+    } else {
+        // Default ~2 MiB per GDN layer (~60 MiB across 30 GDN layers on Qwen4-35B, ~72 MiB across 36 on 48L QFN).
+        p.b_gdn_state = (uint64_t) p.n_gdn_layers * (2ull << 20);
+    }
+
+    // Pool 2: B_idx_k(ctx) (always VRAM, tiny; compressed 4-token QSA indexer keys: 640 B/tok BF16 / 320 B/tok FP8 on 10L QSA).
+    p.b_idx_k_per_tok = ((uint64_t) p.n_qsa_layers * (uint64_t) d_idx * elem_b + p.kpool - 1ull) / p.kpool;
+    p.b_idx_k_total   = p.b_idx_k_per_tok * (uint64_t) ctx_tokens;
+
+    // Pool 3: B_qsa_kv(ctx) (tierable across VRAM / RAM / NVMe; 20 KiB/tok BF16 / 10 KiB/tok FP8 on 10L QSA).
+    const uint64_t kv_per_tok_layer = (uint64_t) n_hk * (uint64_t) (dk + dv) * elem_b;
+    p.b_qsa_kv_per_tok   = (uint64_t) p.n_qsa_layers * kv_per_tok_layer;
+    p.b_qsa_kv_total     = p.b_qsa_kv_per_tok * (uint64_t) ctx_tokens;
+    p.b_kv_hot_min       = p.b_qsa_kv_per_tok * (uint64_t) std::min<uint32_t>(ctx_tokens, p.v_kv_hot_min_tokens);
+    p.b_microblock_layer = (uint64_t) p.kpool * kv_per_tok_layer;
+    return p;
+}
+
+// Standard normal CDF Phi(z) via erfc.
+static double norm_cdf(double z) {
+    return 0.5 * std::erfc(-z * 0.70710678118654752440);
+}
+
+// Inverse standard normal CDF (Acklam rational approximation, accurate to < 1e-9) for correlated Gaussian MissModel.
+static double norm_inv_cdf(double p) {
+    p = std::min(1.0 - 1e-12, std::max(1e-12, p));
+    static constexpr double a[6] = { -3.969683028665376e+01,  2.209460984245205e+02, -2.759285104469687e+02,
+                                      1.383577518672690e+02, -3.066479806614716e+01,  2.506628277459239e+00 };
+    static constexpr double b[5] = { -5.447609879822406e+01,  1.615858368580409e+02, -1.556989798598866e+02,
+                                      6.680131188771972e+01, -1.328068155288572e+01 };
+    static constexpr double c[6] = { -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+                                     -2.549732539343734e+00,  4.374664141464968e+00,  2.938163982698783e+00 };
+    static constexpr double d[4] = {  7.784695709041462e-03,  3.224671290700398e-01,  2.445134137142996e+00,
+                                      3.754408661907416e+00 };
+    constexpr double plow = 0.02425, phigh = 1.0 - plow;
+    if (p < plow) {
+        const double q = std::sqrt(-2.0 * std::log(p));
+        return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+               ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+    }
+    if (p > phigh) {
+        const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+        return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+                ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+    }
+    const double q = p - 0.5, r = q * q;
+    return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q /
+           (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0);
+}
+
+// Analytical prior-free correlated Gaussian MoE MissModel m_bar(slots) (expected missed experts per layer per token).
+static double moe_expected_misses(uint32_t n_experts, uint32_t k_used, uint32_t slots) {
+    if (n_experts == 0 || k_used == 0 || slots >= n_experts) return 0.0;
+    const double E = (double) n_experts;
+    const double k = std::min((double) k_used, E);
+    const double frac_cached = (double) slots / E;
+    const double tau = norm_inv_cdf(1.0 - k / E);
+    // Integrate over c in (0, 1) with 16-point midpoint quadrature; hot fraction corresponds to top-quantile g > z_s.
+    const double z_cut = norm_inv_cdf(1.0 - frac_cached);
+    constexpr int NC = 12, NG = 24;
+    double miss_sum = 0.0;
+    for (int ic = 0; ic < NC; ic++) {
+        const double c = (ic + 0.5) / NC;
+        const double sc = std::sqrt(c), s1mc = std::sqrt(1.0 - c);
+        // Integrate cold tail u in (0, 1 - frac_cached)
+        double cold_p = 0.0;
+        const double u_max = 1.0 - frac_cached;
+        for (int ig = 0; ig < NG; ig++) {
+            const double u = u_max * (ig + 0.5) / NG;
+            const double g = norm_inv_cdf(u);
+            if (g < z_cut) {
+                cold_p += norm_cdf((sc * g - tau) / s1mc) * (u_max / NG);
+            }
+        }
+        miss_sum += E * cold_p;
+    }
+    return std::min(k, std::max(0.0, miss_sum / NC));
+}
+
+// Step 3: QSA KV Miss Curve m_kv(cache_tokens) -> expected missed KV pages per QSA layer per decode step.
+// Models top-512 block reuse (local window + sink + correlated recurring semantic blocks).
+// At cache_tokens >= ctx_tokens -> 0 misses; at cache_tokens = 2 * budget -> ~4-6% delta churn of selected pages.
+static double qsa_kv_miss_pages(uint32_t ctx_tokens, uint32_t budget_tokens, uint32_t cache_tokens, uint32_t page_tokens) {
+    if (ctx_tokens == 0 || cache_tokens >= ctx_tokens) return 0.0;
+    const uint32_t pt = std::max(4u, page_tokens);
+    const double n_pages   = std::max(1.0, std::ceil((double) ctx_tokens / pt));
+    const double k_pages   = std::min(n_pages, std::max(1.0, std::ceil((double) budget_tokens / pt)));
+    const double s_pages   = std::min(n_pages, (double) cache_tokens / pt);
+    // Effective active delta per step: QSA top-512 set has ~90% step-to-step temporal overlap (recent + sinks + anchors).
+    // The remaining ~10% active working set follows a heavy-tailed reuse curve over [k_pages .. n_pages].
+    const double delta_budget = std::max(0.5, 0.10 * k_pages);
+    if (s_pages <= k_pages) {
+        return delta_budget + 0.5 * (k_pages - s_pages);
+    }
+    const double rem_frac = std::max(0.0, (n_pages - s_pages) / std::max(1.0, n_pages - k_pages));
+    const double excess   = (s_pages - k_pages) / std::max(1.0, k_pages);
+    // Smooth convex Pareto/power-law LRU tail vanishing cleanly at s_pages == n_pages:
+    // At s = 2*k (excess=1): ~0.38 * delta_budget (~3.8% of top-512 pages); at s = 4*k: ~0.16 * delta_budget.
+    const double tail = std::pow(1.0 + excess, -1.40) * std::pow(rem_frac, 0.65);
+    return delta_budget * tail;
+}
+
+// Step 3 + 4 + 5: Complete QSA Tiered KV + Memory Plan.
+struct QsaKvPlan {
+    bool        valid                  = false;
+    bool        is_qsa_hybrid          = false;
+    bool        full_weights_in_vram   = false;
+    bool        wv_fastpath_eligible   = false;
+    bool        kv_direct_io           = true;   // NTFS rule: FILE_FLAG_NO_BUFFERING / O_DIRECT (never mmap)
+    bool        kv_append_only_cold    = true;   // write-once cold spill to protect SSD TBW
+    uint32_t    ctx_tokens             = 0;
+    std::string kv_offload             = "none"; // "none", "ram", or "nvme"
+    uint32_t    kv_vram_tokens         = 0;
+    uint32_t    kv_ram_tokens          = 0;
+    uint32_t    kv_nvme_tokens         = 0;
+    uint32_t    kv_page_tokens         = 16;     // {4, 16, 32}
+    std::string kv_disk_path;
+    int         qd_knee                = 8;
+    int         qd_moe                 = 8;
+    int         qd_kv                  = 0;      // enforces QD_moe + QD_kv <= QD_knee when sharing volume
+    uint64_t    vram_usable_bytes      = 0;
+    uint64_t    ram_usable_bytes       = 0;
+    uint64_t    b_ple_veh_bytes        = 0;
+    uint64_t    vram_for_moe_bytes     = 0;
+    uint64_t    ram_for_moe_bytes      = 0;
+    double      m_ram_pages            = 0.0;    // expected RAM PCIe miss pages per QSA layer per token
+    double      m_nvme_pages           = 0.0;    // expected NVMe miss pages per QSA layer per token
+    double      t_kv_io_ms             = 0.0;    // overlap-aware step-time cost (ms/tok)
+    double      t_overlap_ms           = 0.0;    // hidden behind intervening GDN/MoE layers (ms/QSA layer)
+    QsaKvPools  pools;
+};
+
+struct QsaPlanInput {
+    GgufModelInfo gm;
+    StorageProbe  sp;
+    uint64_t      vram_total_bytes  = 0;
+    double        gpu_gbps          = 500.0;
+    uint64_t      ram_total_bytes   = 32ull << 30;
+    uint64_t      ram_avail_bytes   = 24ull << 30;
+    bool          is_windows        = false;
+    uint32_t      ctx_tokens        = 65536;
+    bool          kv_fp8            = false;
+    bool          allow_kv_disk     = true;
+    bool          kv_shares_volume  = true;
+    uint32_t      kv_page_override  = 0;     // 0 = auto, else 4/16/32
+    std::string   kv_disk_path;
+    double        lambda_pcie_us    = 13.0;  // measured PCIe pinned H2D intercept
+    double        d_pcie_gbps       = 11.5;  // measured PCIe pinned H2D slope
+};
+
+static double estimate_qsa_kv_step_ms(
+        const QsaKvPools & pools,
+        uint32_t ctx_tokens,
+        uint32_t v_kv,
+        uint32_t r_kv,
+        uint32_t page_tokens,
+        double lambda_pcie_us,
+        double d_pcie_gbps,
+        double lambda_nvme_8k_us,
+        double d_nvme_8k_gbps,
+        double t_overlap_per_qsa_ms,
+        double * out_m_ram  = nullptr,
+        double * out_m_nvme = nullptr) {
+    const double m_after_vram = qsa_kv_miss_pages(ctx_tokens, pools.indexer_budget_tokens, v_kv, page_tokens);
+    const double m_after_ram  = qsa_kv_miss_pages(ctx_tokens, pools.indexer_budget_tokens,
+                                                  (uint32_t) std::min<uint64_t>(ctx_tokens, (uint64_t) v_kv + (uint64_t) r_kv),
+                                                  page_tokens);
+    const double m_ram  = std::max(0.0, m_after_vram - m_after_ram);
+    const double m_nvme = m_after_ram;
+    if (out_m_ram)  *out_m_ram  = m_ram;
+    if (out_m_nvme) *out_m_nvme = m_nvme;
+
+    const double b_kvblk = (double) page_tokens * ((double) pools.b_qsa_kv_per_tok / std::max(1u, pools.n_qsa_layers));
+    const double t_pcie_blk_ms = (lambda_pcie_us * 1e-3) + (b_kvblk / (std::max(0.5, d_pcie_gbps) * 1e6));
+    const double t_nvme_blk_ms = (lambda_nvme_8k_us * 1e-3) + (b_kvblk / (std::max(0.05, d_nvme_8k_gbps) * 1e6));
+    const double per_layer_ms  = std::max(0.0, m_ram * t_pcie_blk_ms + m_nvme * t_nvme_blk_ms - t_overlap_per_qsa_ms);
+    return (double) pools.n_qsa_layers * per_layer_ms;
+}
+
+static QsaKvPlan plan_qsa_kv_and_memory(const QsaPlanInput & in) {
+    QsaKvPlan plan;
+    plan.ctx_tokens = std::max<uint32_t>(4096u, in.ctx_tokens);
+    plan.pools      = compute_qsa_kv_pools(in.gm, plan.ctx_tokens, in.kv_fp8);
+    plan.is_qsa_hybrid = plan.pools.is_qsa_hybrid;
+    if (!plan.is_qsa_hybrid) return plan;
+
+    plan.valid   = true;
+    plan.qd_knee = std::max(1, in.sp.qd_knee > 0 ? in.sp.qd_knee : in.sp.io_threads);
+    plan.qd_moe  = plan.qd_knee;
+    plan.qd_kv   = 0;
+
+    // Usable VRAM & RAM budgets (Magnitude / Harin Windows commit-cap + PLE VEH rules).
+    // WV fast-path uses a single fixed CUDA Graph (~384-512 MiB driver+graph overhead) vs ~640 MiB for ggml graphs.
+    const uint64_t vram_pad = in.gm.is_wv_quant ? (512ull << 20)
+                            : ((in.vram_total_bytes >= (10ull << 30)) ? (640ull << 20) : (512ull << 20));
+    plan.vram_usable_bytes = (in.vram_total_bytes > vram_pad) ? (in.vram_total_bytes - vram_pad) : 0;
+
+    const uint64_t os_ram_margin = in.is_windows ? (1024ull << 20) : (256ull << 20);
+    plan.b_ple_veh_bytes = (in.gm.has_ple && in.is_windows) ? (1024ull << 20) : 0;
+    const uint64_t ram_deduct = os_ram_margin + plan.b_ple_veh_bytes;
+    plan.ram_usable_bytes = (in.ram_avail_bytes > ram_deduct) ? (in.ram_avail_bytes - ram_deduct) : 0;
+    // Page-lock cap: never pin > 50% of system RAM (for pinned KV/staging buffers).
+    const uint64_t max_kv_ram_bytes = std::min<uint64_t>(plan.ram_usable_bytes, in.ram_total_bytes / 2u);
+
+    const uint64_t non_ple_weights = in.gm.dense_trunk_bytes + in.gm.routed_expert_bytes;
+    const uint64_t mandatory_kv_vram = plan.pools.b_gdn_state + plan.pools.b_idx_k_total + plan.pools.b_kv_hot_min;
+    const uint64_t kv_tok_bytes = std::max<uint64_t>(1ull, plan.pools.b_qsa_kv_per_tok);
+
+    // Choose initial page granularity (4 for RAM-only low latency, 16 or 32 when NVMe spill activates).
+    const uint32_t page_ram  = (in.kv_page_override == 4 || in.kv_page_override == 16 || in.kv_page_override == 32)
+                               ? in.kv_page_override : 16u;
+    const uint32_t page_nvme = (in.kv_page_override == 4 || in.kv_page_override == 16 || in.kv_page_override == 32)
+                               ? in.kv_page_override : 32u;
+
+    // Estimate overlap window behind the 3 intervening GDN+MoE layers before each QSA layer (L03, L07, ...).
+    // At ~0.28-0.55 ms/layer on consumer Blackwell/Ada/Ampere GPUs, 3 intervening layers give ~0.85-1.5 ms hideable overlap.
+    const double est_layer_ms = (in.gpu_gbps > 100.0 && non_ple_weights > 0)
+                                ? std::clamp((double) (non_ple_weights / std::max(1u, in.gm.n_layer)) / (in.gpu_gbps * 1e6) * 0.65, 0.25, 2.5)
+                                : 0.45;
+    plan.t_overlap_ms = 3.0 * est_layer_ms;
+
+    auto align_down = [](uint32_t v, uint32_t a) -> uint32_t { return a > 0 ? (v / a) * a : v; };
+
+    // Step 4: Automatic VRAM / RAM / NVMe Knapsack.
+    if (non_ple_weights > 0 && (non_ple_weights + mandatory_kv_vram) <= plan.vram_usable_bytes) {
+        // Regime A: 100% of non-PLE weights fit in VRAM (e.g., Qwen4-35B 10.62 / 13.10 GiB on 12/16/24 GB GPU).
+        plan.full_weights_in_vram = true;
+        plan.wv_fastpath_eligible = in.gm.is_wv_quant;
+        const uint64_t leftover_vram = plan.vram_usable_bytes - (non_ple_weights + plan.pools.b_gdn_state + plan.pools.b_idx_k_total);
+        const uint32_t fit_vram_tok  = (uint32_t) std::min<uint64_t>(plan.ctx_tokens, leftover_vram / kv_tok_bytes);
+
+        if (fit_vram_tok >= plan.ctx_tokens) {
+            plan.kv_offload     = "none";
+            plan.kv_vram_tokens = plan.ctx_tokens;
+            plan.kv_ram_tokens  = 0;
+            plan.kv_nvme_tokens = 0;
+            plan.kv_page_tokens = page_ram;
+            plan.qd_moe         = 0;
+            plan.qd_kv          = 0;
+        } else {
+            plan.kv_vram_tokens = std::max<uint32_t>(
+                std::min(plan.ctx_tokens, plan.pools.v_kv_hot_min_tokens),
+                align_down(fit_vram_tok, page_ram));
+            const uint32_t overflow_tok = plan.ctx_tokens > plan.kv_vram_tokens ? (plan.ctx_tokens - plan.kv_vram_tokens) : 0;
+            // Respect RAM_usable - B_ple_veh and <= 50% page-lock cap; also leave headroom if PLE is UVA resident.
+            const uint64_t uva_ple_working = in.gm.has_ple ? std::min<uint64_t>(in.gm.ple_bytes, plan.ram_usable_bytes / 2ull) : 0;
+            const uint64_t kv_ram_budget = (max_kv_ram_bytes > uva_ple_working) ? (max_kv_ram_bytes - uva_ple_working) : (max_kv_ram_bytes / 2ull);
+            const uint32_t fit_ram_tok = (uint32_t) std::min<uint64_t>(overflow_tok, kv_ram_budget / kv_tok_bytes);
+
+            if (fit_ram_tok >= overflow_tok || !in.allow_kv_disk) {
+                plan.kv_offload     = "ram";
+                plan.kv_ram_tokens  = overflow_tok;
+                plan.kv_nvme_tokens = 0;
+                plan.kv_page_tokens = page_ram;
+                plan.qd_moe         = 0;
+                plan.qd_kv          = 0;
+            } else {
+                plan.kv_offload     = "nvme";
+                plan.kv_page_tokens = page_nvme;
+                plan.kv_vram_tokens = std::max<uint32_t>(
+                    std::min(plan.ctx_tokens, plan.pools.v_kv_hot_min_tokens),
+                    align_down(plan.kv_vram_tokens, page_nvme));
+                const uint32_t ov2 = plan.ctx_tokens > plan.kv_vram_tokens ? (plan.ctx_tokens - plan.kv_vram_tokens) : 0;
+                plan.kv_ram_tokens  = align_down((uint32_t) std::min<uint64_t>(ov2, kv_ram_budget / kv_tok_bytes), page_nvme);
+                plan.kv_nvme_tokens = ov2 > plan.kv_ram_tokens ? (ov2 - plan.kv_ram_tokens) : 0;
+                plan.kv_disk_path   = in.kv_disk_path.empty() ? "qwen4_qsa_cold.kv" : in.kv_disk_path;
+                plan.qd_moe         = 0;
+                plan.qd_kv          = std::max(1, std::min(4, plan.qd_knee));
+            }
+        }
+    } else {
+        // Regime B: Streamed-MoE regime (e.g., Qwen4-35B on 8 GB VRAM or Qwen4-180B on 12-24 GB VRAM).
+        // Pin dense trunk + B_gdn_state + B_idx_k(ctx) + B_kv_hot_min (4K tokens) in VRAM first,
+        // then compare marginal Delta_t_moe / GiB vs Delta_t_kv / GiB across remaining VRAM!
+        plan.full_weights_in_vram = false;
+        plan.wv_fastpath_eligible = false;
+        const uint64_t base_vram  = in.gm.dense_trunk_bytes + mandatory_kv_vram;
+        uint64_t rem_vram = (plan.vram_usable_bytes > base_vram) ? (plan.vram_usable_bytes - base_vram) : 0;
+
+        uint32_t v_kv = std::min<uint32_t>(plan.ctx_tokens, plan.pools.v_kv_hot_min_tokens);
+        const uint32_t step_kv_tok = 4096u; // 80 MiB BF16 increment (~4K tokens)
+        const uint64_t step_kv_bytes = (uint64_t) step_kv_tok * kv_tok_bytes;
+
+        const uint32_t n_moe_l = std::max(1u, in.gm.n_moe_layers > 0 ? in.gm.n_moe_layers : in.gm.n_layer);
+        const uint32_t n_exp   = std::max(2u, in.gm.n_experts > 0 ? in.gm.n_experts : 256u);
+        const uint32_t k_used  = std::max(1u, in.gm.n_used > 0 ? in.gm.n_used : 8u);
+        const uint64_t b_exp   = std::max<uint64_t>(256ull << 10, in.gm.expert_bytes_per_layer > 0 ? in.gm.expert_bytes_per_layer : (uint64_t) in.gm.piece_bytes * 3ull);
+        const uint64_t one_slot_all_layers = (uint64_t) n_moe_l * b_exp;
+
+        // Per-expert I/O cost saved when an expert is promoted from RAM/NVMe to VRAM.
+        const double t_exp_io_ms = (in.lambda_pcie_us * 1e-3) + ((double) b_exp / (std::max(1.0, in.d_pcie_gbps) * 1e6))
+                                 + 0.35 * ((in.sp.lambda_nvme_us * 1e-3) + ((double) b_exp / (std::max(0.2, in.sp.d_nvme_gbps) * 1e6)));
+
+        uint32_t vram_moe_slots = 0;
+        // Greedy marginal comparison: first 4K->8K KV tokens (~80 MiB) compete against MoE slots; beyond 8K, MoE VRAM slots win!
+        while (rem_vram >= step_kv_bytes && v_kv < plan.ctx_tokens) {
+            const double kv_t0 = estimate_qsa_kv_step_ms(
+                plan.pools, plan.ctx_tokens, v_kv, plan.ctx_tokens - v_kv, page_ram,
+                in.lambda_pcie_us, in.d_pcie_gbps, in.sp.lambda_nvme_8k_us, in.sp.d_nvme_8k_gbps, 0.0);
+            const double kv_t1 = estimate_qsa_kv_step_ms(
+                plan.pools, plan.ctx_tokens, std::min(plan.ctx_tokens, v_kv + step_kv_tok),
+                plan.ctx_tokens > v_kv + step_kv_tok ? (plan.ctx_tokens - (v_kv + step_kv_tok)) : 0u,
+                page_ram, in.lambda_pcie_us, in.d_pcie_gbps, in.sp.lambda_nvme_8k_us, in.sp.d_nvme_8k_gbps, 0.0);
+            const double dt_kv_per_gib = (kv_t0 - kv_t1) / ((double) step_kv_bytes / (1024.0 * 1024.0 * 1024.0));
+
+            const double moe_m0 = moe_expected_misses(n_exp, k_used, vram_moe_slots);
+            const double moe_m1 = moe_expected_misses(n_exp, k_used, std::min(n_exp, vram_moe_slots + 1u));
+            const double dt_moe_per_gib = ((double) n_moe_l * (moe_m0 - moe_m1) * t_exp_io_ms)
+                                        / ((double) one_slot_all_layers / (1024.0 * 1024.0 * 1024.0));
+
+            // First 4K->8K hot VRAM KV tokens beat MoE slots when context > 8K; beyond 8K, compare raw marginal gain/GiB.
+            const bool first_8k_bonus = (v_kv < 8192u && plan.ctx_tokens > 8192u);
+            if ((first_8k_bonus || dt_kv_per_gib > dt_moe_per_gib) && v_kv < 16384u) {
+                v_kv = std::min(plan.ctx_tokens, v_kv + step_kv_tok);
+                rem_vram -= step_kv_bytes;
+            } else {
+                break;
+            }
+        }
+        plan.vram_for_moe_bytes = rem_vram;
+        plan.kv_vram_tokens = v_kv;
+
+        if (v_kv >= plan.ctx_tokens) {
+            plan.kv_offload     = "none";
+            plan.kv_ram_tokens  = 0;
+            plan.kv_nvme_tokens = 0;
+            plan.kv_page_tokens = page_ram;
+            plan.qd_moe         = plan.qd_knee;
+            plan.qd_kv          = 0;
+        } else {
+            const uint32_t overflow_tok = plan.ctx_tokens - v_kv;
+            // In streamed MoE, reserve at least 40% of usable RAM for MoE expert cache before overflowing KV to NVMe.
+            const uint64_t kv_ram_cap = std::min<uint64_t>(max_kv_ram_bytes, (plan.ram_usable_bytes * 60u) / 100u);
+            const uint32_t fit_ram_tok = (uint32_t) std::min<uint64_t>(overflow_tok, kv_ram_cap / kv_tok_bytes);
+            if (fit_ram_tok >= overflow_tok || !in.allow_kv_disk) {
+                plan.kv_offload     = "ram";
+                plan.kv_ram_tokens  = overflow_tok;
+                plan.kv_nvme_tokens = 0;
+                plan.kv_page_tokens = page_ram;
+                plan.ram_for_moe_bytes = (plan.ram_usable_bytes > (uint64_t) plan.kv_ram_tokens * kv_tok_bytes)
+                                         ? (plan.ram_usable_bytes - (uint64_t) plan.kv_ram_tokens * kv_tok_bytes) : 0;
+                plan.qd_moe         = plan.qd_knee;
+                plan.qd_kv          = 0;
+            } else {
+                plan.kv_offload     = "nvme";
+                plan.kv_page_tokens = page_nvme;
+                plan.kv_vram_tokens = std::max<uint32_t>(
+                    std::min(plan.ctx_tokens, plan.pools.v_kv_hot_min_tokens),
+                    align_down(v_kv, page_nvme));
+                const uint32_t ov2  = plan.ctx_tokens - plan.kv_vram_tokens;
+                plan.kv_ram_tokens  = align_down((uint32_t) std::min<uint64_t>(ov2, kv_ram_cap / kv_tok_bytes), page_nvme);
+                plan.kv_nvme_tokens = ov2 > plan.kv_ram_tokens ? (ov2 - plan.kv_ram_tokens) : 0;
+                plan.kv_disk_path   = in.kv_disk_path.empty() ? "qwen4_qsa_cold.kv" : in.kv_disk_path;
+                plan.ram_for_moe_bytes = (plan.ram_usable_bytes > (uint64_t) plan.kv_ram_tokens * kv_tok_bytes)
+                                         ? (plan.ram_usable_bytes - (uint64_t) plan.kv_ram_tokens * kv_tok_bytes) : 0;
+                // Shared-volume queue budget: enforce QD_moe + QD_kv <= QD_knee!
+                if (in.kv_shares_volume) {
+                    plan.qd_kv  = std::max(1, std::min(2, plan.qd_knee / 4 > 0 ? plan.qd_knee / 4 : 1));
+                    plan.qd_moe = std::max(1, plan.qd_knee - plan.qd_kv);
+                    if (plan.qd_moe + plan.qd_kv > plan.qd_knee) {
+                        plan.qd_kv  = std::max(0, plan.qd_knee - plan.qd_moe);
+                    }
+                } else {
+                    plan.qd_moe = plan.qd_knee;
+                    plan.qd_kv  = std::max(1, std::min(4, plan.qd_knee));
+                }
+            }
+        }
+    }
+
+    plan.t_kv_io_ms = estimate_qsa_kv_step_ms(
+        plan.pools, plan.ctx_tokens, plan.kv_vram_tokens, plan.kv_ram_tokens, plan.kv_page_tokens,
+        in.lambda_pcie_us, in.d_pcie_gbps, in.sp.lambda_nvme_8k_us, in.sp.d_nvme_8k_gbps,
+        plan.t_overlap_ms, &plan.m_ram_pages, &plan.m_nvme_pages);
+    return plan;
+}
+
 struct TuneRec {
     std::string              vram_device;
     std::vector<std::string> args;
@@ -920,10 +1625,21 @@ static TuneRec build_recommended_args(
         int threads_batch,
         const std::string & fast_mask,
         bool has_side_load,
-        int io_threads) {
+        int io_threads,
+        const QsaKvPlan * kv_plan = nullptr) {
     TuneRec rec;
-    rec.args.push_back("--moe-stream");
-    rec.args.push_back("model");
+    const bool full_vram = (kv_plan && kv_plan->valid && kv_plan->full_weights_in_vram);
+    if (full_vram) {
+        rec.args.push_back("-ngl");
+        rec.args.push_back("999");
+        if (kv_plan->wv_fastpath_eligible) {
+            rec.args.push_back("--wv-fastpath");
+            rec.args.push_back("auto");
+        }
+    } else {
+        rec.args.push_back("--moe-stream");
+        rec.args.push_back("model");
+    }
     rec.args.push_back("-t");
     rec.args.push_back(std::to_string(threads));
     if (threads_batch > threads) {
@@ -936,9 +1652,10 @@ static TuneRec build_recommended_args(
         rec.args.push_back("--cpu-strict");
         rec.args.push_back("1");
     }
-    if (has_side_load && io_threads > 0) {
+    const int eff_io = (kv_plan && kv_plan->valid && !full_vram && kv_plan->qd_moe > 0) ? kv_plan->qd_moe : io_threads;
+    if (!full_vram && has_side_load && eff_io > 0) {
         rec.args.push_back("--moe-stream-io-threads");
-        rec.args.push_back(std::to_string(io_threads));
+        rec.args.push_back(std::to_string(eff_io));
     }
     if (!gpus.empty()) {
         size_t best_idx = 0;
@@ -950,7 +1667,7 @@ static TuneRec build_recommended_args(
             }
         }
         rec.vram_device = gpus[best_idx].name;
-        if (best_idx != 0 && !rec.vram_device.empty()) {
+        if (!full_vram && best_idx != 0 && !rec.vram_device.empty()) {
             rec.args.push_back("--moe-stream-vram-device");
             rec.args.push_back(rec.vram_device);
         }
@@ -958,9 +1675,28 @@ static TuneRec build_recommended_args(
         for (const auto & ig : igpus) {
             if (ig.mib >= 24576) {
                 rec.vram_device = ig.name;
-                rec.args.push_back("--moe-stream-uma");
-                rec.args.push_back("1");
+                if (!full_vram) {
+                    rec.args.push_back("--moe-stream-uma");
+                    rec.args.push_back("1");
+                }
                 break;
+            }
+        }
+    }
+    // Step 5: Clean QSA tiered KV flag contract.
+    if (kv_plan && kv_plan->valid) {
+        rec.args.push_back("--kv-offload");
+        rec.args.push_back(kv_plan->kv_offload);
+        if (kv_plan->kv_offload != "none") {
+            rec.args.push_back("--kv-vram-tokens");
+            rec.args.push_back(std::to_string(kv_plan->kv_vram_tokens));
+            rec.args.push_back("--kv-ram-tokens");
+            rec.args.push_back(std::to_string(kv_plan->kv_ram_tokens));
+            rec.args.push_back("--kv-page-tokens");
+            rec.args.push_back(std::to_string(kv_plan->kv_page_tokens));
+            if (kv_plan->kv_offload == "nvme" && !kv_plan->kv_disk_path.empty()) {
+                rec.args.push_back("--kv-disk-path");
+                rec.args.push_back(kv_plan->kv_disk_path);
             }
         }
     }
@@ -1131,7 +1867,145 @@ static int run_self_test() {
         }
     }
 
-    printf("{\"self_test\": \"PASS\", \"ext0_piece_kib\": %zu, \"fixtures\": 5}\n", gi.piece_bytes >> 10);
+    // 6. Verify 5-step QSA Tiered KV Autotuner across Qwen4-35B (VRAM, VRAM+RAM, VRAM+RAM+SSD) & Qwen4-180B streamed MoE.
+    {
+        auto make_qwen4_35b = [](uint64_t non_ple_bytes, bool is_wv) -> GgufModelInfo {
+            GgufModelInfo m;
+            m.parsed                 = true;
+            m.arch                   = "qwen4exp";
+            m.is_wv_quant            = is_wv;
+            m.n_layer                = 40;
+            m.full_attn_interval     = 4;
+            m.n_qsa_layers           = 10;
+            m.n_gdn_layers           = 30;
+            m.n_moe_layers           = 40;
+            m.n_head_kv              = 2;
+            m.head_k                 = 256;
+            m.head_v                 = 256;
+            m.indexer_head_size      = 128;
+            m.indexer_top_k          = 512;
+            m.indexer_kpool          = 4;
+            m.n_experts              = 256;
+            m.n_used                 = 8;
+            m.has_ple                = true;
+            m.ple_bytes              = (uint64_t) (10.74 * 1024.0 * 1024.0 * 1024.0);
+            m.dense_trunk_bytes      = (non_ple_bytes * 18ull) / 100ull;
+            m.routed_expert_bytes    = non_ple_bytes - m.dense_trunk_bytes;
+            m.total_weight_bytes     = non_ple_bytes + m.ple_bytes;
+            m.expert_bytes_per_layer = m.routed_expert_bytes / (40ull * 256ull);
+            m.piece_bytes            = 384u << 10;
+            return m;
+        };
+
+        StorageProbe sp_nvme;
+        sp_nvme.readable          = true;
+        sp_nvme.qd_knee           = 4;
+        sp_nvme.io_threads        = 4;
+        sp_nvme.lambda_nvme_us    = 99.0;
+        sp_nvme.d_nvme_gbps       = 3.22;
+        sp_nvme.kv_small_probed   = true;
+        sp_nvme.lambda_nvme_8k_us = 88.0;
+        sp_nvme.d_nvme_8k_gbps    = 1.85;
+
+        // 6a. Exact 3-pool KV split on Qwen4-35B (10 QSA layers, 30 GDN layers, BF16 & FP8).
+        const auto m35_13g = make_qwen4_35b((uint64_t) (13.10 * 1024.0 * 1024.0 * 1024.0), true);
+        const QsaKvPools p_bf16 = compute_qsa_kv_pools(m35_13g, 1048576u, false);
+        const QsaKvPools p_fp8  = compute_qsa_kv_pools(m35_13g, 1048576u, true);
+        if (!p_bf16.is_qsa_hybrid || p_bf16.b_idx_k_per_tok != 640ull || p_fp8.b_idx_k_per_tok != 320ull ||
+                p_bf16.b_qsa_kv_per_tok != 20480ull || p_fp8.b_qsa_kv_per_tok != 10240ull ||
+                p_bf16.b_microblock_layer != 8192ull || p_fp8.b_microblock_layer != 4096ull ||
+                p_bf16.v_kv_hot_min_tokens != 4096u || p_bf16.b_kv_hot_min != 83886080ull) {
+            fprintf(stderr, "autotuner self-test FAIL: QSA 3-pool split mismatch (idx=%llu kv=%llu mb=%llu min=%llu)\n",
+                    (unsigned long long) p_bf16.b_idx_k_per_tok, (unsigned long long) p_bf16.b_qsa_kv_per_tok,
+                    (unsigned long long) p_bf16.b_microblock_layer, (unsigned long long) p_bf16.b_kv_hot_min);
+            return 1;
+        }
+
+        // 6b. 16 GB GPU + 32 GB RAM + 13.10 GiB Qwen4-35B @ 64K ctx -> tier=none (100% VRAM) + wv_fastpath!
+        QsaPlanInput in_64k;
+        in_64k.gm = m35_13g; in_64k.sp = sp_nvme;
+        in_64k.vram_total_bytes = 16ull << 30; in_64k.gpu_gbps = 896.0;
+        in_64k.ram_total_bytes  = 32ull << 30; in_64k.ram_avail_bytes = 26ull << 30;
+        in_64k.is_windows = true; in_64k.ctx_tokens = 65536u;
+        const QsaKvPlan pl_64k = plan_qsa_kv_and_memory(in_64k);
+        if (!pl_64k.valid || !pl_64k.full_weights_in_vram || !pl_64k.wv_fastpath_eligible ||
+                pl_64k.kv_offload != "none" || pl_64k.kv_vram_tokens != 65536u || pl_64k.t_kv_io_ms > 1e-6) {
+            fprintf(stderr, "autotuner self-test FAIL: 16GB@64K expected tier=none full_vram (got %s v=%u)\n",
+                    pl_64k.kv_offload.c_str(), pl_64k.kv_vram_tokens);
+            return 1;
+        }
+
+        // 6c. 16 GB GPU + 64 GB RAM + 13.10 GiB Qwen4-35B @ 1M ctx -> tier=ram (idx_k stays VRAM, KV overflows cleanly to RAM).
+        QsaPlanInput in_1m = in_64k;
+        in_1m.ram_total_bytes = 64ull << 30; in_1m.ram_avail_bytes = 56ull << 30;
+        in_1m.ctx_tokens = 1048576u;
+        const QsaKvPlan pl_1m = plan_qsa_kv_and_memory(in_1m);
+        if (!pl_1m.valid || !pl_1m.full_weights_in_vram || pl_1m.kv_offload != "ram" ||
+                pl_1m.kv_vram_tokens < 4096u || pl_1m.kv_vram_tokens + pl_1m.kv_ram_tokens != 1048576u ||
+                pl_1m.kv_nvme_tokens != 0u) {
+            fprintf(stderr, "autotuner self-test FAIL: 16GB/64GB@1M expected tier=ram (got %s v=%u r=%u n=%u)\n",
+                    pl_1m.kv_offload.c_str(), pl_1m.kv_vram_tokens, pl_1m.kv_ram_tokens, pl_1m.kv_nvme_tokens);
+            return 1;
+        }
+
+        // 6d. 12 GB GPU + 16 GB RAM laptop + 10.62 GiB Qwen4-35B @ 1M ctx -> tier=nvme, page>=16, direct_io+append_only!
+        QsaPlanInput in_lap = in_64k;
+        in_lap.gm = make_qwen4_35b((uint64_t) (10.62 * 1024.0 * 1024.0 * 1024.0), true);
+        in_lap.vram_total_bytes = 12ull << 30;
+        in_lap.ram_total_bytes  = 16ull << 30; in_lap.ram_avail_bytes = 12ull << 30;
+        in_lap.ctx_tokens       = 1048576u;
+        const QsaKvPlan pl_lap = plan_qsa_kv_and_memory(in_lap);
+        if (!pl_lap.valid || pl_lap.kv_offload != "nvme" || pl_lap.kv_page_tokens < 16u ||
+                pl_lap.kv_nvme_tokens == 0u || !pl_lap.kv_direct_io || !pl_lap.kv_append_only_cold ||
+                (pl_lap.qd_moe + pl_lap.qd_kv) > pl_lap.qd_knee) {
+            fprintf(stderr, "autotuner self-test FAIL: 12GB/16GB@1M expected tier=nvme (got %s page=%u nvme=%u qd=%d+%d/%d)\n",
+                    pl_lap.kv_offload.c_str(), pl_lap.kv_page_tokens, pl_lap.kv_nvme_tokens,
+                    pl_lap.qd_moe, pl_lap.qd_kv, pl_lap.qd_knee);
+            return 1;
+        }
+
+        // 6e. 8 GB GPU + 32 GB RAM + 13.10 GiB Qwen4-35B @ 128K ctx (streamed MoE!) -> keeps 4K-8K VRAM KV & gives rest to MoE!
+        QsaPlanInput in_8g = in_64k;
+        in_8g.vram_total_bytes = 8ull << 30; in_8g.ctx_tokens = 131072u;
+        const QsaKvPlan pl_8g = plan_qsa_kv_and_memory(in_8g);
+        if (!pl_8g.valid || pl_8g.full_weights_in_vram || pl_8g.kv_offload != "ram" ||
+                pl_8g.kv_vram_tokens < 4096u || pl_8g.kv_vram_tokens > 16384u || pl_8g.vram_for_moe_bytes < (3ull << 30)) {
+            fprintf(stderr, "autotuner self-test FAIL: 8GB streamed MoE knapsack (tier=%s v_kv=%u vram_moe=%.2f GiB)\n",
+                    pl_8g.kv_offload.c_str(), pl_8g.kv_vram_tokens, pl_8g.vram_for_moe_bytes / (1024.0 * 1024.0 * 1024.0));
+            return 1;
+        }
+
+        // 6f. Shared-volume queue budget invariant QD_moe + QD_kv <= QD_knee in streamed MoE + NVMe KV spill (180B @ 1M / 16GB RAM).
+        QsaPlanInput in_180b = in_lap;
+        in_180b.gm.n_layer = 48; in_180b.gm.n_qsa_layers = 12; in_180b.gm.n_gdn_layers = 36;
+        in_180b.gm.n_experts = 512; in_180b.gm.n_used = 10;
+        in_180b.gm.dense_trunk_bytes = 6ull << 30; in_180b.gm.routed_expert_bytes = 56ull << 30;
+        in_180b.vram_total_bytes = 16ull << 30; in_180b.ctx_tokens = 1048576u;
+        const QsaKvPlan pl_180b = plan_qsa_kv_and_memory(in_180b);
+        if (!pl_180b.valid || pl_180b.full_weights_in_vram || pl_180b.kv_offload != "nvme" ||
+                pl_180b.qd_moe < 1 || pl_180b.qd_kv < 1 || (pl_180b.qd_moe + pl_180b.qd_kv) > pl_180b.qd_knee) {
+            fprintf(stderr, "autotuner self-test FAIL: 180B shared-volume QD budget (tier=%s qd=%d+%d/%d)\n",
+                    pl_180b.kv_offload.c_str(), pl_180b.qd_moe, pl_180b.qd_kv, pl_180b.qd_knee);
+            return 1;
+        }
+
+        // Verify emitted flags contract for NVMe plan
+        const TuneRec rec_nvme = build_recommended_args(
+            { {"CUDA0", 12288, 672.0} }, {}, 6, 12, "", true, 4, &pl_lap);
+        const auto contains_pair = [](const std::vector<std::string> & a, const std::string & k, const std::string & v) {
+            for (size_t i = 0; i + 1 < a.size(); i++) { if (a[i] == k && a[i + 1] == v) return true; }
+            return false;
+        };
+        if (!contains_pair(rec_nvme.args, "--kv-offload", "nvme") ||
+                !contains_pair(rec_nvme.args, "--kv-page-tokens", std::to_string(pl_lap.kv_page_tokens)) ||
+                !contains_pair(rec_nvme.args, "--kv-disk-path", pl_lap.kv_disk_path) ||
+                !contains_pair(rec_nvme.args, "--wv-fastpath", "auto")) {
+            fprintf(stderr, "autotuner self-test FAIL: QSA NVMe flag contract mismatch\n");
+            return 1;
+        }
+    }
+
+    printf("{\"self_test\": \"PASS\", \"ext0_piece_kib\": %zu, \"fixtures\": 11}\n", gi.piece_bytes >> 10);
     return 0;
 }
 
@@ -1142,12 +2016,37 @@ int main(int argc, char ** argv) {
 
     double seconds = 0.14;
     std::string file;
+    std::string wv_dir;
+    std::string kv_disk_path;
+    uint32_t req_ctx        = 0;
+    bool     kv_fp8         = false;
+    bool     allow_kv_disk  = true;
+    uint32_t kv_page_ovr    = 0;
+    uint64_t vram_mib_ovr   = 0;
+    uint64_t ram_mib_ovr    = 0;
     bool self_test = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--seconds") && i + 1 < argc) {
             seconds = std::max(0.03, atof(argv[++i]));
         } else if (!strcmp(argv[i], "--file") && i + 1 < argc) {
             file = argv[++i];
+        } else if (!strcmp(argv[i], "--wv-dir") && i + 1 < argc) {
+            wv_dir = argv[++i];
+        } else if ((!strcmp(argv[i], "--ctx") || !strcmp(argv[i], "-c")) && i + 1 < argc) {
+            req_ctx = (uint32_t) std::max(0, atoi(argv[++i]));
+        } else if (!strcmp(argv[i], "--kv-type") && i + 1 < argc) {
+            const std::string kt = argv[++i];
+            kv_fp8 = (kt == "fp8" || kt == "q8_0" || kt == "e4m3");
+        } else if (!strcmp(argv[i], "--allow-kv-disk") && i + 1 < argc) {
+            allow_kv_disk = atoi(argv[++i]) != 0;
+        } else if (!strcmp(argv[i], "--kv-disk-path") && i + 1 < argc) {
+            kv_disk_path = argv[++i];
+        } else if (!strcmp(argv[i], "--kv-page-tokens") && i + 1 < argc) {
+            kv_page_ovr = (uint32_t) std::max(0, atoi(argv[++i]));
+        } else if (!strcmp(argv[i], "--vram-mib") && i + 1 < argc) {
+            vram_mib_ovr = (uint64_t) std::max(0LL, atoll(argv[++i]));
+        } else if (!strcmp(argv[i], "--ram-mib") && i + 1 < argc) {
+            ram_mib_ovr = (uint64_t) std::max(0LL, atoll(argv[++i]));
         } else if (!strcmp(argv[i], "--self-test")) {
             self_test = true;
         }
@@ -1156,6 +2055,7 @@ int main(int argc, char ** argv) {
 
     const CpuTopology topo = discover_cpu_topology();
     const int phys = topo.physical_cores;
+    const HostRamInfo host_ram = discover_host_ram();
 
     // Load all compiled/dynamic backends once up front (supports both static builds and GGML_BACKEND_DL=ON).
     ggml_backend_load_all();
@@ -1176,8 +2076,8 @@ int main(int argc, char ** argv) {
     bool runs_on_gpu = !gpu_devs.empty();
     for (const auto & g : igpu_devs) runs_on_gpu = runs_on_gpu || g.second >= 24576;
 
-    // 1. Metadata + synchronized multi-pass Direct-I/O storage curve (measures both knee io_threads and OS io_cpu_cores).
-    const GgufModelInfo gm = inspect_gguf(file);
+    // 1. Metadata + synchronized multi-pass Direct-I/O storage curve (measures knee io_threads, OS io_cpu_cores, and 8K/32K KV Direct-I/O).
+    const GgufModelInfo gm = !wv_dir.empty() ? inspect_wv_dir(wv_dir) : inspect_gguf(file);
     const size_t piece = gm.piece_bytes;
     const StorageProbe sp = probe_storage(file, piece, phys);
     const int io = sp.io_threads;
@@ -1330,8 +2230,39 @@ int main(int argc, char ** argv) {
     };
     std::vector<TuneGpuInfo> gpu_info, igpu_info;
     const std::string gpus = list_json(gpu_devs, gpu_info), igpus = list_json(igpu_devs, igpu_info);
+
+    // Step 1-5: QSA Tiered KV & Memory Plan when inspecting a Qwen4 / QSA hybrid model.
+    QsaKvPlan kv_plan;
+    if (gm.parsed && (gm.arch == "qwen4exp" || (gm.indexer_head_size > 0 && gm.n_qsa_layers > 0))) {
+        QsaPlanInput pin;
+        pin.gm = gm;
+        pin.sp = sp;
+        size_t best_mib = 0;
+        double best_gbps = 0.0;
+        for (const auto & g : gpu_info) {
+            if (g.gbps > best_gbps || (g.gbps == best_gbps && g.mib > best_mib)) { best_gbps = g.gbps; best_mib = g.mib; }
+        }
+        if (best_mib == 0) {
+            for (const auto & g : igpu_info) {
+                if (g.mib >= 24576 && g.mib > best_mib) { best_gbps = g.gbps; best_mib = g.mib; }
+            }
+        }
+        pin.vram_total_bytes = vram_mib_ovr > 0 ? (vram_mib_ovr << 20) : ((uint64_t) best_mib << 20);
+        pin.gpu_gbps         = best_gbps > 0.0 ? best_gbps : 450.0;
+        pin.ram_total_bytes  = ram_mib_ovr > 0 ? (ram_mib_ovr << 20) : host_ram.total_bytes;
+        pin.ram_avail_bytes  = ram_mib_ovr > 0 ? ((ram_mib_ovr << 20) * 85ull / 100ull) : host_ram.avail_bytes;
+        pin.is_windows       = host_ram.is_windows;
+        pin.ctx_tokens       = req_ctx > 0 ? req_ctx : (gm.n_ctx_train > 0 ? std::min<uint32_t>(gm.n_ctx_train, 65536u) : 65536u);
+        pin.kv_fp8           = kv_fp8;
+        pin.allow_kv_disk    = allow_kv_disk;
+        pin.kv_page_override = kv_page_ovr;
+        pin.kv_disk_path     = kv_disk_path;
+        kv_plan = plan_qsa_kv_and_memory(pin);
+    }
+
     const TuneRec rec = build_recommended_args(
-        gpu_info, igpu_info, threads, threads_batch, fast_mask_out, !file.empty() && sp.readable, io);
+        gpu_info, igpu_info, threads, threads_batch, fast_mask_out, !file.empty() && sp.readable, io,
+        kv_plan.valid ? &kv_plan : nullptr);
 
     printf("{\"gpus\": [%s], \"igpus\": [%s], \"physical_cores\": %d, \"logical_cores\": %d, "
            "\"threads\": %d, \"threads_batch\": %d, \"saturation\": %d, "
@@ -1357,8 +2288,34 @@ int main(int argc, char ** argv) {
                sp.readable ? "true" : "false", io, sp.io_cpu_cores, sp.latency_us,
                piece >> 10,
                sp.rd_gbps[0], sp.rd_gbps[1], sp.rd_gbps[2], sp.rd_gbps[3], sp.rd_gbps[4], sp.rd_gbps[5]);
+        if (sp.kv_small_probed) {
+            printf(", \"kv_small_io\": {\"kv_8k_latency_us\": %.1f, \"kv_8k_gbps\": %.3f, "
+                   "\"kv_32k_latency_us\": %.1f, \"kv_32k_gbps\": %.3f, "
+                   "\"lambda_nvme_8k_us\": %.1f, \"d_nvme_8k_gbps\": %.3f, \"qd_knee\": %d}",
+                   sp.kv_8k_latency_us, sp.kv_8k_gbps, sp.kv_32k_latency_us, sp.kv_32k_gbps,
+                   sp.lambda_nvme_8k_us, sp.d_nvme_8k_gbps, sp.qd_knee);
+        }
     } else {
         printf(", \"side_load\": false");
+    }
+    if (kv_plan.valid) {
+        printf(", \"kv_plan\": {\"arch\": \"%s\", \"ctx\": %u, \"tier\": \"%s\", "
+               "\"full_weights_in_vram\": %s, \"wv_fastpath_eligible\": %s, "
+               "\"vram_tokens\": %u, \"ram_tokens\": %u, \"nvme_tokens\": %u, \"page_tokens\": %u, "
+               "\"b_gdn_state_mib\": %.1f, \"b_idx_k_mib\": %.1f, \"b_qsa_kv_mib\": %.1f, \"b_kv_hot_min_mib\": %.1f, "
+               "\"qd_knee\": %d, \"qd_moe\": %d, \"qd_kv\": %d, "
+               "\"m_ram_pages\": %.2f, \"m_nvme_pages\": %.2f, \"t_kv_io_ms\": %.3f, \"t_overlap_ms\": %.3f, "
+               "\"direct_io\": %s, \"append_only_cold\": %s}",
+               json_escape(gm.arch).c_str(), kv_plan.ctx_tokens, kv_plan.kv_offload.c_str(),
+               kv_plan.full_weights_in_vram ? "true" : "false", kv_plan.wv_fastpath_eligible ? "true" : "false",
+               kv_plan.kv_vram_tokens, kv_plan.kv_ram_tokens, kv_plan.kv_nvme_tokens, kv_plan.kv_page_tokens,
+               kv_plan.pools.b_gdn_state / (1024.0 * 1024.0),
+               kv_plan.pools.b_idx_k_total / (1024.0 * 1024.0),
+               kv_plan.pools.b_qsa_kv_total / (1024.0 * 1024.0),
+               kv_plan.pools.b_kv_hot_min / (1024.0 * 1024.0),
+               kv_plan.qd_knee, kv_plan.qd_moe, kv_plan.qd_kv,
+               kv_plan.m_ram_pages, kv_plan.m_nvme_pages, kv_plan.t_kv_io_ms, kv_plan.t_overlap_ms,
+               kv_plan.kv_direct_io ? "true" : "false", kv_plan.kv_append_only_cold ? "true" : "false");
     }
     printf(", \"recommended_vram_device\": \"%s\", \"recommended_args\": [", json_escape(rec.vram_device).c_str());
     for (size_t i = 0; i < rec.args.size(); i++) {

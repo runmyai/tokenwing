@@ -3,6 +3,7 @@
 #include "llama.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #define LLAMA_MAX_SEQ 256
@@ -66,4 +67,15 @@ struct llama_cparams {
     void * cb_eval_user_data;
 
     llama_context * ctx_other;
+
+    enum llama_kv_offload_tier kv_offload_tier = LLAMA_KV_OFFLOAD_NONE;
+    uint32_t                   kv_vram_tokens  = 0;
+    uint32_t                   kv_ram_tokens   = 0;
+    uint32_t                   kv_page_tokens  = 16;
+    std::string                kv_disk_path;
+
+    enum llama_wv_fastpath_mode wv_fastpath_mode   = LLAMA_WV_FASTPATH_OFF;
+    std::string                 wv_runtime_path;
+    std::string                 wv_model_dir;
+    bool                        wv_greedy_fastpath = false;
 };

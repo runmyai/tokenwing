@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "version": "1.5.5",
+  "abi_version": 5,
+  "archs": ["sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_120a"],
+  "source_repo": "Grawnch/wv-runtime-binaries",
+  "source_revision": "26789af3186dc7d1937aca0522d0f54a23478e8f",
+  "variants": {
+    "tokenwing-windows-x64-cuda13": {
+      "filename": "wv_runtime_core.dll",
+      "size_bytes": 100815360,
+      "sha256": "e547158daff391455dee36374ee662bda3fedcb9879a2612e8d0bb7e53092d74",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/26789af3186dc7d1937aca0522d0f54a23478e8f/bins/wv_runtime_core-win_amd64-all.dll"
+    },
+    "tokenwing-linux-x64-cuda13": {
+      "filename": "wv_runtime_core.so",
+      "size_bytes": 102527776,
+      "sha256": "e24ac090d244f5f696716f45de5f108df253ceec62e033b4a100d0e2b549a38e",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/26789af3186dc7d1937aca0522d0f54a23478e8f/bins/wv_runtime_core-manylinux_2_28_x86_64-all.so"
+    }
+  }
+}

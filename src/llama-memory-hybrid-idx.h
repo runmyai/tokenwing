@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "llama-qsa-kv-tier.h"
 
 #include <array>
 #include <limits>
@@ -39,7 +40,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* optional tiered QSA KV configuration (tier == NONE keeps default VRAM cache) */
+    const llama_qsa_kv_tier_config * qsa_tier_cfg = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -77,6 +80,7 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    llama_qsa_kv_tier * get_qsa_tier() const { return qsa_tier.get(); }
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -118,6 +122,9 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    // decoupled tiered QSA KV page table (active only when --kv-offload ram|nvme)
+    std::unique_ptr<llama_qsa_kv_tier> qsa_tier;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;

@@ -9,6 +9,7 @@
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -164,6 +165,102 @@ static int64_t lm_call_bytes_sum(const llama_hparams & hp, bool split = true) {
     }
     return s;
 }
+
+namespace {
+// Thin llama_memory_i proxy when --wv-fastpath on owns the model/KV state in wv_runtime_core
+// (vocab_only launcher GGUF allocates 0 ggml weight/KV bytes while preserving server slot tracking).
+class llama_memory_wv_fastpath final : public llama_memory_i {
+public:
+    explicit llama_memory_wv_fastpath(llama_wv_fastpath * fp) : fp_(fp) {}
+
+    void record_batch(const llama_batch & batch) {
+        if (!batch.token || batch.n_tokens <= 0) return;
+        for (int32_t i = 0; i < batch.n_tokens; ++i) {
+            const llama_seq_id sid = (batch.seq_id && batch.seq_id[i] && (!batch.n_seq_id || batch.n_seq_id[i] > 0))
+                ? batch.seq_id[i][0] : 0;
+            const llama_pos p = batch.pos ? batch.pos[i] : (seq_max_.count(sid) ? seq_max_[sid] + 1 : 0);
+            auto it_min = seq_min_.find(sid);
+            if (it_min == seq_min_.end() || p < it_min->second) seq_min_[sid] = p;
+            auto it_max = seq_max_.find(sid);
+            if (it_max == seq_max_.end() || p > it_max->second) seq_max_[sid] = p;
+        }
+    }
+
+    void record_batch_ext(const llama_batch_ext & batch) {
+        for (const auto & tok : batch.tokens) {
+            const llama_seq_id sid = tok.seq_ids.empty() ? 0 : *tok.seq_ids.begin();
+            const llama_pos p = tok.pos[0];
+            auto it_min = seq_min_.find(sid);
+            if (it_min == seq_min_.end() || p < it_min->second) seq_min_[sid] = p;
+            auto it_max = seq_max_.find(sid);
+            if (it_max == seq_max_.end() || p > it_max->second) seq_max_[sid] = p;
+        }
+    }
+
+    llama_memory_context_ptr init_batch(llama_batch_allocr &, uint32_t, bool) override { return nullptr; }
+    llama_memory_context_ptr init_full() override { return nullptr; }
+    llama_memory_context_ptr init_update(llama_context *, bool) override { return nullptr; }
+    bool get_can_shift() const override { return false; }
+
+    void clear(bool) override {
+        seq_min_.clear();
+        seq_max_.clear();
+        if (fp_) fp_->reset_all();
+    }
+
+    bool seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) override {
+        if (seq_id < 0) {
+            clear(true);
+            return true;
+        }
+        if (p0 <= 0 && p1 < 0) {
+            seq_min_.erase(seq_id);
+            seq_max_.erase(seq_id);
+            if (fp_) fp_->deactivate_seq(seq_id);
+            return true;
+        }
+        auto it_max = seq_max_.find(seq_id);
+        if (it_max == seq_max_.end() || p0 > it_max->second) {
+            return true; // nothing in [p0, p1) to remove
+        }
+        return false;
+    }
+
+    void seq_cp(llama_seq_id, llama_seq_id, llama_pos, llama_pos) override {}
+    void seq_keep(llama_seq_id seq_id) override {
+        for (auto it = seq_min_.begin(); it != seq_min_.end(); ) {
+            if (it->first != seq_id) {
+                if (fp_) fp_->deactivate_seq(it->first);
+                seq_max_.erase(it->first);
+                it = seq_min_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    void seq_add(llama_seq_id, llama_pos, llama_pos, llama_pos) override {}
+    void seq_div(llama_seq_id, llama_pos, llama_pos, int) override {}
+
+    llama_pos seq_pos_min(llama_seq_id seq_id) const override {
+        // Match llama_memory_recurrent semantics: GDN recurrent state lives at seq_max_,
+        // so server-context reuses exact continuations and cleanly resets on prefix divergence.
+        auto it = seq_max_.find(seq_id);
+        return it == seq_max_.end() ? -1 : it->second;
+    }
+    llama_pos seq_pos_max(llama_seq_id seq_id) const override {
+        auto it = seq_max_.find(seq_id);
+        return it == seq_max_.end() ? -1 : it->second;
+    }
+    std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override { return {}; }
+    void state_write(llama_io_write_i &, llama_seq_id, llama_state_seq_flags) const override {}
+    void state_read (llama_io_read_i  &, llama_seq_id, llama_state_seq_flags)       override {}
+
+private:
+    llama_wv_fastpath * fp_ = nullptr;
+    std::unordered_map<llama_seq_id, llama_pos> seq_min_;
+    std::unordered_map<llama_seq_id, llama_pos> seq_max_;
+};
+} // namespace
 
 llama_context::llama_context(
         const llama_model & model,
@@ -374,6 +471,16 @@ llama_context::llama_context(
 
     cparams.op_offload = params.op_offload;
     cparams.kv_unified = params.kv_unified;
+    cparams.kv_offload_tier = params.kv_offload_tier;
+    cparams.kv_vram_tokens  = params.kv_vram_tokens;
+    cparams.kv_ram_tokens   = params.kv_ram_tokens;
+    cparams.kv_page_tokens  = (params.kv_page_tokens == 4 || params.kv_page_tokens == 16 || params.kv_page_tokens == 32)
+                              ? params.kv_page_tokens : 16u;
+    cparams.kv_disk_path    = params.kv_disk_path ? params.kv_disk_path : "";
+    cparams.wv_fastpath_mode   = params.wv_fastpath_mode;
+    cparams.wv_runtime_path    = params.wv_runtime_path ? params.wv_runtime_path : "";
+    cparams.wv_model_dir       = params.wv_model_dir ? params.wv_model_dir : "";
+    cparams.wv_greedy_fastpath = params.wv_greedy_fastpath;
 
     // initialized later
     cparams.pipeline_parallel = false;
@@ -388,6 +495,9 @@ llama_context::llama_context(
     }
 
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+    if (cparams.n_ctx == 0) {
+        cparams.n_ctx = 32768;
+    }
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
     if (cparams.kv_unified) {
@@ -834,6 +944,53 @@ llama_context::llama_context(
         }
         ms->idle_arm(/* may_fill = */ !model.no_alloc());
     }
+
+    // Embedded Option-1 wv_q4_* fast-path backend (activates ONLY when full Qwen4 WV/NVFP4 fits in VRAM;
+    // in AUTO mode stays off whenever --moe-stream is active so RAM/SSD streaming is never impacted).
+    if (cparams.wv_fastpath_mode != LLAMA_WV_FASTPATH_OFF) {
+        const bool streaming_active = (ctx_moe_stream() != nullptr);
+        if (streaming_active && cparams.wv_fastpath_mode == LLAMA_WV_FASTPATH_AUTO) {
+            LLAMA_LOG_INFO("%s: --wv-fastpath auto skipped because --moe-stream is active (preserving RAM/SSD streaming)\n", __func__);
+        } else {
+            std::string wv_dir = cparams.wv_model_dir;
+            if (wv_dir.empty()) {
+                char meta_buf[1024] = {};
+                if (llama_model_meta_val_str(&model, "tokenwing.wv_model_dir", meta_buf, sizeof(meta_buf)) > 0) {
+                    wv_dir = meta_buf;
+                }
+            }
+            if (!wv_dir.empty() && llama_wv_fastpath::is_qwen4_wv_dir(wv_dir)) {
+                llama_wv_fastpath_config wcfg;
+                wcfg.mode             = cparams.wv_fastpath_mode;
+                wcfg.runtime_lib      = cparams.wv_runtime_path;
+                wcfg.model_dir        = wv_dir;
+                wcfg.device_id        = 0;
+                wcfg.max_seq          = cparams.n_ctx_seq;
+                wcfg.b_max            = std::max<uint32_t>(1u, std::min<uint32_t>(16u, cparams.n_seq_max));
+                wcfg.enable_mtp       = true;
+                wcfg.enable_graphs    = true;
+                wcfg.use_vhead_2stage = true;
+                wcfg.kv_q8            = (params.type_k != GGML_TYPE_BF16);
+                std::string err;
+                auto fp = std::make_unique<llama_wv_fastpath>();
+                if (fp->init(wcfg, &err)) {
+                    const int32_t v_stride = std::max<int32_t>((int32_t) model.vocab.n_tokens(), fp->vocab_size_real());
+                    wv_logits_host.assign((size_t) fp->b_max() * (size_t) v_stride, 0.0f);
+                    wv_sampled_host.assign((size_t) fp->b_max(), 0);
+                    wv_fp = std::move(fp);
+                    if (!memory) {
+                        memory = std::make_unique<llama_memory_wv_fastpath>(wv_fp.get());
+                    }
+                } else if (cparams.wv_fastpath_mode == LLAMA_WV_FASTPATH_ON) {
+                    throw std::runtime_error(format("failed to initialize --wv-fastpath on: %s", err.c_str()));
+                } else {
+                    LLAMA_LOG_WARN("%s: --wv-fastpath auto fallback to ggml (%s)\n", __func__, err.c_str());
+                }
+            } else if (cparams.wv_fastpath_mode == LLAMA_WV_FASTPATH_ON) {
+                throw std::runtime_error("failed to initialize --wv-fastpath on: no valid Qwen4 WV-v6.4/NVFP4 directory (--wv-model-dir)");
+            }
+        }
+    }
 }
 
 llama_context::~llama_context() {
@@ -1046,6 +1203,11 @@ void llama_context::sched_new(size_t max_nodes, bool parallel) {
 }
 
 void llama_context::sched_reserve() {
+    if (backend_ptrs.empty()) {
+        sched_need_reserve = false;
+        sampling.changed   = false;
+        return;
+    }
     if (!sched_need_reserve && !sampler_reserve_due()) {
         sampling.changed = false;   // the samplers changed back to what the reserve was made with
         return;
@@ -1812,6 +1974,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
+
+    if (sampler && (wv_fp || (cparams.wv_fastpath_mode == LLAMA_WV_FASTPATH_ON && backend_ptrs.empty()))) {
+        sampling.samplers.erase(seq_id);
+        return false;
+    }
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
@@ -3029,6 +3196,58 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (batch_inp.tokens.empty()) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
+    }
+
+    // Embedded Option-1 wv_q4_* fast-path dispatch for llama_process(LLAMA_PROCESS_TYPE_DECODE, batch_ext)
+    if (wv_fp && wv_fp->is_ready() && batch_inp.n_embd == 0) {
+        const int32_t nt = (int32_t) batch_inp.tokens.size();
+        bool all_tok = true;
+        std::vector<llama_token>  toks((size_t) nt);
+        std::vector<llama_seq_id> sids((size_t) nt, 0);
+        std::vector<int8_t>       out_flags((size_t) nt, 0);
+        for (int32_t i = 0; i < nt; ++i) {
+            const auto & t = batch_inp.tokens[(size_t) i];
+            if (t.has_embd || t.id == LLAMA_TOKEN_NULL) { all_tok = false; break; }
+            toks[(size_t) i]      = t.id;
+            sids[(size_t) i]      = t.seq_ids.empty() ? 0 : *t.seq_ids.begin();
+            out_flags[(size_t) i] = t.output ? 1 : 0;
+        }
+        if (all_tok) {
+            const int32_t v_stride    = std::max<int32_t>((int32_t) model.vocab.n_tokens(), wv_fp->vocab_size_real());
+            const size_t  need_floats = (size_t) std::max<int32_t>(1, wv_fp->b_max()) * (size_t) v_stride;
+            if (wv_logits_host.size() < need_floats) {
+                wv_logits_host.resize(need_floats, 0.0f);
+            }
+            if ((int32_t) wv_sampled_host.size() < std::max<int32_t>(1, nt)) {
+                wv_sampled_host.resize((size_t) nt, 0);
+            }
+            const bool need_full_logits = !cparams.wv_greedy_fastpath;
+            int32_t n_out = 0;
+            const int32_t rc = wv_fp->decode_batch(
+                nt, toks.data(), sids.data(), out_flags.data(),
+                need_full_logits, wv_logits_host.data(), v_stride,
+                wv_sampled_host.data(), &n_out, &output_ids);
+            if (rc == 0) {
+                if (auto * wv_mem = dynamic_cast<llama_memory_wv_fastpath *>(memory.get())) {
+                    wv_mem->record_batch_ext(batch_inp);
+                }
+                output_swaps.clear();
+                n_outputs             = n_out;
+                logits.data           = wv_logits_host.data();
+                logits.size           = (size_t) n_out * (size_t) v_stride;
+                if (!need_full_logits) {
+                    sampling.sampled.data = wv_sampled_host.data();
+                    sampling.sampled.size = (size_t) n_out;
+                } else {
+                    sampling.sampled.data = nullptr;
+                    sampling.sampled.size = 0;
+                }
+                return 0;
+            }
+            if (rc != -2) {
+                return rc;
+            }
+        }
     }
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
@@ -6670,6 +6889,15 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_offload_tier             =*/ LLAMA_KV_OFFLOAD_NONE,
+        /*.kv_vram_tokens              =*/ 0,
+        /*.kv_ram_tokens               =*/ 0,
+        /*.kv_page_tokens              =*/ 16,
+        /*.kv_disk_path                =*/ nullptr,
+        /*.wv_fastpath_mode            =*/ LLAMA_WV_FASTPATH_OFF,
+        /*.wv_runtime_path             =*/ nullptr,
+        /*.wv_model_dir                =*/ nullptr,
+        /*.wv_greedy_fastpath          =*/ false,
     };
 
     return result;
@@ -7283,6 +7511,57 @@ int llama_context::encode(const llama_batch & batch_inp) {
 }
 
 int llama_context::decode(const llama_batch & batch_inp) {
+    if (wv_fp && wv_fp->is_ready() && batch_inp.token != nullptr && batch_inp.n_tokens > 0) {
+        std::vector<llama_seq_id> seq_ids((size_t) batch_inp.n_tokens, 0);
+        if (batch_inp.seq_id != nullptr) {
+            for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+                if (batch_inp.seq_id[i] != nullptr && (!batch_inp.n_seq_id || batch_inp.n_seq_id[i] > 0)) {
+                    seq_ids[(size_t) i] = batch_inp.seq_id[i][0];
+                }
+            }
+        }
+        const int32_t v_stride = std::max<int32_t>((int32_t) model.vocab.n_tokens(), wv_fp->vocab_size_real());
+        const size_t  need_floats = (size_t) std::max<int32_t>(1, wv_fp->b_max()) * (size_t) v_stride;
+        if (wv_logits_host.size() < need_floats) {
+            wv_logits_host.resize(need_floats, 0.0f);
+        }
+        if ((int32_t) wv_sampled_host.size() < std::max<int32_t>(1, batch_inp.n_tokens)) {
+            wv_sampled_host.resize((size_t) batch_inp.n_tokens, 0);
+        }
+        const bool need_full_logits = !cparams.wv_greedy_fastpath;
+        int32_t n_out = 0;
+        const int32_t rc = wv_fp->decode_batch(
+            batch_inp.n_tokens,
+            batch_inp.token,
+            seq_ids.data(),
+            batch_inp.logits,
+            need_full_logits,
+            wv_logits_host.data(),
+            v_stride,
+            wv_sampled_host.data(),
+            &n_out,
+            &output_ids);
+        if (rc == 0) {
+            if (auto * wv_mem = dynamic_cast<llama_memory_wv_fastpath *>(memory.get())) {
+                wv_mem->record_batch(batch_inp);
+            }
+            output_swaps.clear();
+            n_outputs             = n_out;
+            logits.data           = wv_logits_host.data();
+            logits.size           = (size_t) n_out * (size_t) v_stride;
+            if (!need_full_logits) {
+                sampling.sampled.data = wv_sampled_host.data();
+                sampling.sampled.size = (size_t) n_out;
+            } else {
+                sampling.sampled.data = nullptr;
+                sampling.sampled.size = 0;
+            }
+            return 0;
+        }
+        if (rc != -2) {
+            return rc;
+        }
+    }
     llama_batch_compat compat(this, batch_inp);
     return decode(*compat.batch_ext);
 }
@@ -7894,4 +8173,42 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+bool llama_get_qsa_kv_stats(const struct llama_context * ctx, struct llama_qsa_kv_stats * out_stats) {
+    if (!ctx || !out_stats) {
+        return false;
+    }
+    const auto * mem_idx = dynamic_cast<const llama_memory_hybrid_idx *>(ctx->get_memory());
+    if (!mem_idx || !mem_idx->get_qsa_tier() || !mem_idx->get_qsa_tier()->is_active()) {
+        return false;
+    }
+    mem_idx->get_qsa_tier()->get_stats(out_stats);
+    return true;
+}
+
+bool llama_wv_fastpath_get_stats(const struct llama_context * ctx, struct llama_wv_fastpath_stats * out_stats) {
+    if (!ctx || !out_stats || !ctx->get_wv_fastpath() || !ctx->get_wv_fastpath()->is_ready()) {
+        return false;
+    }
+    ctx->get_wv_fastpath()->get_stats(out_stats);
+    return true;
+}
+
+int32_t llama_wv_fastpath_decode_mtp(
+        struct llama_context          * ctx,
+        const int32_t                 * prompt_ids,
+        int32_t                         prompt_len,
+        int32_t                         max_new_tokens,
+        int32_t                         stop_eos_id,
+        int32_t                         k_draft,
+        bool                            use_sam,
+        int32_t                       * out_tokens,
+        int32_t                       * out_len,
+        struct llama_wv_fastpath_stats * out_stats) {
+    if (!ctx || !ctx->get_wv_fastpath() || !ctx->get_wv_fastpath()->is_ready()) {
+        return -1;
+    }
+    return ctx->get_wv_fastpath()->decode_mtp(
+        prompt_ids, prompt_len, max_new_tokens, stop_eos_id, k_draft, use_sam, out_tokens, out_len, out_stats);
 }

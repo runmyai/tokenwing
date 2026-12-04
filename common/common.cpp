@@ -1976,7 +1976,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_oracle           = params.moe_stream_oracle.empty() ? NULL : params.moe_stream_oracle.c_str();
     mparams.moe_stream_oracle_lead      = params.moe_stream_oracle_lead;
     mparams.quant_plugin                = params.quant_plugin.empty() ? NULL : params.quant_plugin.c_str();
+    mparams.kv_offload_tier             = (int32_t) params.kv_offload_tier;
+    mparams.kv_vram_tokens              = params.kv_vram_tokens;
+    mparams.kv_ram_tokens               = params.kv_ram_tokens;
+    mparams.kv_page_tokens              = params.kv_page_tokens;
+    mparams.kv_disk_path                = params.kv_disk_path.empty() ? NULL : params.kv_disk_path.c_str();
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+
+    // When --wv-fastpath on is explicitly requested with a Qwen4 WV-v6.4/NVFP4 checkpoint directory,
+    // load only vocab + metadata from the launcher GGUF so ggml allocates 0 duplicate weight/KV bytes
+    // and wv_runtime_core owns 100% of VRAM.
+    if (params.wv_fastpath_mode == LLAMA_WV_FASTPATH_ON && !params.wv_model_dir.empty()) {
+        mparams.vocab_only = true;
+    }
 
     return mparams;
 }
@@ -2016,6 +2028,17 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
+
+    cparams.kv_offload_tier = params.kv_offload_tier;
+    cparams.kv_vram_tokens  = params.kv_vram_tokens;
+    cparams.kv_ram_tokens   = params.kv_ram_tokens;
+    cparams.kv_page_tokens  = params.kv_page_tokens;
+    cparams.kv_disk_path    = params.kv_disk_path.empty() ? NULL : params.kv_disk_path.c_str();
+
+    cparams.wv_fastpath_mode   = params.wv_fastpath_mode;
+    cparams.wv_runtime_path    = params.wv_runtime_path.empty() ? NULL : params.wv_runtime_path.c_str();
+    cparams.wv_model_dir       = params.wv_model_dir.empty() ? NULL : params.wv_model_dir.c_str();
+    cparams.wv_greedy_fastpath = params.wv_greedy_fastpath;
 
     return cparams;
 }

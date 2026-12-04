@@ -13,6 +13,7 @@ VARIANT=""
 BACKEND=""
 OUT_DIR="$REPO_DIR/dist"
 WORK_DIR=""
+WV_RUNTIME=""
 JOBS="$(nproc 2>/dev/null || echo 4)"
 RUN_SMOKE=0
 
@@ -22,6 +23,7 @@ while [ $# -gt 0 ]; do
     --backend) BACKEND="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
+    --wv-runtime) WV_RUNTIME="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --smoke) RUN_SMOKE=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -30,6 +32,11 @@ done
 
 : "${VARIANT:?--variant is required}"
 : "${BACKEND:?--backend is required}"
+
+if [ -n "$WV_RUNTIME" ] && [ ! -f "$WV_RUNTIME" ]; then
+  echo "Missing --wv-runtime file: $WV_RUNTIME" >&2
+  exit 1
+fi
 
 if [ -z "$WORK_DIR" ]; then
   WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tw-${VARIANT}-XXXXXX")"
@@ -108,6 +115,15 @@ if [ "$BACKEND" = cuda ]; then
   # the CUDA runtime and cuBLAS the CUDA module needs (the user's driver supplies the rest)
   CUDA_LIB="${CUDA_HOME:-/usr/local/cuda}/lib64"
   cp -a "$CUDA_LIB"/libcudart.so* "$CUDA_LIB"/libcublas.so* "$CUDA_LIB"/libcublasLt.so* "$STAGE/"
+fi
+if [ -n "$WV_RUNTIME" ]; then
+  cp -L "$WV_RUNTIME" "$STAGE/wv_runtime_core.so"
+  chmod 0755 "$STAGE/wv_runtime_core.so"
+  file "$STAGE/wv_runtime_core.so" | grep -q 'ELF 64-bit.*x86-64' || {
+    echo "Invalid --wv-runtime ELF architecture: $(file "$STAGE/wv_runtime_core.so")" >&2
+    exit 1
+  }
+  echo "Bundled wv_runtime_core.so ($(stat -c%s "$STAGE/wv_runtime_core.so") bytes)"
 fi
 if [ "$BACKEND" = rocm ]; then
   # the ROCm runtime the AMD module needs, so a user needs only the kernel's amdgpu driver: every library ldd finds under the

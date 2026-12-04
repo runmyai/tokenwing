@@ -616,6 +616,16 @@ struct common_params {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
     int32_t   kv_hadamard  = -1;            // -1 = auto, 0 = force off, 1 = force on Walsh-Hadamard KV rotation
+    enum llama_kv_offload_tier kv_offload_tier = LLAMA_KV_OFFLOAD_NONE; // tiered QSA KV offload (none, ram, nvme)
+    uint32_t                   kv_vram_tokens  = 0;                     // hot VRAM LRU KV token cap (0 = auto)
+    uint32_t                   kv_ram_tokens   = 0;                     // warm Host RAM KV token cap (0 = auto)
+    uint32_t                   kv_page_tokens  = 16;                    // QSA KV page granularity {4, 16, 32}
+    std::string                kv_disk_path    = "";                    // unbuffered Direct-I/O cold KV file path
+
+    enum llama_wv_fastpath_mode wv_fastpath_mode   = LLAMA_WV_FASTPATH_OFF; // embedded wv_q4_* backend (off, auto, on)
+    std::string                 wv_runtime_path    = "";                    // explicit wv_runtime_core library path
+    std::string                 wv_model_dir       = "";                    // WV-v6.4 or NVFP4 Qwen4 safetensors folder
+    bool                        wv_greedy_fastpath = false;                 // 2-stage 248K VHead argmax fast-path
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 

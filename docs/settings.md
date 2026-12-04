@@ -50,6 +50,8 @@ Each individual knob below remains available via CLI as an internal override (`-
 | `--api-key KEY` | API key to use for authentication, multiple keys can be provided as a comma-separated list (default: none) (env: LLAMA_API_KEY) |
 | `--api-key-file FNAME` | path to file containing API keys, one per line; lines starting with a hash are treated as comments (default: none) (env: LLAMA_ARG_API_KEY_FILE) |
 
+| `reasoning_effort` (chat request field, not a CLI flag) | `reasoning_effort=off` or `none` disables thinking (`enable_thinking=false`); Qwen4 models use a compact `<think></think>` layout (default: unset, the model template decides) |
+
 ## The experts file and pools
 
 | Flag | What it does |

@@ -3348,6 +3348,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (per_layer_tok_embd_s) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
     if (pimpl->moe_stream) {
         // The GPU that runs each layer's router (null: the CPU), for needed-early's marks and the GPU guess's per-device rules
         {

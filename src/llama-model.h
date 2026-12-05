@@ -790,6 +790,9 @@ struct llama_model {
     // gguf metadata
     std::unordered_map<std::string, std::string> gguf_kv;
 
+    // filesystem path the primary GGUF was loaded from (empty for in-memory / FILE* loads)
+    std::string source_path;
+
     // list of devices used in this model
     std::vector<llama_device> devices;
 

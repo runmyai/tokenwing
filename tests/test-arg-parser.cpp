@@ -605,6 +605,57 @@ static void test(void) {
         }
     }
 
+    // QSA tiered KV offload flag contract (--kv-offload, --kv-vram-tokens, --kv-ram-tokens, --kv-page-tokens, --kv-disk-path)
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "m.gguf",
+                "--kv-offload", "nvme",
+                "--kv-vram-tokens", "8192",
+                "--kv-ram-tokens", "131072",
+                "--kv-page-tokens", "32",
+                "--kv-disk-path", "qsa_cold.kv"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.kv_offload_tier == LLAMA_KV_OFFLOAD_NVME);
+        assert(p.kv_vram_tokens  == 8192u);
+        assert(p.kv_ram_tokens   == 131072u);
+        assert(p.kv_page_tokens  == 32u);
+        assert(p.kv_disk_path    == "qsa_cold.kv");
+
+        // Backward-compatible bare --kv-offload and --no-kv-offload flags
+        common_params legacy_on;
+        argv = {"binary_name", "--no-kv-offload", "--kv-offload", "-m", "m.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy_on, LLAMA_EXAMPLE_COMMON));
+        assert(legacy_on.no_kv_offload == false);
+        assert(legacy_on.kv_offload_tier == LLAMA_KV_OFFLOAD_NONE);
+
+        common_params legacy_off;
+        argv = {"binary_name", "--no-kv-offload", "-m", "m.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), legacy_off, LLAMA_EXAMPLE_COMMON));
+        assert(legacy_off.no_kv_offload == true);
+
+        // Reject invalid tier and invalid page token granularity
+        common_params bad1;
+        argv = {"binary_name", "-m", "m.gguf", "--kv-offload", "swap"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bad1, LLAMA_EXAMPLE_COMMON));
+
+        common_params bad2;
+        argv = {"binary_name", "-m", "m.gguf", "--kv-page-tokens", "12"};
+        assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bad2, LLAMA_EXAMPLE_COMMON));
+
+        // Embedded wv_q4_* fast-path CLI flags (--wv-fastpath, --wv-runtime, --wv-model-dir, --wv-greedy-fastpath)
+        common_params wvp;
+        argv = {"binary_name", "-m", "m.gguf",
+                "--wv-fastpath", "on",
+                "--wv-runtime", "wv_runtime_core.dll",
+                "--wv-model-dir", "qwen4_wv64",
+                "--wv-greedy-fastpath", "1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), wvp, LLAMA_EXAMPLE_COMMON));
+        assert(wvp.wv_fastpath_mode   == LLAMA_WV_FASTPATH_ON);
+        assert(wvp.wv_runtime_path    == "wv_runtime_core.dll");
+        assert(wvp.wv_model_dir       == "qwen4_wv64");
+        assert(wvp.wv_greedy_fastpath == true);
+    }
+
     printf("test-arg-parser: all tests OK\n\n");
 }
 

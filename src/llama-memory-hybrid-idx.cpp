@@ -38,14 +38,16 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+    const llama_qsa_kv_tier_config * qsa_tier_cfg) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        (qsa_tier_cfg && qsa_tier_cfg->tier != LLAMA_KV_OFFLOAD_NONE) ? 0 : -1),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -68,7 +70,31 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()) {
+    if (qsa_tier_cfg && qsa_tier_cfg->tier != LLAMA_KV_OFFLOAD_NONE && !no_alloc) {
+        llama_qsa_kv_tier_config cfg = *qsa_tier_cfg;
+        uint32_t qsa_count = 0;
+        std::vector<uint32_t> qsa_model_layers;
+        for (uint32_t il = 0; il < model.hparams.n_layer_all; ++il) {
+            if (!model.hparams.has_kv(il)) continue;
+            if (filter_attn && !filter_attn(il)) continue;
+            if (!filter_attn && model.hparams.is_recr(il)) continue;
+            qsa_model_layers.push_back(il);
+            qsa_count++;
+        }
+        if (qsa_count > 0) {
+            cfg.n_qsa_layers = qsa_count;
+            cfg.n_ctx_tokens = kv_size;
+            const uint32_t il0 = qsa_model_layers.front();
+            cfg.k_row_bytes = ggml_row_size(type_k, model.hparams.n_embd_k_gqa(il0));
+            cfg.v_row_bytes = ggml_row_size(type_v, model.hparams.n_embd_v_gqa(il0));
+            qsa_tier = std::make_unique<llama_qsa_kv_tier>(cfg);
+            for (uint32_t qi = 0; qi < qsa_count; ++qi) {
+                qsa_tier->register_layer(qsa_model_layers[qi], qi);
+            }
+        }
+    }
+}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -150,6 +176,9 @@ void llama_memory_hybrid_idx::clear(bool data) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
     }
+    if (qsa_tier) {
+        qsa_tier->clear();
+    }
 }
 
 // A pooled key is only valid while the grouping that produced it holds. Grouping is sequence relative,
@@ -189,6 +218,12 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
         mem_idx->seq_rm(seq_id, p0, p1);
         mem_idx_stale_set(seq_id, stale);
+    }
+
+    if (qsa_tier && p0 >= 0) {
+        const uint32_t c0 = (uint32_t) p0;
+        const uint32_t c1 = p1 >= 0 ? (uint32_t) p1 : get_mem_attn()->get_size();
+        qsa_tier->invalidate_cells(c0, c1);
     }
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
@@ -592,6 +627,79 @@ bool llama_memory_hybrid_idx_context::apply() {
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
+
+        // Notify decoupled QSA Tiered KV Page Table (VRAM hot LRU <-> warm RAM <-> unbuffered Direct-I/O NVMe).
+        if (auto * qtier = mem->get_qsa_tier(); qtier != nullptr && qtier->is_active()) {
+            const auto & ubatch   = get_ubatch();
+            const uint32_t ptok   = std::max<uint32_t>(1u, qtier->config().page_tokens);
+            const uint32_t n_qsa  = qtier->config().n_qsa_layers;
+            const uint32_t budget = std::max<uint32_t>(256u, qtier->config().indexer_budget);
+
+            // 1. Record newly written logical pages (pinning sink page 0 + active write frontier).
+            std::vector<uint32_t> written_pages;
+            std::vector<uint32_t> frontier_pages;
+            std::vector<int32_t>  sel_cells;
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] <= 0) continue;
+                const llama_seq_id s = ubatch.seq_id[i][0];
+                if (s < 0 || s >= LLAMA_MAX_SEQ) continue;
+                const auto & sq = lay.seqs[s];
+                if (sq.cells.empty()) continue;
+                const llama_pos p = ubatch.pos[i];
+                auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(p, 0u));
+                const uint32_t cell = (it != sq.cells.end() && it->first == p) ? it->second : sq.cells.back().second;
+                const uint32_t pid  = cell / ptok;
+                if (written_pages.empty() || written_pages.back() != pid) {
+                    written_pages.push_back(pid);
+                }
+            }
+            std::sort(written_pages.begin(), written_pages.end());
+            written_pages.erase(std::unique(written_pages.begin(), written_pages.end()), written_pages.end());
+
+            // Collect active QSA attention cell set (sink + recent window + strided older pages up to indexer_budget)
+            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                const auto & sq = lay.seqs[s];
+                if (sq.cells.empty()) continue;
+                frontier_pages.push_back(sq.cells.back().second / ptok);
+                const size_t n_c = sq.cells.size();
+                if (n_c <= budget) {
+                    for (size_t j = 0; j < n_c; j += ptok) {
+                        sel_cells.push_back((int32_t) sq.cells[j].second);
+                    }
+                    sel_cells.push_back((int32_t) sq.cells.back().second);
+                } else {
+                    const size_t sink_n   = std::min<size_t>(256u, n_c);
+                    const size_t recent_n = std::min<size_t>(budget / 2, n_c - sink_n);
+                    const size_t mid_beg  = sink_n;
+                    const size_t mid_end  = n_c - recent_n;
+                    const size_t mid_want = budget - sink_n - recent_n;
+                    for (size_t j = 0; j < sink_n; j += ptok) {
+                        sel_cells.push_back((int32_t) sq.cells[j].second);
+                    }
+                    if (mid_end > mid_beg && mid_want > 0) {
+                        const size_t stride = std::max<size_t>(ptok, (mid_end - mid_beg) / std::max<size_t>(1u, mid_want / ptok));
+                        for (size_t j = mid_beg; j < mid_end; j += stride) {
+                            sel_cells.push_back((int32_t) sq.cells[j].second);
+                        }
+                    }
+                    for (size_t j = mid_end; j < n_c; j += ptok) {
+                        sel_cells.push_back((int32_t) sq.cells[j].second);
+                    }
+                }
+            }
+
+            for (uint32_t qi = 0; qi < n_qsa; ++qi) {
+                for (uint32_t pid : written_pages) {
+                    const bool is_frontier = std::find(frontier_pages.begin(), frontier_pages.end(), pid) != frontier_pages.end();
+                    const bool is_complete = !is_frontier;
+                    const bool pin_page    = (pid == 0u) || is_frontier;
+                    qtier->on_page_write(qi, pid, nullptr, is_complete, pin_page);
+                }
+                if (!sel_cells.empty()) {
+                    qtier->touch_selected_cells(qi, sel_cells.data(), (uint32_t) sel_cells.size());
+                }
+            }
+        }
 
         if (ns_ubatch.size() > 1) {
             if (i_cur != kpool_snaps.size()) {

@@ -234,9 +234,14 @@ def main() -> int:
     parser.add_argument("--cuda-root", type=Path, default=None)
     parser.add_argument("--vulkan-sdk", type=Path, default=None)
     parser.add_argument("--mingw-root", type=Path, default=None)
+    parser.add_argument("--wv-runtime", type=Path, default=None,
+                        help="Path to verified wv_runtime_core.dll to bundle into tokenwing/")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--check-env", action="store_true")
     args = parser.parse_args()
+
+    if args.wv_runtime is not None and not args.wv_runtime.is_file():
+        raise FileNotFoundError(f"Missing --wv-runtime file: {args.wv_runtime}")
 
     repo = Path(__file__).resolve().parents[2]
     out_dir = (args.out_dir or (repo / "dist")).resolve()
@@ -358,6 +363,10 @@ def main() -> int:
         shutil.copy2(build_bin / "llama-server.exe", stage / "llama-server.exe")
         shutil.copy2(build_bin / "autotuner.exe", stage / "autotuner.exe")
         stage_dlls(args.backend, stage, build_bin, vs_dir, args.cuda_root, args.mingw_root, rocm_dirs, rocm_targets)
+        if args.wv_runtime is not None:
+            wv_dst = stage / "wv_runtime_core.dll"
+            shutil.copy2(args.wv_runtime, wv_dst)
+            print(f"Bundled {wv_dst.name} ({wv_dst.stat().st_size} bytes)")
         shutil.rmtree(bld, ignore_errors=True)
 
         for pe in [*stage.glob("*.exe"), *stage.glob("*.dll")]:

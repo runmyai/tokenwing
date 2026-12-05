@@ -236,12 +236,16 @@ def main() -> int:
     parser.add_argument("--mingw-root", type=Path, default=None)
     parser.add_argument("--wv-runtime", type=Path, default=None,
                         help="Path to verified wv_runtime_core.dll to bundle into tokenwing/")
+    parser.add_argument("--wv-plugin", type=Path, default=None,
+                        help="Path to verified wv_quant_plugin_*.dll to bundle into tokenwing/")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--check-env", action="store_true")
     args = parser.parse_args()
 
     if args.wv_runtime is not None and not args.wv_runtime.is_file():
         raise FileNotFoundError(f"Missing --wv-runtime file: {args.wv_runtime}")
+    if args.wv_plugin is not None and not args.wv_plugin.is_file():
+        raise FileNotFoundError(f"Missing --wv-plugin file: {args.wv_plugin}")
 
     repo = Path(__file__).resolve().parents[2]
     out_dir = (args.out_dir or (repo / "dist")).resolve()
@@ -367,6 +371,10 @@ def main() -> int:
             wv_dst = stage / "wv_runtime_core.dll"
             shutil.copy2(args.wv_runtime, wv_dst)
             print(f"Bundled {wv_dst.name} ({wv_dst.stat().st_size} bytes)")
+        if args.wv_plugin is not None:
+            pl_dst = stage / args.wv_plugin.name
+            shutil.copy2(args.wv_plugin, pl_dst)
+            print(f"Bundled {pl_dst.name} ({pl_dst.stat().st_size} bytes)")
         shutil.rmtree(bld, ignore_errors=True)
 
         for pe in [*stage.glob("*.exe"), *stage.glob("*.dll")]:

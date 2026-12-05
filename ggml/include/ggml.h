@@ -3098,6 +3098,12 @@ extern "C" {
     GGML_API bool                               ggml_quant_plugin_load             (const char * path);
     GGML_API const struct ggml_quant_plugin_api * ggml_quant_plugin_get            (void);
     GGML_API bool                               ggml_quant_plugin_has_cuda         (enum ggml_type type, bool is_id);
+    GGML_API bool                               ggml_quant_plugin_has_vulkan       (enum ggml_type type, int32_t op_kind);
+    GGML_API int32_t                            ggml_quant_plugin_load_aux_blob_all(const void * data, size_t size);
+    GGML_API int32_t                            ggml_quant_plugin_vk_device_ensure (
+            int32_t device_idx, void * vk_instance, void * vk_physical_device, void * vk_device,
+            uint32_t compute_queue_family, void * vk_compute_queue);
+    GGML_API void                               ggml_quant_plugin_vk_device_shutdown(int32_t device_idx);
     GGML_API void                               ggml_quant_plugin_register_cpu_hook(void (*hook)(const struct ggml_quant_plugin_api * api));
 
 #ifdef  __cplusplus

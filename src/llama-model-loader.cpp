@@ -1,6 +1,7 @@
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
+#include "ggml-quant-plugin.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
@@ -1875,6 +1876,19 @@ bool llama_model_loader::load_all_data(
                     ggml_backend_tensor_set(cur, data, 0, n_size);
                     if (check_tensors && !ggml_validate_row_data(cur->type, data, n_size)) {
                         throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+                }
+            }
+        }
+
+        if (cur->type >= GGML_TYPE_EXT0 && cur->type <= GGML_TYPE_EXT5 && cur->data != nullptr) {
+            const char * bname = cur->buffer ? ggml_backend_buffer_name(cur->buffer) : nullptr;
+            if (bname == nullptr || strncmp(bname, "Vulkan", 6) != 0) {
+                const ggml_quant_plugin_api * qapi = ggml_quant_plugin_get();
+                if (qapi && qapi->abi_version >= 3 && qapi->resolve_tensor_aux_id && qapi->register_tensor_span) {
+                    const uint32_t aux_id = qapi->resolve_tensor_aux_id(ggml_get_name(cur));
+                    if (aux_id != 0) {
+                        qapi->register_tensor_span(cur->data, n_size, aux_id, 0);
                     }
                 }
             }

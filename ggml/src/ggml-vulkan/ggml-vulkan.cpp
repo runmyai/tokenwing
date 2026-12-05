@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-quant-plugin.h"
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -292,6 +293,64 @@ uint32_t get_misalign_bytes(const ggml_backend_vk_context * ctx, const ggml_tens
         tensor_offset, ctx->device->properties.limits.minStorageBufferOffsetAlignment, ggml_type_size(t->type));
     GGML_ASSERT(tensor_offset - descriptor_offset <= UINT32_MAX);
     return tensor_offset - descriptor_offset;
+}
+
+static inline bool ggml_vk_is_ext_type(ggml_type type) {
+    return type >= GGML_TYPE_EXT0 && type <= GGML_TYPE_EXT5;
+}
+
+static inline int32_t ggml_vk_plugin_ensure_device(const vk_device & device) {
+    if (!device || device->device == VK_NULL_HANDLE || !device->compute_queue || !device->compute_queue->handle) {
+        return 0;
+    }
+    return ggml_quant_plugin_vk_device_ensure(
+        (int32_t) device->idx,
+        (void *) (VkInstance) vk_instance.instance,
+        (void *) (VkPhysicalDevice) device->physical_device,
+        (void *) (VkDevice) device->device,
+        device->compute_queue->queue_family_index,
+        (void *) (VkQueue) device->compute_queue->handle->queue);
+}
+
+static inline void ggml_vk_ext_buf_and_offset(
+        const ggml_backend_vk_context * ctx, const ggml_tensor * tensor,
+        uint64_t & vk_buf_out, uint64_t & offset_out) {
+    vk_buffer buf = nullptr;
+    size_t offset = 0;
+    if (ctx->device->uma) {
+        ggml_vk_host_get(ctx->device, tensor->data, buf, offset);
+    }
+    if (!buf) {
+        auto * buf_ctx = (ggml_backend_vk_buffer_context *) tensor->buffer->context;
+        buf = buf_ctx->dev_buffer;
+        offset = vk_tensor_offset(tensor) + tensor->view_offs;
+    }
+    GGML_ASSERT(buf != nullptr);
+    vk_buf_out = (uint64_t) (uintptr_t) (VkBuffer) buf->buffer;
+    offset_out = (uint64_t) offset;
+}
+
+static inline uint32_t ggml_vk_ext_resolve_aux_id(
+        const ggml_quant_plugin_api * api, const ggml_tensor * tensor) {
+    if (!api || api->abi_version < 3 || !api->resolve_tensor_aux_id || !tensor) {
+        return 0;
+    }
+    const ggml_tensor * base = tensor;
+    if (base->name[0] == '\0' && base->view_src != nullptr) {
+        base = base->view_src;
+    }
+    if (base->name[0] == '\0') {
+        return 0;
+    }
+    const char * name = base->name;
+    static constexpr const char * k_pool_suffix = ".stream_pool";
+    static constexpr size_t k_pool_suffix_len = 12;
+    const size_t len = strlen(name);
+    if (len > k_pool_suffix_len && strcmp(name + len - k_pool_suffix_len, k_pool_suffix) == 0) {
+        std::string clean(name, len - k_pool_suffix_len);
+        return api->resolve_tensor_aux_id(clean.c_str());
+    }
+    return api->resolve_tensor_aux_id(name);
 }
 
 uint32_t ggml_vk_concat_unit_size(ggml_type type) {
@@ -4946,6 +5005,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
+        ggml_vk_plugin_ensure_device(device);
 
         return device;
     }
@@ -7339,6 +7399,42 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
+    if (ggml_vk_is_ext_type(src0->type) &&
+            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) &&
+            dst->type == GGML_TYPE_F32 &&
+            ggml_quant_plugin_has_vulkan(src0->type, GGML_QUANT_PLUGIN_VK_OP_MUL_MAT)) {
+        const int32_t init_rc = ggml_vk_plugin_ensure_device(ctx->device);
+        const ggml_quant_plugin_api * api = ggml_quant_plugin_get();
+        if (init_rc != 0 || !api || !api->vk_mul_mat) {
+            const char * why = (api && api->last_error) ? api->last_error() : "vk_init failed";
+            GGML_ABORT("quant plugin vk_init failed (%d): %s", (int) init_rc, why ? why : "");
+        }
+        uint64_t vx_buf = 0, vx_off = 0, vy_buf = 0, vy_off = 0, dst_buf = 0, dst_off = 0;
+        ggml_vk_ext_buf_and_offset(ctx, src0, vx_buf, vx_off);
+        ggml_vk_ext_buf_and_offset(ctx, src1, vy_buf, vy_off);
+        ggml_vk_ext_buf_and_offset(ctx, dst,  dst_buf, dst_off);
+        const uint32_t aux_id = ggml_vk_ext_resolve_aux_id(api, src0);
+        const int32_t rc = api->vk_mul_mat(
+            (int32_t) ctx->device->idx,
+            (void *) (VkCommandBuffer) subctx->s->buffer->buf,
+            (int32_t) src0->type,
+            aux_id,
+            vx_buf, vx_off,
+            vy_buf, vy_off,
+            dst_buf, dst_off,
+            src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
+            src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->ne[1], src1->ne[2], src1->ne[3],
+            src1->nb[1], src1->nb[2], src1->nb[3],
+            dst->nb[1],  dst->nb[2],  dst->nb[3],
+            src1->type == GGML_TYPE_F16 ? 1 : 0);
+        if (rc != 0) {
+            const char * why = api->last_error ? api->last_error() : "vk_mul_mat failed";
+            GGML_ABORT("quant plugin vk_mul_mat failed (%d): %s", (int) rc, why ? why : "");
+        }
+        return;
+    }
+
     // Handle huge A matrix by splitting the M dimensions. This works well for convolution use cases
     // where the M dimension is very large.
     // Split_k doesn't work with M splitting.
@@ -8009,6 +8105,52 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
+    if (ggml_vk_is_ext_type(src0->type) &&
+            (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) &&
+            src2->type == GGML_TYPE_I32 &&
+            dst->type == GGML_TYPE_F32 &&
+            ggml_quant_plugin_has_vulkan(src0->type, GGML_QUANT_PLUGIN_VK_OP_MUL_MAT_ID)) {
+        const int32_t init_rc = ggml_vk_plugin_ensure_device(ctx->device);
+        const ggml_quant_plugin_api * api = ggml_quant_plugin_get();
+        if (init_rc != 0 || !api || !api->vk_mul_mat_id) {
+            const char * why = (api && api->last_error) ? api->last_error() : "vk_init failed";
+            GGML_ABORT("quant plugin vk_init failed (%d): %s", (int) init_rc, why ? why : "");
+        }
+        uint64_t vx_buf = 0, vx_off = 0, vy_buf = 0, vy_off = 0, ids_buf = 0, ids_off = 0, dst_buf = 0, dst_off = 0;
+        ggml_vk_ext_buf_and_offset(ctx, src0, vx_buf,  vx_off);
+        ggml_vk_ext_buf_and_offset(ctx, src1, vy_buf,  vy_off);
+        ggml_vk_ext_buf_and_offset(ctx, src2, ids_buf, ids_off);
+        ggml_vk_ext_buf_and_offset(ctx, dst,  dst_buf, dst_off);
+        const uint32_t aux_id = ggml_vk_ext_resolve_aux_id(api, src0);
+        const int32_t zero_param = dst->op_params[GGML_MOE_ZERO_TAIL_PARAM];
+        const int32_t n_zero_tail = (zero_param & GGML_MOE_ZERO_TAIL_MASK) == GGML_MOE_ZERO_TAIL_MAGIC
+            ? (zero_param & ~GGML_MOE_ZERO_TAIL_MASK) : 0;
+        const int32_t first_zero = (n_zero_tail > 0 && n_zero_tail < src0->ne[2])
+            ? (int32_t) (src0->ne[2] - n_zero_tail) : -1;
+        const int32_t rc = api->vk_mul_mat_id(
+            (int32_t) ctx->device->idx,
+            (void *) (VkCommandBuffer) subctx->s->buffer->buf,
+            (int32_t) src0->type,
+            aux_id,
+            vx_buf, vx_off,
+            vy_buf, vy_off,
+            ids_buf, ids_off,
+            dst_buf, dst_off,
+            src0->ne[0], src0->ne[1], src0->ne[2],
+            src0->nb[1], src0->nb[2],
+            src1->ne[1], src1->ne[2],
+            src1->nb[1], src1->nb[2],
+            src2->ne[0],
+            src2->nb[0], src2->nb[1],
+            dst->nb[1],  dst->nb[2],
+            first_zero,
+            src1->type == GGML_TYPE_F16 ? 1 : 0);
+        if (rc != 0) {
+            const char * why = api->last_error ? api->last_error() : "vk_mul_mat_id failed";
+            GGML_ABORT("quant plugin vk_mul_mat_id failed (%d): %s", (int) rc, why ? why : "");
+        }
+        return;
+    }
     if (ggml_vk_use_mul_mat_vec_id(cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -10783,6 +10925,57 @@ void ggml_vk_repeat_back(ggml_backend_vk_context * ctx, vk_context& subctx, cons
 }
 
 void ggml_vk_cpy(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    if (ggml_vk_is_ext_type(src0->type) &&
+            (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16) &&
+            ggml_quant_plugin_has_vulkan(src0->type, GGML_QUANT_PLUGIN_VK_OP_DEQUANT)) {
+        const int32_t init_rc = ggml_vk_plugin_ensure_device(ctx->device);
+        const ggml_quant_plugin_api * api = ggml_quant_plugin_get();
+        if (init_rc != 0 || !api || !api->vk_dequant) {
+            const char * why = (api && api->last_error) ? api->last_error() : "vk_init failed";
+            GGML_ABORT("quant plugin vk_init failed (%d): %s", (int) init_rc, why ? why : "");
+        }
+        uint64_t src_buf = 0, src_off = 0, dst_buf = 0, dst_off = 0;
+        ggml_vk_ext_buf_and_offset(ctx, src0, src_buf, src_off);
+        ggml_vk_ext_buf_and_offset(ctx, dst,  dst_buf, dst_off);
+        const uint32_t aux_id = ggml_vk_ext_resolve_aux_id(api, src0);
+        const int32_t dst_is_fp16 = (dst->type == GGML_TYPE_F16) ? 1 : 0;
+        const int64_t total_rows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+        if (src0->ne[2] == 1 && src0->ne[3] == 1) {
+            const int32_t rc = api->vk_dequant(
+                (int32_t) ctx->device->idx,
+                (void *) (VkCommandBuffer) subctx->s->buffer->buf,
+                (int32_t) src0->type, aux_id,
+                src_buf, src_off,
+                dst_buf, dst_off,
+                src0->ne[0], total_rows, src0->nb[1],
+                dst_is_fp16);
+            if (rc != 0) {
+                const char * why = api->last_error ? api->last_error() : "vk_dequant failed";
+                GGML_ABORT("quant plugin vk_dequant failed (%d): %s", (int) rc, why ? why : "");
+            }
+        } else {
+            for (int64_t i3 = 0; i3 < src0->ne[3]; ++i3) {
+                for (int64_t i2 = 0; i2 < src0->ne[2]; ++i2) {
+                    const uint64_t s_off = src_off + (uint64_t) i3 * src0->nb[3] + (uint64_t) i2 * src0->nb[2];
+                    const uint64_t d_off = dst_off + (uint64_t) i3 * dst->nb[3]  + (uint64_t) i2 * dst->nb[2];
+                    const int32_t rc = api->vk_dequant(
+                        (int32_t) ctx->device->idx,
+                        (void *) (VkCommandBuffer) subctx->s->buffer->buf,
+                        (int32_t) src0->type, aux_id,
+                        src_buf, s_off,
+                        dst_buf, d_off,
+                        src0->ne[0], src0->ne[1], src0->nb[1],
+                        dst_is_fp16);
+                    if (rc != 0) {
+                        const char * why = api->last_error ? api->last_error() : "vk_dequant failed";
+                        GGML_ABORT("quant plugin vk_dequant failed (%d): %s", (int) rc, why ? why : "");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     uint32_t ne = (uint32_t)ggml_nelements(src0);
     if (ggml_is_quantized(src0->type) && ggml_is_quantized(dst->type)) {
         // Convert from number of logical elements to 2- or 4-byte units.
@@ -13676,6 +13869,12 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         return false;
     }
 
+    if ((ops.begin()[0] == GGML_OP_MUL_MAT || ops.begin()[0] == GGML_OP_MUL_MAT_ID) &&
+        cgraph->nodes[node_idx]->src[0] != nullptr &&
+        ggml_vk_is_ext_type(cgraph->nodes[node_idx]->src[0]->type)) {
+        return false;
+    }
+
     if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
         ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
         // additional constraints specific to this fusion
@@ -15579,6 +15778,37 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT_ID:
             {
                 ggml_type src0_type = op->src[0]->type;
+                if (ggml_vk_is_ext_type(src0_type)) {
+                    const int32_t op_kind = (op->op == GGML_OP_MUL_MAT_ID)
+                        ? GGML_QUANT_PLUGIN_VK_OP_MUL_MAT_ID
+                        : GGML_QUANT_PLUGIN_VK_OP_MUL_MAT;
+                    if (ggml_prec_get_src(op, 1) == GGML_PREC_F32) {
+                        return false;
+                    }
+                    if ((op->src[1]->type != GGML_TYPE_F32 && op->src[1]->type != GGML_TYPE_F16) ||
+                        op->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (!ggml_vk_dim01_contiguous(op->src[0]) || !ggml_vk_dim01_contiguous(op->src[1])) {
+                        return false;
+                    }
+                    if (op->op == GGML_OP_MUL_MAT_ID &&
+                        (op->src[2]->type != GGML_TYPE_I32 || op->src[2]->ne[3] != op->src[1]->ne[3])) {
+                        return false;
+                    }
+                    if (!ggml_quant_plugin_has_vulkan(src0_type, op_kind)) {
+                        return false;
+                    }
+                    if (ggml_vk_plugin_ensure_device(device) != 0) {
+                        return false;
+                    }
+                    const ggml_quant_plugin_api * api = ggml_quant_plugin_get();
+                    return api && api->vk_supports_op &&
+                        api->vk_supports_op(
+                            (int32_t) device->idx, op_kind, (int32_t) src0_type,
+                            op->src[0]->ne[0], op->src[0]->ne[1], op->src[0]->ne[2],
+                            op->src[1]->ne[1], op->src[1]->ne[2]) != 0;
+                }
                 if (op->op == GGML_OP_MUL_MAT_ID) {
                     if (!ggml_vk_use_mul_mat_vec_id(op)) {
                         const ggml_tensor * ids = op->src[2];
@@ -15764,6 +15994,23 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             {
                 ggml_type src0_type = op->src[0]->type;
                 ggml_type src1_type = op->src[1] != nullptr ? op->src[1]->type : src0_type;
+
+                if (ggml_vk_is_ext_type(src0_type) &&
+                    (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16) &&
+                    op->op == GGML_OP_CPY &&
+                    ggml_vk_dim01_contiguous(op->src[0]) &&
+                    ggml_is_contiguous(op) &&
+                    ggml_quant_plugin_has_vulkan(src0_type, GGML_QUANT_PLUGIN_VK_OP_DEQUANT)) {
+                    if (ggml_vk_plugin_ensure_device(device) != 0) {
+                        return false;
+                    }
+                    const ggml_quant_plugin_api * api = ggml_quant_plugin_get();
+                    return api && api->vk_supports_op &&
+                        api->vk_supports_op(
+                            (int32_t) device->idx, GGML_QUANT_PLUGIN_VK_OP_DEQUANT,
+                            (int32_t) src0_type, op->src[0]->ne[0], op->src[0]->ne[1],
+                            op->src[0]->ne[2], 1, 1) != 0;
+                }
 
                 if (src0_type == GGML_TYPE_F32) {
                     switch (src1_type) {
@@ -16580,6 +16827,8 @@ vk_device_struct::~vk_device_struct() {
     all_pipelines.clear();
 
     device.destroyDescriptorSetLayout(dsl);
+
+    ggml_quant_plugin_vk_device_shutdown((int32_t) idx);
 
     device.destroy();
 }

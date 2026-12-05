@@ -14,6 +14,7 @@ BACKEND=""
 OUT_DIR="$REPO_DIR/dist"
 WORK_DIR=""
 WV_RUNTIME=""
+WV_PLUGIN=""
 JOBS="$(nproc 2>/dev/null || echo 4)"
 RUN_SMOKE=0
 
@@ -24,6 +25,7 @@ while [ $# -gt 0 ]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --work-dir) WORK_DIR="$2"; shift 2 ;;
     --wv-runtime) WV_RUNTIME="$2"; shift 2 ;;
+    --wv-plugin) WV_PLUGIN="$2"; shift 2 ;;
     --jobs) JOBS="$2"; shift 2 ;;
     --smoke) RUN_SMOKE=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -35,6 +37,10 @@ done
 
 if [ -n "$WV_RUNTIME" ] && [ ! -f "$WV_RUNTIME" ]; then
   echo "Missing --wv-runtime file: $WV_RUNTIME" >&2
+  exit 1
+fi
+if [ -n "$WV_PLUGIN" ] && [ ! -f "$WV_PLUGIN" ]; then
+  echo "Missing --wv-plugin file: $WV_PLUGIN" >&2
   exit 1
 fi
 
@@ -125,6 +131,16 @@ if [ -n "$WV_RUNTIME" ]; then
   }
   echo "Bundled wv_runtime_core.so ($(stat -c%s "$STAGE/wv_runtime_core.so") bytes)"
 fi
+if [ -n "$WV_PLUGIN" ]; then
+  PLUGIN_NAME="$(basename "$WV_PLUGIN")"
+  cp -L "$WV_PLUGIN" "$STAGE/$PLUGIN_NAME"
+  chmod 0755 "$STAGE/$PLUGIN_NAME"
+  file "$STAGE/$PLUGIN_NAME" | grep -q 'ELF 64-bit.*x86-64' || {
+    echo "Invalid --wv-plugin ELF architecture: $(file "$STAGE/$PLUGIN_NAME")" >&2
+    exit 1
+  }
+  echo "Bundled $PLUGIN_NAME ($(stat -c%s "$STAGE/$PLUGIN_NAME") bytes)"
+fi
 if [ "$BACKEND" = rocm ]; then
   # the ROCm runtime the AMD module needs, so a user needs only the kernel's amdgpu driver: every library ldd finds under the
   # ROCm folder, plus comgr and the HSA runtime (HIP may open them by name), plus libnuma and libelf (not on every desktop)
@@ -186,6 +202,16 @@ echo "=== Binary inspection ($VARIANT) ==="
 file "$STAGE/llama-server" "$STAGE/autotuner"
 ldd "$STAGE/llama-server" || true
 ldd "$STAGE/autotuner" || true
+# Verify Ubuntu 22.04 (glibc <= 2.35) compatibility for x86_64 binaries
+if [ "$(uname -m)" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+  bad_glibc="$(objdump -T "$STAGE/llama-server" "$STAGE/autotuner" "$STAGE"/*.so* 2>/dev/null \
+    | grep -oE 'GLIBC_2\.[0-9]+' | sort -u \
+    | awk -F. '$2 > 35 {print}' || true)"
+  if [ -n "$bad_glibc" ]; then
+    echo "ERROR: Ubuntu 22.04 (glibc 2.35) compatibility violated: $bad_glibc" >&2
+    exit 1
+  fi
+fi
 
 if [ "$RUN_SMOKE" -eq 1 ]; then
   echo "=== Smoke test ($VARIANT) ==="

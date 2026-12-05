@@ -8,17 +8,26 @@ extern "C" {
 #endif
 
 // Version 2: the plugin types moved to ids 112-117 (a plugin built for version 1 wrote other ids into model files)
-#define GGML_QUANT_PLUGIN_ABI_VERSION 2
-#define GGML_QUANT_PLUGIN_MAX_TYPES   6
-#define GGML_QUANT_PLUGIN_ENTRY_NAME  "ggml_quant_plugin_get_api"
+// Version 3: adds optional Vulkan dispatch hooks (vk_init..vk_mul_mat_id) and aux/span registration helpers;
+//            100% backward-compatible with ABI v2 plugins (abi_version == 2).
+#define GGML_QUANT_PLUGIN_ABI_VERSION_V2 2
+#define GGML_QUANT_PLUGIN_ABI_VERSION    3
+#define GGML_QUANT_PLUGIN_MAX_TYPES      6
+#define GGML_QUANT_PLUGIN_ENTRY_NAME     "ggml_quant_plugin_get_api"
 // The ggml type id of plugin slot 0 (GGML_TYPE_EXT0); slot i is GGML_QUANT_PLUGIN_TYPE_FIRST + i. A plugin's converter
 // returns these ids as out_type for the tensors it converts.
-#define GGML_QUANT_PLUGIN_TYPE_FIRST  112
+#define GGML_QUANT_PLUGIN_TYPE_FIRST     112
 
 enum ggml_quant_plugin_tensor_action {
     GGML_QUANT_PLUGIN_TENSOR_KEEP      = 0,
     GGML_QUANT_PLUGIN_TENSOR_REHEADER  = 1,
     GGML_QUANT_PLUGIN_TENSOR_TRANSCODE = 2,
+};
+
+enum ggml_quant_plugin_vk_op {
+    GGML_QUANT_PLUGIN_VK_OP_DEQUANT     = 0,
+    GGML_QUANT_PLUGIN_VK_OP_MUL_MAT     = 1,
+    GGML_QUANT_PLUGIN_VK_OP_MUL_MAT_ID  = 2,
 };
 
 typedef void (*ggml_quant_plugin_to_float_t)(const void * x, float * y, int64_t k);
@@ -43,6 +52,8 @@ struct ggml_quant_plugin_type_info {
     ggml_quant_plugin_from_float_t   from_float_ref;
     ggml_quant_plugin_vec_dot_t      vec_dot;
     ggml_quant_plugin_vec_dot_x4_t   vec_dot_x4;
+    // ABI v3 addition (host zero-initializes struct before get_type_info, so ABI v2 plugins leave has_vulkan == 0)
+    int32_t     has_vulkan;
 };
 
 struct ggml_quant_plugin_tensor_plan {
@@ -120,6 +131,56 @@ struct ggml_quant_plugin_api {
     int32_t  (*repack_expert_slot)(
             int32_t ggml_type_id, void * dst_slot, const void * src_plain,
             int64_t ne0, int64_t ne1);
+
+    // --- ABI v3 additions (valid when api->abi_version >= 3) ---
+    int32_t (*vk_init)(
+            void * vk_instance, void * vk_physical_device, void * vk_device,
+            uint32_t compute_queue_family, void * vk_compute_queue,
+            int32_t device_idx);
+    void    (*vk_shutdown)(int32_t device_idx);
+    int32_t (*vk_load_aux_blob)(int32_t device_idx, const void * data, size_t size);
+    int32_t (*vk_supports_op)(
+            int32_t device_idx, int32_t op_kind, int32_t ggml_type_id,
+            int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne11, int64_t ne12);
+    int32_t (*vk_dequant)(
+            int32_t device_idx, void * vk_cmd_buf,
+            int32_t ggml_type_id, uint32_t aux_id,
+            uint64_t src_vk_buf, uint64_t src_offset,
+            uint64_t dst_vk_buf, uint64_t dst_offset,
+            int64_t ne00, int64_t ne01, uint64_t src_nb01,
+            int32_t dst_is_fp16);
+    int32_t (*vk_mul_mat)(
+            int32_t device_idx, void * vk_cmd_buf,
+            int32_t ggml_type_id, uint32_t aux_id,
+            uint64_t vx_vk_buf, uint64_t vx_offset,
+            uint64_t vy_vk_buf, uint64_t vy_offset,
+            uint64_t dst_vk_buf, uint64_t dst_offset,
+            int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
+            uint64_t nb01, uint64_t nb02, uint64_t nb03,
+            int64_t ne11, int64_t ne12, int64_t ne13,
+            uint64_t nb11, uint64_t nb12, uint64_t nb13,
+            uint64_t nb1,  uint64_t nb2,  uint64_t nb3,
+            int32_t vy_is_fp16);
+    int32_t (*vk_mul_mat_id)(
+            int32_t device_idx, void * vk_cmd_buf,
+            int32_t ggml_type_id, uint32_t aux_id,
+            uint64_t vx_vk_buf, uint64_t vx_offset,
+            uint64_t vy_vk_buf, uint64_t vy_offset,
+            uint64_t ids_vk_buf, uint64_t ids_offset,
+            uint64_t dst_vk_buf, uint64_t dst_offset,
+            int64_t ne00, int64_t ne01, int64_t ne02,
+            uint64_t nb01, uint64_t nb02,
+            int64_t ne11, int64_t ne12,
+            uint64_t nb11, uint64_t nb12,
+            int64_t n_expert_used,
+            uint64_t ids_nb0, uint64_t ids_nb1,
+            uint64_t nb1,     uint64_t nb2,
+            int32_t first_zero,
+            int32_t vy_is_fp16);
+    // Optional ABI v3 tensor/aux_id lookup & span registration for zero-copy & --moe-stream:
+    uint32_t (*resolve_tensor_aux_id)(const char * tensor_name);
+    int32_t  (*register_tensor_span)(const void * base_ptr, size_t nbytes, uint32_t aux_id, uint32_t base_expert);
+    int32_t  (*set_stream_slot_aux)(const void * slot_ptr, size_t slot_nbytes, uint32_t aux_id, uint32_t expert_id);
 };
 
 typedef const struct ggml_quant_plugin_api * (*ggml_quant_plugin_get_api_t)(void);

@@ -428,3 +428,40 @@ target_include_directories(test-wv-fastpath PRIVATE ${CMAKE_SOURCE_DIR}/src ${CM
 target_link_libraries(test-wv-fastpath PRIVATE llama ${CMAKE_DL_LIBS})
 add_dependencies(test-wv-fastpath mock-wv-runtime-core)
 llama_test(test-wv-fastpath ARGS $<TARGET_FILE:mock-wv-runtime-core>)
+
+# ABI v3 quant plugin CPU & Vulkan CTests (clean-room synthetic mock plugin by default;
+# set TOKENWING_TEST_QUANT_PLUGIN to test an external ABI v3 plugin DLL/SO).
+add_library(mock-wv-plugin-v3 SHARED quant-plugin/mock-wv-plugin-v3.cpp)
+target_compile_features(mock-wv-plugin-v3 PRIVATE cxx_std_17)
+target_include_directories(mock-wv-plugin-v3 PRIVATE ${CMAKE_SOURCE_DIR}/ggml/include)
+if (GGML_VULKAN)
+    find_package(Vulkan COMPONENTS glslc REQUIRED)
+    set(_mock_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/quant-plugin")
+    file(MAKE_DIRECTORY "${_mock_spv_dir}")
+    set(_mock_spv_hdr "${_mock_spv_dir}/mock_q8_scale_spv.h")
+    add_custom_command(
+        OUTPUT "${_mock_spv_hdr}"
+        COMMAND ${CMAKE_COMMAND}
+            -DGLSLC=${Vulkan_GLSLC_EXECUTABLE}
+            -DOUT_HEADER=${_mock_spv_hdr}
+            -DWORK_DIR=${_mock_spv_dir}
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/quant-plugin/gen_mock_spv.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/quant-plugin/gen_mock_spv.cmake"
+        COMMENT "Generating mock_q8_scale_spv.h for mock-wv-plugin-v3"
+    )
+    add_custom_target(mock-wv-plugin-v3-spv DEPENDS "${_mock_spv_hdr}")
+    add_dependencies(mock-wv-plugin-v3 mock-wv-plugin-v3-spv)
+    target_include_directories(mock-wv-plugin-v3 PRIVATE "${_mock_spv_dir}")
+    target_compile_definitions(mock-wv-plugin-v3 PRIVATE MOCK_WV_PLUGIN_VULKAN=1)
+    target_link_libraries(mock-wv-plugin-v3 PRIVATE Vulkan::Vulkan)
+endif()
+
+if (NOT GGML_BACKEND_DL AND GGML_CPU)
+    llama_build_and_test(test-wv-plugin-cpu.cpp LINK ggml ARGS $<TARGET_FILE:mock-wv-plugin-v3>)
+    add_dependencies(test-wv-plugin-cpu mock-wv-plugin-v3)
+endif()
+
+if (GGML_VULKAN)
+    llama_build_and_test(test-wv-plugin-vulkan.cpp LINK ggml ARGS $<TARGET_FILE:mock-wv-plugin-v3>)
+    add_dependencies(test-wv-plugin-vulkan mock-wv-plugin-v3)
+endif()

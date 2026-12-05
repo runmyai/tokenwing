@@ -169,16 +169,28 @@ jobs:
           echo "LD_LIBRARY_PATH=/tmp/vulkansdk/1.4.363.1/x86_64/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
           echo "/tmp/vulkansdk/1.4.363.1/x86_64/bin" >> "$GITHUB_PATH"
 
+      - name: Fetch bundled wv_quant_plugin (optional until SHA-256 pinned)
+        if: matrix.os == 'ubuntu-22.04'
+        id: fetch_plugin_linux
+        run: |
+          PLUGIN_PATH="$(python3 tokenwing-tools/release/wv_runtime_fetch.py \
+            --kind plugin \
+            --allow-pending \
+            --variant "${{ matrix.variant }}" \
+            --dest wv-plugin || true)"
+          echo "plugin_path=${PLUGIN_PATH}" >> "$GITHUB_OUTPUT"
+
       - name: Build native Linux release archive
         if: matrix.image == ''
         env:
           SMOKE_MODEL: ${{ github.workspace }}/smoke/model.gguf
-        run: >-
-          ./tokenwing-tools/release/build_linux.sh
-          --variant "${{ matrix.variant }}"
-          --backend "${{ matrix.backend }}"
-          --out-dir dist
-          ${{ matrix.smoke }}
+          WV_PLUGIN_PATH: ${{ steps.fetch_plugin_linux.outputs.plugin_path }}
+        run: |
+          args=(--variant "${{ matrix.variant }}" --backend "${{ matrix.backend }}" --out-dir dist)
+          if [ -n "${WV_PLUGIN_PATH}" ] && [ -f "${WV_PLUGIN_PATH}" ]; then
+            args+=(--wv-plugin "${WV_PLUGIN_PATH}")
+          fi
+          ./tokenwing-tools/release/build_linux.sh "${args[@]}" ${{ matrix.smoke }}
 
       - name: Fetch bundled wv_runtime_core (CUDA 13 x64)
         if: matrix.variant == 'tokenwing-linux-x64-cuda13'
@@ -192,7 +204,12 @@ jobs:
         env:
           EXTRA_APT: ${{ matrix.backend == 'rocm' && 'rocblas-dev hipblas-dev patchelf binutils' || '' }}
           WV_RUNTIME_ARG: ${{ matrix.variant == 'tokenwing-linux-x64-cuda13' && '--wv-runtime /src/wv-runtime/wv_runtime_core.so' || '' }}
+          WV_PLUGIN_REL: ${{ steps.fetch_plugin_linux.outputs.plugin_path }}
         run: |
+          WV_PLUGIN_ARG=""
+          if [ -n "${WV_PLUGIN_REL}" ] && [ -f "${WV_PLUGIN_REL}" ]; then
+            WV_PLUGIN_ARG="--wv-plugin /src/${WV_PLUGIN_REL}"
+          fi
           docker run --rm \
             -v "${{ github.workspace }}:/src" \
             -w /src \
@@ -209,6 +226,7 @@ jobs:
                 --backend '${{ matrix.backend }}' \
                 --out-dir dist \
                 ${WV_RUNTIME_ARG} \
+                ${WV_PLUGIN_ARG} \
                 ${{ matrix.smoke }}
             "
 
@@ -269,6 +287,17 @@ jobs:
           --variant "${{ matrix.variant }}"
           --dest "${{ runner.temp }}\wv-runtime"
 
+      - name: Fetch bundled wv_quant_plugin (optional until SHA-256 pinned)
+        if: matrix.backend != 'arm64-cpu'
+        id: fetch_plugin_win
+        run: |
+          $p = python tokenwing-tools/release/wv_runtime_fetch.py `
+            --kind plugin `
+            --allow-pending `
+            --variant "${{ matrix.variant }}" `
+            --dest "${{ runner.temp }}\wv-plugin"
+          "plugin_path=$($p -join '')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Setup Vulkan SDK 1.4.363.1 (Windows)
         if: matrix.backend == 'vulkan'
         run: |
@@ -319,6 +348,10 @@ jobs:
           }
           if ("${{ matrix.variant }}" -eq "tokenwing-windows-x64-cuda13") {
             $extra += @("--wv-runtime", "${{ runner.temp }}\wv-runtime\wv_runtime_core.dll")
+          }
+          $pluginPath = "${{ steps.fetch_plugin_win.outputs.plugin_path }}"
+          if ($pluginPath -and (Test-Path $pluginPath)) {
+            $extra += @("--wv-plugin", $pluginPath)
           }
           if ("${{ matrix.smoke }}" -ne "") {
             $extra += "${{ matrix.smoke }}"
@@ -410,7 +443,24 @@ jobs:
               assert any(n.startswith("tokenwing/rocblas/library/") and gfx in n for n in names), f"Missing rocblas/library {gfx} in Linux ROCm archive"
               assert gfx == "gfx1030" or any(n.startswith("tokenwing/hipblaslt/library/") and gfx in n for n in names), f"Missing hipblaslt/library {gfx} in Linux ROCm archive"
           with open("../tokenwing-tools/release/wv_runtime_manifest.json", encoding="utf-8") as mf:
-              wv_variants = json.load(mf)["variants"]
+              manifest_data = json.load(mf)
+              wv_variants = manifest_data["variants"]
+              wv_plugins = manifest_data.get("quant_plugins", {})
+          for variant, p_entry in wv_plugins.items():
+              if str(p_entry.get("sha256", "")).strip("0") == "":
+                  continue
+              member = "tokenwing/" + p_entry["filename"]
+              if variant.startswith("tokenwing-windows-"):
+                  with zipfile.ZipFile(f"{variant}.zip") as zf:
+                      assert member in zf.namelist(), f"Missing {member} in {variant}.zip"
+                      got = hashlib.sha256(zf.read(member)).hexdigest()
+                      assert got == p_entry["sha256"], f"Plugin SHA-256 mismatch in {variant}.zip"
+              else:
+                  with tarfile.open(f"{variant}.tar.gz") as tf:
+                      assert member in tf.getnames(), f"Missing {member} in {variant}.tar.gz"
+                      with tf.extractfile(member) as fh:
+                          got = hashlib.sha256(fh.read()).hexdigest()
+                      assert got == p_entry["sha256"], f"Plugin SHA-256 mismatch in {variant}.tar.gz"
           win_wv = wv_variants["tokenwing-windows-x64-cuda13"]
           with zipfile.ZipFile("tokenwing-windows-x64-cuda13.zip") as zf:
               member = "tokenwing/" + win_wv["filename"]

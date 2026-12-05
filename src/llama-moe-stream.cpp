@@ -5018,7 +5018,15 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
     LLAMA_LOG_DEBUG("%s: layer %d %s pool: %d slots x %zu B = %.2f MiB\n",
             __func__, il, name.c_str(), (int) n_slots, nb_expert, nbytes/1024.0/1024.0);
 
-    sl->weights[pi] = { pool, mem, projs[pi].offs, projs[pi].size, plugin_repack };
+    uint32_t aux_id = 0;
+    if (pool->type >= GGML_TYPE_EXT0 && pool->type <= GGML_TYPE_EXT5) {
+        const ggml_quant_plugin_api * qapi = ggml_quant_plugin_get();
+        if (qapi && qapi->abi_version >= 3 && qapi->resolve_tensor_aux_id) {
+            aux_id = qapi->resolve_tensor_aux_id(name.c_str());
+        }
+    }
+
+    sl->weights[pi] = { pool, mem, projs[pi].offs, projs[pi].size, aux_id, plugin_repack };
 
     return pool;
 }
@@ -6453,6 +6461,25 @@ void llama_moe_stream::io_loop_t(int ith) {
             }
 
             if (ok) {
+                const ggml_quant_plugin_api * qapi = ggml_quant_plugin_get();
+                if (qapi && qapi->abi_version >= 3 && qapi->set_stream_slot_aux) {
+                    for (int p = 0; p < 3; p++) {
+                        const auto & w = sl.weights[p];
+                        if (w.aux_id == 0 || !w.mem || w.size == 0) {
+                            continue;
+                        }
+                        const int64_t pa = (int64_t) w.offs, pb = pa + (int64_t) w.size;
+                        if (sl.by_proj && (job.off >= pb || job.off + (int64_t) job.len <= pa)) {
+                            continue;
+                        }
+                        qapi->set_stream_slot_aux(
+                            (const uint8_t *) w.mem + (size_t) job.slot * w.size,
+                            w.size,
+                            w.aux_id,
+                            (uint32_t) job.expert);
+                    }
+                }
+
                 // The read-back check runs here, on the thread that wrote the slot, with the slot
                 // pinned by this job: the only point where "what the pool holds" is unambiguous
                 if (job.verify) {

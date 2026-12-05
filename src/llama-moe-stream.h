@@ -115,6 +115,7 @@ struct llama_moe_stream_weight {
     void        * mem  = nullptr;  // page-aligned base of the pool
     size_t        offs = 0;        // offset of this projection inside the sidecar expert block
     size_t        size = 0;        // bytes of one expert slice
+    uint32_t      aux_id = 0;      // optional ABI v3 quant plugin aux_id for this tensor
     bool          plugin_repack = false;   // slots hold the quant plugin's own layout (a plugin type, --moe-stream-cpu-repack 1)
 };
 

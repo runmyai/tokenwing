@@ -407,7 +407,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
                     const uint64_t aux_sz  = gguf_get_val_u64(ml.metadata, k_sz);
                     if (aux_sz > 0) {
                         const std::string blob = llama_moe_os_read_file_range(ml.file_paths[0], aux_off, aux_sz);
-                        const int32_t rc = api->load_aux_blob(blob.data(), blob.size());
+                        const int32_t rc = ggml_quant_plugin_load_aux_blob_all(blob.data(), blob.size());
                         if (rc != 0) {
                             const char * why = api->last_error ? api->last_error() : "load_aux_blob failed";
                             throw std::runtime_error(format("quant plugin load_aux_blob failed (%d): %s", (int) rc, why ? why : ""));

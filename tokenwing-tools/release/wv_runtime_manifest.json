@@ -1,6 +1,7 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "version": "1.5.5",
+  "plugin_abi_version": 3,
   "abi_version": 5,
   "archs": ["sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_120a"],
   "source_repo": "Grawnch/wv-runtime-binaries",
@@ -17,6 +18,78 @@
       "size_bytes": 102527776,
       "sha256": "e24ac090d244f5f696716f45de5f108df253ceec62e033b4a100d0e2b549a38e",
       "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/26789af3186dc7d1937aca0522d0f54a23478e8f/bins/wv_runtime_core-manylinux_2_28_x86_64-all.so"
+    }
+  },
+  "quant_plugins": {
+    "tokenwing-windows-x64-cpu": {
+      "filename": "wv_quant_plugin_vk_cpu.dll",
+      "size_bytes": 1402880,
+      "sha256": "a91259675c8a70cb44cb7612cf579bb9f36fb9aa05e3c2560348dd4396696091",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-win_amd64.dll",
+      "optional": true
+    },
+    "tokenwing-windows-x64-vulkan": {
+      "filename": "wv_quant_plugin_vk_cpu.dll",
+      "size_bytes": 1402880,
+      "sha256": "a91259675c8a70cb44cb7612cf579bb9f36fb9aa05e3c2560348dd4396696091",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-win_amd64.dll",
+      "optional": true
+    },
+    "tokenwing-windows-x64-hip": {
+      "filename": "wv_quant_plugin_vk_cpu.dll",
+      "size_bytes": 1402880,
+      "sha256": "a91259675c8a70cb44cb7612cf579bb9f36fb9aa05e3c2560348dd4396696091",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-win_amd64.dll",
+      "optional": true
+    },
+    "tokenwing-windows-x64-cuda12": {
+      "filename": "wv_quant_plugin_cu12.dll",
+      "size_bytes": 0,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/main/plugins/wv_quant_plugin_cu12-win_amd64.dll",
+      "optional": true
+    },
+    "tokenwing-windows-x64-cuda13": {
+      "filename": "wv_quant_plugin_cu13.dll",
+      "size_bytes": 6472704,
+      "sha256": "93bb2566c4ad7bcfdce968aea6a91348a048923df10ac1e66f26fc922d8db5d8",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_cu13-win_amd64.dll",
+      "optional": true
+    },
+    "tokenwing-linux-x64-cpu": {
+      "filename": "wv_quant_plugin_vk_cpu.so",
+      "size_bytes": 1517000,
+      "sha256": "5b46b27190501ef265bd327a81831a827413648eb4d988de84b6ad3fc9c58534",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-ubuntu22_04_x86_64.so",
+      "optional": true
+    },
+    "tokenwing-linux-x64-vulkan": {
+      "filename": "wv_quant_plugin_vk_cpu.so",
+      "size_bytes": 1517000,
+      "sha256": "5b46b27190501ef265bd327a81831a827413648eb4d988de84b6ad3fc9c58534",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-ubuntu22_04_x86_64.so",
+      "optional": true
+    },
+    "tokenwing-linux-x64-rocm": {
+      "filename": "wv_quant_plugin_vk_cpu.so",
+      "size_bytes": 1517000,
+      "sha256": "5b46b27190501ef265bd327a81831a827413648eb4d988de84b6ad3fc9c58534",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_vk_cpu-ubuntu22_04_x86_64.so",
+      "optional": true
+    },
+    "tokenwing-linux-x64-cuda12": {
+      "filename": "wv_quant_plugin_cu12.so",
+      "size_bytes": 0,
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/main/plugins/wv_quant_plugin_cu12-ubuntu22_04_x86_64.so",
+      "optional": true
+    },
+    "tokenwing-linux-x64-cuda13": {
+      "filename": "wv_quant_plugin_cu13.so",
+      "size_bytes": 7740728,
+      "sha256": "42cd37b0f347124dd1b2ee71776384af8a87df47fb01a728c68271a2991eaec9",
+      "url": "https://huggingface.co/Grawnch/wv-runtime-binaries/resolve/c425f7d57cedcb082b4fe27d32c1b6a6de24dde9/plugins/wv_quant_plugin_cu13-ubuntu22_04_x86_64.so",
+      "optional": true
     }
   }
 }

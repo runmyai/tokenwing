@@ -378,7 +378,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (mstream && mstream->p1.hc_q8) {
         qwen4exp_fuse_tag(xn, GGML_FUSE_TAG_Q8_1);
     }
-    xn = ggml_mul(ctx0, xn, w_norm);
+    if (w_norm) {   // a layer without routed experts carries no hc gamma
+        xn = ggml_mul(ctx0, xn, w_norm);
+    }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -684,6 +686,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         static const bool guess_attn_mix = getenv("MOE_STREAM_TEST_GUESS_IN_ATTN") && atoi(getenv("MOE_STREAM_TEST_GUESS_IN_ATTN")) != 0;
         const llm_graph_guess_in_fn guess_in = [&, base](int X) {
             const auto & LX = model.layers[X];
+            // The last layer can carry no routed experts (its hc_* and ffn_gate_inp tensors are unused).
+            // There is no router to guess for, so it has no guess input to build.
+            if (!base || LX.ffn_gate_inp == nullptr) {
+                return (ggml_tensor *) nullptr;
+            }
             ggml_tensor * in = guess_attn_mix   // TEST ONLY: X's attention mixing weights instead
                 ? build_hc_mix(base, LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr, LX.hc_attn_down_inject, -1).cur
                 : build_hc_mix(base, LX.hc_ffn_norm,  LX.hc_ffn_down,  LX.hc_ffn_up,  nullptr, LX.hc_ffn_down_inject,  -1).cur;

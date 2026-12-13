@@ -986,7 +986,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             if (!has("--moe-stream-conv-silu"))    { params.moe_stream_conv_silu    = 1; }
             if (!has("--moe-stream-gpu-share-q8")) { params.moe_stream_gpu_share_q8 = 1; }
             if (!has("--moe-stream-gpu-skip-zero")){ params.moe_stream_gpu_skip_zero= 1; }
+#ifndef _WIN32
             if (!has("--moe-stream-async-h2d"))    { params.moe_stream_async_h2d    = 1; }
+#endif
             if (!has("--moe-stream-hc-share"))     { params.moe_stream_hc_share     = 1; }
             if (!has("--moe-stream-hc-silu"))      { params.moe_stream_hc_silu      = 1; }
             if (!has("--moe-stream-hc-q8"))        { params.moe_stream_hc_q8        = 1; }
@@ -4821,6 +4823,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 LOG_WRN("--moe-stream-vram-copyback must be 0 or 1: %d -> %d\n", v0, value);
             }
             params.moe_stream_vram_copyback = value;
+        }
+    ).set_internal());
+    add_opt(common_arg(
+        {"--moe-stream-unified-tier"}, "auto|0|1",
+        "with --moe-stream-vram-follow 1 and decay policy, rank VRAM-pool swaps by the RAM pool's continuous decayed "
+        "keep value instead of step-halved counts so RAM and VRAM share one hotness hierarchy (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto" || value == "-1") {
+                params.moe_stream_unified_tier = -1;
+            } else if (value == "0") {
+                params.moe_stream_unified_tier = 0;
+            } else if (value == "1") {
+                params.moe_stream_unified_tier = 1;
+            } else {
+                LOG_WRN("--moe-stream-unified-tier must be auto, 0, or 1: '%s' ignored\n", value.c_str());
+            }
         }
     ).set_internal());
     add_opt(common_arg(

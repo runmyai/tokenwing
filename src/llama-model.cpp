@@ -2798,6 +2798,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.vram_parallel        = params.moe_stream_vram_parallel >= 1;
         p1.vram_parallel_cross  = params.moe_stream_vram_parallel == 2;
         p1.vram_copyback        = params.moe_stream_vram_copyback == 1;
+        p1.unified_tier         = params.moe_stream_unified_tier == 1 || (params.moe_stream_unified_tier < 0 && p1.vram_follow);
         p1.async_h2d            = params.moe_stream_async_h2d == 1;
         p1.vram_chunk           = std::max<int64_t>(0, params.moe_stream_vram_chunk);
         p1.uma                  = params.moe_stream_uma == 1;
@@ -2841,6 +2842,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             p1.vram_parallel = false;
             p1.vram_parallel_cross = false;
             p1.vram_copyback = false;
+            p1.unified_tier = false;
             p1.vram_end_fill = 0;
             p1.copy_ahead = 0;
             p1.vram_lend_prompt = false;
@@ -5000,6 +5002,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_vram_follow_pinned =*/ 1,
         /*.moe_stream_vram_parallel =*/ 0,   // off (the device pass after the CPU experts)
         /*.moe_stream_vram_copyback =*/ 0,   // off (an expert leaving VRAM follow's set is dropped)
+        /*.moe_stream_unified_tier  =*/ -1,  // auto (unified decayed hotness ranking across RAM & VRAM when vram_follow is on)
         /*.moe_stream_async_h2d     =*/ 0,   // off (CPU -> GPU split inputs copied synchronously)
         /*.moe_stream_elastic       =*/ 0,         // fixed pools, as before
         /*.moe_stream_ram_margin    =*/ 0,         // 500 MiB when elastic

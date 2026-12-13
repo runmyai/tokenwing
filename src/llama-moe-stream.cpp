@@ -12712,12 +12712,14 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
     // A held expert's pick counts in the RAM pool's keep value as a RAM
     // expert's does (decay: p1_use, as for uniq below; lru: its last-use stamp), so an expert leaving VRAM after hot words comes back
     // with its real value. No RAM decision changes while it is held (it has no slot); VRAM follow's own counts above are separate
-    if (p1.vram_copyback && decode_phase && wave == 0) {
+    if ((p1.vram_copyback || p1.unified_tier) && decode_phase && wave == 0) {
         for (const int32_t e : sl.vx_seen) {
             if (policy == MOE_STREAM_POLICY_DECAY) {
                 p1_use(sl, e, 1.0f);
             }
-            sl.vf_cb_stamp[e] = ++sl.use_counter;
+            if (!sl.vf_cb_stamp.empty()) {
+                sl.vf_cb_stamp[e] = ++sl.use_counter;
+            }
         }
     }
     for (const int32_t e : sl.vx_seen) {
@@ -17359,12 +17361,16 @@ void llama_moe_stream::vf_setup(ggml_backend_dev_t dev) {
     for (const auto & G : vx_groups) {
         n_places += G.n_real + G.n_tail;
     }
-    fprintf(stderr, "%s: VRAM follow (--moe-stream-vram-follow 1, %s mode): %d VRAM places over %zu streamed layers move with the text - every "
-            "%u reply words up to %u swaps (hot > floor(%.2f x cold) + %u, rank = the recent count halved every %u words, tie = the "
+    const std::string vf_rank_desc = p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY
+            ? std::string("unified RAM/VRAM decayed keep value")
+            : format("the recent count halved every %u words", p1.vram_follow_recent);
+    fprintf(stderr, "%s: VRAM follow (--moe-stream-vram-follow 1, %s mode%s): %d VRAM places over %zu streamed layers move with the text - every "
+            "%u reply words up to %u swaps (hot > floor(%.2f x cold) + %u, rank = %s, tie = the "
             "long-term count halved every %u); bounce %s; a tick never marks more than %d slots of a layer\n", __func__,
-            p1.vram_follow_fixed ? "FIXED (test only: every switch at the next call, waiting for its copy)" : "real", n_places,
+            p1.vram_follow_fixed ? "FIXED (test only: every switch at the next call, waiting for its copy)" : "real",
+            p1.unified_tier ? ", unified-tier" : "", n_places,
             il_of_moe.size(), p1.vram_follow_tick, p1.vram_follow_swaps, p1.vram_follow_ratio, p1.vram_follow_margin,
-            p1.vram_follow_recent, p1.vram_follow_longterm, bounce.c_str(), std::max<int32_t>(0, (int32_t) n_slots - 2*(int32_t) n_expert_used));   // (the start share)
+            vf_rank_desc.c_str(), p1.vram_follow_longterm, bounce.c_str(), std::max<int32_t>(0, (int32_t) n_slots - 2*(int32_t) n_expert_used));   // (the start share)
 }
 
 // mtx held (end_call): one more reply word - AI-der's decays (qwen38_tier.c lfru_tick_locked: the counts are halved before the
@@ -17453,6 +17459,7 @@ void llama_moe_stream::vf_tick() {
         max_fmt = std::max<int32_t>(max_fmt, std::max<int32_t>(0, G.fmt_group));
         auto & hot  = hot_g[gi];
         auto & cold = cold_g[gi];
+        const bool use_key_hi = vf_rank_pe || (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY);
         for (const int32_t il : G.layers) {
             const auto & sl = *layers[il];
             for (uint32_t e = 0; e < n_expert_total; e++) {
@@ -17461,7 +17468,7 @@ void llama_moe_stream::vf_tick() {
                     if (vf_place_il[gi][sl.vx_slot[e]] >= 0) {   // not a place already reserved (OLD_ORDER keeps the leaving held)
                         cold.push_back({ key, il, (int32_t) e });
                     }
-                } else if (!sl.vf_in[e] && (vf_rank_pe ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {
+                } else if (!sl.vf_in[e] && (use_key_hi ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {
                     hot.push_back({ key, il, (int32_t) e });
                 }
             }
@@ -17500,7 +17507,10 @@ void llama_moe_stream::vf_tick() {
             const cand & h  = hot_g[gi][hi_g[gi]++];
             const cand & c  = cold_g[gi][r_g[gi]];
             const uint32_t hr = (uint32_t) (h.key >> 32), cr = (uint32_t) (c.key >> 32);
-            if (!((uint64_t) hr > (uint64_t) std::floor((double) cr*p1.vram_follow_ratio) + p1.vram_follow_margin)) {
+            const uint64_t margin_eff = (!vf_rank_pe && p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY)
+                ? (uint64_t) p1.vram_follow_margin * 16u
+                : (uint64_t) p1.vram_follow_margin;
+            if (!((uint64_t) hr > (uint64_t) std::floor((double) cr*p1.vram_follow_ratio) + margin_eff)) {
                 vf_hysteresis_stop += 1;
                 stopped_g[gi] = 1;
                 continue;
@@ -20919,6 +20929,11 @@ void llama_moe_stream::psplit_end_call() {
 // this call (0 for the others)
 uint64_t llama_moe_stream::vf_key(const llama_moe_stream_layer & sl, uint32_t e) const {
     if (!vf_rank_pe) {
+        if (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY && !sl.p1_dval.empty()) {
+            const float val = vf_keep_value(sl, (int32_t) e);
+            const uint32_t q = val > 0.0f ? (uint32_t) std::min(val*16.0f, 4.0e9f) : 0u;
+            return ((uint64_t) q << 32) | sl.vf_long[e];
+        }
         return ((uint64_t) sl.vf_recent[e] << 32) | sl.vf_long[e];
     }
     if (sl.p1_pe_seq != call_seq || sl.p1_pe_w.empty()) {
@@ -20989,7 +21004,8 @@ void llama_moe_stream::vf_fill_rank(size_t gi, size_t want, std::vector<vf_cand_
             }
             const int32_t rank = rk ? (int32_t) (*rk)[e] : -1;
             const uint64_t key = vf_key(sl, e);   // the prompt-end weights while the end fill runs
-            if ((vf_rank_pe ? (key >> 32) == 0 : sl.vf_recent[e] == 0 && sl.vf_long[e] == 0) && rank < 0) {
+            const bool use_key_hi = vf_rank_pe || (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY && !sl.p1_dval.empty());
+            if ((use_key_hi ? (key >> 32) == 0 : sl.vf_recent[e] == 0 && sl.vf_long[e] == 0) && rank < 0) {
                 continue;
             }
             out.push_back({ key, il, (int32_t) e, rank });

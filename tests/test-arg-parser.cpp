@@ -357,6 +357,12 @@ static void test(void) {
         assert(p.moe_stream_vram_follow == 1);
         assert(p.moe_stream_vram_parallel == 1);
         assert(p.moe_stream_vram_copyback == 1);
+        assert(p.moe_stream_unified_tier == -1);
+#ifdef _WIN32
+        assert(p.moe_stream_async_h2d == 0);
+#else
+        assert(p.moe_stream_async_h2d == 1);
+#endif
         assert((p.moe_stream_auto_mask & 0x7Fu) == 0x7Fu);
         assert(p.moe_stream_gpu_layers_floor == (2500LL << 20));
         assert(p.moe_stream_gpu_layers_lend_reclaim == (640LL << 20));
@@ -411,7 +417,8 @@ static void test(void) {
                 "--moe-stream-copy-ahead", "2", "--moe-stream-gpu-layers", "0", "--moe-stream-elastic", "1",
                 "--moe-stream-gpu-layers-floor", "3GiB", "--moe-stream-gpu-layers-cap", "0.40",
                 "--moe-stream-gpu-layers-uniform-max", "4", "--moe-stream-gpu-layers-lend-reclaim", "512MiB",
-                "--moe-stream-copy-ahead-one-below", "12GiB"};
+                "--moe-stream-copy-ahead-one-below", "12GiB", "--moe-stream-unified-tier", "0",
+                "--moe-stream-async-h2d", "1"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_ov, LLAMA_EXAMPLE_COMMON));
         assert(p_ov.moe_stream_copy_ahead == 2);
         assert(p_ov.moe_stream_gpu_layers == 0);
@@ -421,6 +428,8 @@ static void test(void) {
         assert(p_ov.moe_stream_gpu_layers_uniform_max == 4);
         assert(p_ov.moe_stream_gpu_layers_lend_reclaim == (512LL << 20));
         assert(p_ov.moe_stream_copy_ahead_one_below == (12LL << 30));
+        assert(p_ov.moe_stream_unified_tier == 0);
+        assert(p_ov.moe_stream_async_h2d == 1);
         assert((p_ov.moe_stream_auto_mask & (1u << 1)) == 0);
     }
 

@@ -1361,6 +1361,12 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // everything past this point is not vocab-related
     // for CLIP models, we only need to load tensors, no hparams
     if (hparams.vocab_only || ml.get_arch() == LLM_ARCH_CLIP) {
+        if (hparams.vocab_only) {
+            ml.get_key(LLM_KV_CONTEXT_LENGTH,       hparams.n_ctx_train,     false);
+            ml.get_key(LLM_KV_EMBEDDING_LENGTH,     hparams.n_embd,          false);
+            ml.get_key(LLM_KV_EMBEDDING_LENGTH_OUT, hparams.n_embd_out_impl, false);
+            ml.get_key(LLM_KV_BLOCK_COUNT,          hparams.n_layer_all,     false);
+        }
         return;
     }
 
@@ -1642,6 +1648,14 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const int64_t  k = (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_k, hp.n_embd_k_gqa(il));
     const int64_t  v = hp.is_mla() ? 0 : (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_v, hp.n_embd_v_gqa(il));   // (MLA: V is a view of K)
     const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, (ggml_type) p.moe_stream_ctx_type_k);   // the indexer cache: as long as the KV cache
+    if (arch == LLM_ARCH_QWEN4EXP && !swa && p.kv_offload_tier != LLAMA_KV_OFFLOAD_NONE) {
+        // Tiered QSA KV: idx_k stays 100% contiguous in VRAM; raw QSA K/V only keeps hot LRU slots in VRAM.
+        const uint32_t kpool = hp.indexer_kpool > 0 ? hp.indexer_kpool : 4u;
+        const uint32_t idx_budget = hp.indexer_top_k > 0 ? (hp.indexer_top_k <= 1024 ? hp.indexer_top_k * kpool : hp.indexer_top_k) : 2048u;
+        const uint32_t hot_min = std::max<uint32_t>(4096u, 2u * idx_budget);
+        const uint32_t v_kv_tok = std::min<uint32_t>(kv_size, p.kv_vram_tokens > 0 ? std::max<uint32_t>(p.kv_vram_tokens, hot_min) : hot_min);
+        return (idx * (int64_t) kv_size + (k + v) * (int64_t) v_kv_tok) * (int64_t) n_stream;
+    }
     return (k + v + idx)*(int64_t) kv_size*(int64_t) n_stream;
 }
 
@@ -4681,6 +4695,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        llama_qsa_kv_tier_config qsa_cfg;
+                        qsa_cfg.tier           = cparams.kv_offload_tier;
+                        qsa_cfg.vram_tokens    = cparams.kv_vram_tokens;
+                        qsa_cfg.ram_tokens     = cparams.kv_ram_tokens;
+                        qsa_cfg.page_tokens    = cparams.kv_page_tokens;
+                        const uint32_t kpool   = hparams.indexer_kpool > 0 ? hparams.indexer_kpool : 4u;
+                        qsa_cfg.indexer_budget = hparams.indexer_top_k > 0
+                            ? (hparams.indexer_top_k <= 1024u ? hparams.indexer_top_k * kpool : hparams.indexer_top_k) : 2048u;
+                        qsa_cfg.disk_path      = cparams.kv_disk_path;
+
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
@@ -4699,7 +4723,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* qsa_tier_cfg      */ cparams.kv_offload_tier != LLAMA_KV_OFFLOAD_NONE ? &qsa_cfg : nullptr);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
@@ -5043,6 +5068,11 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_gpu_layers_uniform_max  =*/ 0,            // bounded by cap & floor
         /*.moe_stream_auto_mask        =*/ 0,      // no umbrella auto-enabled bits
         /*.moe_stream_vram_release     =*/ 0,      // off (the VRAM pool in one plain buffer per group)
+        /*.kv_offload_tier             =*/ LLAMA_KV_OFFLOAD_NONE,
+        /*.kv_vram_tokens              =*/ 0,
+        /*.kv_ram_tokens               =*/ 0,
+        /*.kv_page_tokens              =*/ 16,
+        /*.kv_disk_path                =*/ nullptr,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

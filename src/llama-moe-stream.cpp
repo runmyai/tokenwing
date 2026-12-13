@@ -2716,6 +2716,30 @@ llama_moe_stream::llama_moe_stream(
                     }
                 }
                 hot = ranked;
+            } else if (mi.arch == "qwen4exp") {
+                // Qwen4 / QFN (GDN + QSA every 4th layer): when no .layer-order.json is supplied, prioritize
+                // L00..L03 prelude (L00 has zero lookahead lead and highest miss pressure), then QSA full-attention
+                // layers (L03, L07, ... to avoid CPU<->GPU sync right after sparse attention), then remaining shallow->deep.
+                std::vector<int32_t> ranked;
+                ranked.reserve(hot.size());
+                auto push_if = [&](int32_t il) {
+                    if (il >= 0 && il < (int32_t) n_layer_in && have[il] &&
+                            std::find(ranked.begin(), ranked.end(), il) == ranked.end()) {
+                        ranked.push_back(il);
+                    }
+                };
+                for (int32_t il = 0; il < 4 && il < (int32_t) n_layer_in; ++il) {
+                    push_if(il);
+                }
+                for (uint32_t il = 3; il < n_layer_in; il += 4) {
+                    push_if((int32_t) il);
+                }
+                for (const int32_t il : hot) {
+                    push_if(il);
+                }
+                fprintf(stderr, "%s: --moe-stream-gpu-layers-mode hot: qwen4exp built-in prelude+QSA order (%zu streamed layers; override with .layer-order.json)\n",
+                        __func__, ranked.size());
+                hot = ranked;
             } else {
                 // A model the census did not measure: take the shape it found - the shallow layers miss
                 // the most - and say so instead of applying another model's numbers to it.

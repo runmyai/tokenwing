@@ -857,6 +857,13 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                 params.cli_explicit.insert(opt.args[0]);
             }
             try {
+                // Backward compatibility: allow legacy 0-arg `--kv-offload` (enable GPU KV) alongside
+                // tiered QSA `--kv-offload {none,ram,nvme}` without colliding on CLI flags.
+                if (arg == "--kv-offload" && (i + 1 >= argc || argv[i + 1][0] == '-')) {
+                    params.no_kv_offload   = false;
+                    params.kv_offload_tier = LLAMA_KV_OFFLOAD_NONE;
+                    continue;
+                }
                 if (opt.handler_void) {
                     opt.handler_void(params);
                     continue;
@@ -2937,13 +2944,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_GRP_ATTN_W").set_examples({LLAMA_EXAMPLE_COMPLETION}));
     add_opt(common_arg(
-        {"-kvo", "--kv-offload"},
+        {"-kvo"},
         {"-nkvo", "--no-kv-offload"},
-        string_format("whether to enable KV cache offloading (default: %s)", params.no_kv_offload ? "disabled" : "enabled"),
+        string_format("whether to enable GPU KV cache offloading (default: %s; see --kv-offload for QSA tiered VRAM/RAM/NVMe)", params.no_kv_offload ? "disabled" : "enabled"),
         [](common_params & params, bool value) {
             params.no_kv_offload = !value;
         }
-    ).set_env("LLAMA_ARG_KV_OFFLOAD"));
+    ).set_env("LLAMA_ARG_GPU_KV_OFFLOAD"));
     add_opt(common_arg(
         {"--repack"},
         {"-nr", "--no-repack"},
@@ -2992,6 +2999,106 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_hadamard = value != 0 ? 1 : 0;
         }
     ).set_env("LLAMA_ARG_KV_HADAMARD"));
+    add_opt(common_arg(
+        {"--kv-offload"}, "{none,ram,nvme}",
+        "tiered QSA KV cache offload: none (100% VRAM), ram (hot VRAM LRU + warm Host RAM), nvme (VRAM + RAM + unbuffered Direct-I/O cold NVMe); bare --kv-offload enables GPU KV (default: none)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none") {
+                params.kv_offload_tier = LLAMA_KV_OFFLOAD_NONE;
+                params.no_kv_offload   = false;
+            } else if (value == "ram") {
+                params.kv_offload_tier = LLAMA_KV_OFFLOAD_RAM;
+                params.no_kv_offload   = false;
+            } else if (value == "nvme") {
+                params.kv_offload_tier = LLAMA_KV_OFFLOAD_NVME;
+                params.no_kv_offload   = false;
+            } else if (value == "1" || value == "true" || value == "on") {
+                params.no_kv_offload   = false;
+                params.kv_offload_tier = LLAMA_KV_OFFLOAD_NONE;
+            } else if (value == "0" || value == "false" || value == "off") {
+                params.no_kv_offload   = true;
+                params.kv_offload_tier = LLAMA_KV_OFFLOAD_NONE;
+            } else {
+                throw std::invalid_argument(string_format("invalid --kv-offload value '%s' (expected: none, ram, or nvme)", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_OFFLOAD"));
+    add_opt(common_arg(
+        {"--kv-vram-tokens"}, "N",
+        "hot VRAM LRU QSA KV token budget when --kv-offload is ram or nvme (0 = auto, min 2 x indexer_budget)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-vram-tokens must be >= 0");
+            }
+            params.kv_vram_tokens = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_VRAM_TOKENS"));
+    add_opt(common_arg(
+        {"--kv-ram-tokens"}, "N",
+        "warm Host RAM QSA KV token budget when --kv-offload is ram or nvme (0 = auto)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--kv-ram-tokens must be >= 0");
+            }
+            params.kv_ram_tokens = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_RAM_TOKENS"));
+    add_opt(common_arg(
+        {"--kv-page-tokens"}, "{4,16,32}",
+        "QSA tiered KV page granularity in tokens (4, 16, or 32; grouping 4-8 contiguous 4-token blocks into 32-64 KiB NVMe reads cuts latency overhead 4x) (default: 16)",
+        [](common_params & params, int value) {
+            if (value != 4 && value != 16 && value != 32) {
+                throw std::invalid_argument(string_format("invalid --kv-page-tokens value %d (expected: 4, 16, or 32)", value));
+            }
+            params.kv_page_tokens = (uint32_t) value;
+        }
+    ).set_env("LLAMA_ARG_KV_PAGE_TOKENS"));
+    add_opt(common_arg(
+        {"--kv-disk-path"}, "PATH",
+        "append-only unbuffered Direct-I/O file path for cold QSA KV spill when --kv-offload nvme is active (never mmap'd)",
+        [](common_params & params, const std::string & value) {
+            params.kv_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DISK_PATH"));
+    add_opt(common_arg(
+        {"--wv-fastpath"}, "{off,auto,on}",
+        "embedded wv_runtime_core (wv_q4_*) bare-metal fast-path for full-VRAM Qwen4 WV-v6.4 / NVFP4 checkpoints (stays off automatically when --moe-stream is active in auto mode) (default: off)",
+        [](common_params & params, const std::string & value) {
+            if (value == "off" || value == "0") {
+                params.wv_fastpath_mode = LLAMA_WV_FASTPATH_OFF;
+            } else if (value == "auto") {
+                params.wv_fastpath_mode = LLAMA_WV_FASTPATH_AUTO;
+            } else if (value == "on" || value == "1") {
+                params.wv_fastpath_mode = LLAMA_WV_FASTPATH_ON;
+            } else {
+                throw std::invalid_argument(string_format("invalid --wv-fastpath value '%s' (expected: off, auto, or on)", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_WV_FASTPATH"));
+    add_opt(common_arg(
+        {"--wv-runtime"}, "PATH",
+        "path to wv_runtime_core shared library (.dll / .so) for --wv-fastpath",
+        [](common_params & params, const std::string & value) {
+            params.wv_runtime_path = value;
+        }
+    ).set_env("LLAMA_ARG_WV_RUNTIME"));
+    add_opt(common_arg(
+        {"--wv-model-dir"}, "DIR",
+        "path to Qwen4 WV-v6.4 or NVFP4 safetensors checkpoint folder for --wv-fastpath (auto-detected from GGUF tokenwing.wv_model_dir if omitted)",
+        [](common_params & params, const std::string & value) {
+            params.wv_model_dir = value;
+            if (params.wv_fastpath_mode == LLAMA_WV_FASTPATH_OFF) {
+                params.wv_fastpath_mode = LLAMA_WV_FASTPATH_AUTO;
+            }
+        }
+    ).set_env("LLAMA_ARG_WV_MODEL_DIR"));
+    add_opt(common_arg(
+        {"--wv-greedy-fastpath"}, "0|1",
+        "use wv_q4_forward_step 2-stage 248K VHead argmax (zero logits D2H overhead) when --wv-fastpath is active; 0 = full-vocab logits for temp/top-p/grammar (default: 0)",
+        [](common_params & params, int value) {
+            params.wv_greedy_fastpath = value != 0;
+        }
+    ).set_env("LLAMA_ARG_WV_GREEDY_FASTPATH"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",

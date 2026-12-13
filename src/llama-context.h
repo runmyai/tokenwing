@@ -5,6 +5,7 @@
 #include "llama-cparams.h"
 #include "llama-graph.h"
 #include "llama-adapter.h"
+#include "llama-wv-fastpath.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
 
@@ -66,6 +67,7 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
     struct llama_moe_stream * ctx_moe_stream() const;
+    llama_wv_fastpath * get_wv_fastpath() const { return wv_fp.get(); }
 
     ggml_backend_sched_t get_sched() const;
 
@@ -532,4 +534,9 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // Embedded wv_runtime_core (wv_q4_*) fast-path backend (active only when full Qwen4 WV/NVFP4 fits in VRAM)
+    std::unique_ptr<llama_wv_fastpath> wv_fp;
+    std::vector<float>                 wv_logits_host;
+    std::vector<llama_token>           wv_sampled_host;
 };

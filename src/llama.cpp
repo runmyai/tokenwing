@@ -346,6 +346,7 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
         time_meas tm(model->t_load_us);
 
         model->t_start_us = tm.t_start_us;
+        model->source_path = fname;
 
         model->hparams.vocab_only = params.vocab_only;
 

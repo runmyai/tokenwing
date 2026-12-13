@@ -403,3 +403,28 @@ if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
 endif()
+
+# Qwen4 QSA tiered KV page table & embedded wv_q4_* fast-path backend unit tests
+if (BUILD_SHARED_LIBS)
+    set(LLAMA_QSA_KV_TEST_SRC ${CMAKE_SOURCE_DIR}/src/llama-qsa-kv-tier.cpp)
+    set(LLAMA_WV_FP_TEST_SRC  ${CMAKE_SOURCE_DIR}/src/llama-wv-fastpath.cpp)
+else()
+    set(LLAMA_QSA_KV_TEST_SRC)
+    set(LLAMA_WV_FP_TEST_SRC)
+endif()
+
+add_executable(test-qsa-kv-tier test-qsa-kv-tier.cpp ${LLAMA_QSA_KV_TEST_SRC})
+target_compile_features(test-qsa-kv-tier PRIVATE cxx_std_17)
+target_include_directories(test-qsa-kv-tier PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test-qsa-kv-tier PRIVATE llama)
+llama_test(test-qsa-kv-tier)
+
+add_library(mock-wv-runtime-core SHARED mock-wv-runtime-core.cpp)
+target_compile_features(mock-wv-runtime-core PRIVATE cxx_std_17)
+
+add_executable(test-wv-fastpath test-wv-fastpath.cpp ${LLAMA_WV_FP_TEST_SRC})
+target_compile_features(test-wv-fastpath PRIVATE cxx_std_17)
+target_include_directories(test-wv-fastpath PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/vendor)
+target_link_libraries(test-wv-fastpath PRIVATE llama ${CMAKE_DL_LIBS})
+add_dependencies(test-wv-fastpath mock-wv-runtime-core)
+llama_test(test-wv-fastpath ARGS $<TARGET_FILE:mock-wv-runtime-core>)

@@ -226,6 +226,18 @@ extern "C" {
         LLAMA_CONTEXT_TYPE_MTP     = 1,
     };
 
+    enum llama_kv_offload_tier {
+        LLAMA_KV_OFFLOAD_NONE = 0, // 100% VRAM (default)
+        LLAMA_KV_OFFLOAD_RAM  = 1, // Hot VRAM LRU + warm Host RAM spill (QSA)
+        LLAMA_KV_OFFLOAD_NVME = 2, // Hot VRAM LRU + warm Host RAM + unbuffered Direct-I/O NVMe spill (QSA)
+    };
+
+    enum llama_wv_fastpath_mode {
+        LLAMA_WV_FASTPATH_OFF  = 0, // always use standard ggml / --moe-stream path
+        LLAMA_WV_FASTPATH_AUTO = 1, // use embedded wv_q4_* when full Qwen4 WV/NVFP4 fits in VRAM and --moe-stream is off
+        LLAMA_WV_FASTPATH_ON   = 2, // explicitly enable embedded wv_q4_* fast-path
+    };
+
     // TODO: simplify (https://github.com/ggml-org/llama.cpp/pull/9294#pullrequestreview-2286561979)
     typedef struct llama_token_data {
         llama_token id; // token id
@@ -625,6 +637,13 @@ extern "C" {
                                                 //      taken again (llama_moe_stream_vram_give / _take; needs VRAM follow and a CUDA GPU with
                                                 //      virtual memory management), 0 = off
 
+        // QSA tiered KV offload accounting for VRAM/RAM planning (mirrors llama_context_params)
+        int32_t      kv_offload_tier;           // enum llama_kv_offload_tier (0=none, 1=ram, 2=nvme)
+        uint32_t     kv_vram_tokens;            // hot VRAM LRU KV token cap when kv_offload_tier != NONE (0 = auto)
+        uint32_t     kv_ram_tokens;             // warm Host RAM KV token cap when kv_offload_tier != NONE (0 = auto)
+        uint32_t     kv_page_tokens;            // QSA KV page granularity in tokens {4, 16, 32} (default 16)
+        const char * kv_disk_path;              // unbuffered Direct-I/O cold KV file path when kv_offload_tier == NVME
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -728,6 +747,19 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // Tiered QSA KV offload (VRAM -> Host RAM -> unbuffered Direct-I/O NVMe)
+        enum llama_kv_offload_tier kv_offload_tier; // none, ram, or nvme
+        uint32_t                   kv_vram_tokens;  // hot VRAM LRU KV token budget (0 = auto)
+        uint32_t                   kv_ram_tokens;   // warm Host RAM KV token budget (0 = auto)
+        uint32_t                   kv_page_tokens;  // QSA KV page granularity in tokens {4, 16, 32}
+        const char *               kv_disk_path;    // path for append-only Direct-I/O cold KV spill file
+
+        // Embedded wv_runtime_core (wv_q4_*) fast-path backend (Option 1) for full-VRAM Qwen4 WV-v6.4 / NVFP4
+        enum llama_wv_fastpath_mode wv_fastpath_mode;   // off, auto, or on
+        const char *                wv_runtime_path;    // optional path to wv_runtime_core.dll / libwv_runtime_core.so
+        const char *                wv_model_dir;       // optional path to Qwen4 WV-v6.4 / NVFP4 safetensors folder
+        bool                        wv_greedy_fastpath; // true = use 2-stage 248K VHead argmax (zero logits copy overhead)
     };
 
     struct llama_model_tensor_override {
@@ -2232,6 +2264,66 @@ extern "C" {
     // fill out[0 .. n) with the streamed layers in layer order (n <= n_max); returns the number of streamed layers (more than n_max
     // means the rest did not fit), 0 when streaming is off. Safe to call while a request runs: it only reads
     LLAMA_API int32_t llama_moe_stream_get_layer_stats(const struct llama_context * ctx, struct llama_moe_stream_layer_stats * out, int32_t n_max);
+
+    // Live QSA tiered KV offload telemetry (VRAM LRU -> warm Host RAM -> Direct-I/O NVMe)
+    struct llama_qsa_kv_stats {
+        int32_t  tier;                    // enum llama_kv_offload_tier (0=none, 1=ram, 2=nvme)
+        uint32_t n_qsa_layers;            // number of QSA attention layers tracked
+        uint32_t page_tokens;             // page granularity in tokens {4, 16, 32}
+        uint32_t vram_pages_cap;          // hot VRAM LRU page capacity per QSA layer
+        uint32_t ram_pages_cap;           // warm Host RAM page capacity per QSA layer
+        int32_t  direct_io_active;        // 1 = unbuffered FILE_FLAG_NO_BUFFERING / O_DIRECT file active
+        uint64_t vram_hits;
+        uint64_t ram_hits;
+        uint64_t nvme_hits;
+        uint64_t evictions_to_ram;
+        uint64_t evictions_to_nvme;
+        uint64_t disk_writes_skipped_tbw; // cold pages already persisted on NVMe (append-only TBW guard)
+        uint64_t bytes_h2d;
+        uint64_t bytes_d2h;
+        uint64_t bytes_nvme_read;
+        uint64_t bytes_nvme_written;
+        uint32_t active_vram_pages;
+        uint32_t active_ram_pages;
+        uint32_t active_nvme_pages;
+        double   live_ram_miss_rate;      // ram_hits / (vram_hits + ram_hits + nvme_hits)
+        double   live_nvme_miss_rate;     // nvme_hits / (vram_hits + ram_hits + nvme_hits)
+    };
+
+    // Fill out_stats with live QSA tiered KV page-table statistics; returns false when tiered QSA KV is inactive.
+    LLAMA_API bool llama_get_qsa_kv_stats(const struct llama_context * ctx, struct llama_qsa_kv_stats * out_stats);
+
+    // Embedded wv_q4_* fast-path backend statistics (Qwen4 WV-v6.4 / NVFP4 bare-metal CUDA Graphs + 1L MTP)
+    struct llama_wv_fastpath_stats {
+        int32_t  active;
+        int32_t  has_mtp;
+        int32_t  has_ple;
+        int32_t  b_max;
+        uint64_t n_prefill_calls;
+        uint64_t n_prefill_tokens;
+        uint64_t n_greedy_steps;
+        uint64_t n_logits_steps;
+        uint64_t n_batch_steps;
+        uint64_t n_mtp_calls;
+        uint64_t n_mtp_drafted;
+        uint64_t n_mtp_accepted;
+        double   t_prefill_ms;
+        double   t_decode_ms;
+    };
+
+    LLAMA_API bool llama_wv_fastpath_get_stats(const struct llama_context * ctx, struct llama_wv_fastpath_stats * out_stats);
+
+    LLAMA_API int32_t llama_wv_fastpath_decode_mtp(
+            struct llama_context          * ctx,
+            const int32_t                 * prompt_ids,
+            int32_t                         prompt_len,
+            int32_t                         max_new_tokens,
+            int32_t                         stop_eos_id,
+            int32_t                         k_draft,
+            bool                            use_sam,
+            int32_t                       * out_tokens,
+            int32_t                       * out_len,
+            struct llama_wv_fastpath_stats * out_stats);
 
     // Where the experts live now
     #define LLAMA_MOE_STREAM_MAX_GPU_LAYERS 256

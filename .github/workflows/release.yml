@@ -180,10 +180,18 @@ jobs:
           --out-dir dist
           ${{ matrix.smoke }}
 
+      - name: Fetch bundled wv_runtime_core (CUDA 13 x64)
+        if: matrix.variant == 'tokenwing-linux-x64-cuda13'
+        run: >-
+          python3 tokenwing-tools/release/wv_runtime_fetch.py
+          --variant "${{ matrix.variant }}"
+          --dest wv-runtime
+
       - name: Build containerized Linux release archive
         if: matrix.image != ''
         env:
           EXTRA_APT: ${{ matrix.backend == 'rocm' && 'rocblas-dev hipblas-dev patchelf binutils' || '' }}
+          WV_RUNTIME_ARG: ${{ matrix.variant == 'tokenwing-linux-x64-cuda13' && '--wv-runtime /src/wv-runtime/wv_runtime_core.so' || '' }}
         run: |
           docker run --rm \
             -v "${{ github.workspace }}:/src" \
@@ -200,6 +208,7 @@ jobs:
                 --variant '${{ matrix.variant }}' \
                 --backend '${{ matrix.backend }}' \
                 --out-dir dist \
+                ${WV_RUNTIME_ARG} \
                 ${{ matrix.smoke }}
             "
 
@@ -253,6 +262,13 @@ jobs:
           --version "${{ matrix.cuda_version }}"
           --dest "${{ runner.temp }}\cuda-${{ matrix.cuda_version }}"
 
+      - name: Fetch bundled wv_runtime_core (CUDA 13 x64)
+        if: matrix.variant == 'tokenwing-windows-x64-cuda13'
+        run: >-
+          python tokenwing-tools/release/wv_runtime_fetch.py
+          --variant "${{ matrix.variant }}"
+          --dest "${{ runner.temp }}\wv-runtime"
+
       - name: Setup Vulkan SDK 1.4.363.1 (Windows)
         if: matrix.backend == 'vulkan'
         run: |
@@ -300,6 +316,9 @@ jobs:
             $base = Join-Path $env:RUNNER_TEMP "llvm-mingw"
             $root = Get-ChildItem $base -Directory | Select-Object -First 1 -ExpandProperty FullName
             $extra += @("--mingw-root", $root)
+          }
+          if ("${{ matrix.variant }}" -eq "tokenwing-windows-x64-cuda13") {
+            $extra += @("--wv-runtime", "${{ runner.temp }}\wv-runtime\wv_runtime_core.dll")
           }
           if ("${{ matrix.smoke }}" -ne "") {
             $extra += "${{ matrix.smoke }}"
@@ -378,12 +397,11 @@ jobs:
             test -s "$f"
           done
           python3 -c '
-          import zipfile
+          import hashlib, json, tarfile, zipfile
           with zipfile.ZipFile("tokenwing-windows-x64-hip.zip") as zf:
               names = zf.namelist()
           assert any(n.startswith("tokenwing/rocblas/library/") for n in names), "Missing rocblas/library in Windows HIP zip"
           assert any(n.startswith("tokenwing/hipblaslt/library/gfx1201/") for n in names), "Missing hipblaslt/library/gfx1201 in Windows HIP zip"
-          import tarfile
           with tarfile.open("tokenwing-linux-x64-rocm.tar.gz") as tf:
               names = set(tf.getnames())
           for lib in ("libamdhip64.so.7", "libhsa-runtime64.so.1", "libamd_comgr.so.3", "libhipblas.so.3", "librocblas.so.5", "libhipblaslt.so.1", "librocsolver.so.0"):
@@ -391,6 +409,23 @@ jobs:
           for gfx in ("gfx1030", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1200", "gfx1201"):
               assert any(n.startswith("tokenwing/rocblas/library/") and gfx in n for n in names), f"Missing rocblas/library {gfx} in Linux ROCm archive"
               assert gfx == "gfx1030" or any(n.startswith("tokenwing/hipblaslt/library/") and gfx in n for n in names), f"Missing hipblaslt/library {gfx} in Linux ROCm archive"
+          with open("../tokenwing-tools/release/wv_runtime_manifest.json", encoding="utf-8") as mf:
+              wv_variants = json.load(mf)["variants"]
+          win_wv = wv_variants["tokenwing-windows-x64-cuda13"]
+          with zipfile.ZipFile("tokenwing-windows-x64-cuda13.zip") as zf:
+              member = "tokenwing/" + win_wv["filename"]
+              assert member in zf.namelist(), f"Missing {member} in Windows CUDA 13 zip"
+              got = hashlib.sha256(zf.read(member)).hexdigest()
+              exp = win_wv["sha256"]
+              assert got == exp, f"SHA-256 mismatch for {member}: {got} != {exp}"
+          lin_wv = wv_variants["tokenwing-linux-x64-cuda13"]
+          with tarfile.open("tokenwing-linux-x64-cuda13.tar.gz") as tf:
+              member = "tokenwing/" + lin_wv["filename"]
+              assert member in tf.getnames(), f"Missing {member} in Linux CUDA 13 archive"
+              with tf.extractfile(member) as fh:
+                  got = hashlib.sha256(fh.read()).hexdigest()
+              exp = lin_wv["sha256"]
+              assert got == exp, f"SHA-256 mismatch for {member}: {got} != {exp}"
           '
 
       - name: Engine file list, and the files Hugging Face does not have yet

@@ -267,19 +267,22 @@ def check_blob(name, path):
     return size
 
 
-def build_writer(reader, arch, layers, sums, blobs):
+def build_writer(reader, arch, layers, sums, blobs, wv_model_dir=None, wv_format=None):
     """blobs: name -> (offset, size). Returns a writer holding the KV data and the tensor infos (nothing written yet)."""
     w = gguf.GGUFWriter(Path("unused"), arch)   # (writes general.architecture itself)
     for field in reader.fields.values():
         name = field.name
-        if name == gguf.Keys.General.ARCHITECTURE or name.startswith("GGUF.") or name == gguf.Keys.General.ALIGNMENT \
-                or name.startswith("tokenwing."):
+        if name == gguf.Keys.General.ARCHITECTURE or name.startswith("GGUF.") or name.startswith("tokenwing.") or name == gguf.Keys.General.ALIGNMENT:
             continue
         vtype = field.types[0]
         sub = field.types[-1] if vtype == GGUFValueType.ARRAY else None
         w.add_key_value(name, field.contents(), vtype, sub_type=sub)
     w.add_custom_alignment(IO_ALIGN)
     w.add_string(FORMAT_KEY, FORMAT_VALUE)
+    if wv_model_dir:
+        w.add_string("tokenwing.wv_model_dir", str(wv_model_dir))
+    if wv_format:
+        w.add_string("tokenwing.wv_format", str(wv_format))
     w.add_string(SUMS_ALGO_KEY, SUMS_ALGO)
     il_list = sorted(layers)
     w.add_key_value(SUMS_LAYERS_KEY, il_list, GGUFValueType.ARRAY, sub_type=GGUFValueType.UINT32)
@@ -444,6 +447,8 @@ def main():
     ap.add_argument("--usage-seed", help="a 'tokenwing usage v1' JSON to append (the usage table's first seed)")
     ap.add_argument("--layer-order", help="a 'tokenwing layer order v1' JSON to append (the hot-first layer order)")
     ap.add_argument("--quant-plugin", help="shared library (.so / .dll) implementing ggml_quant_plugin_get_api for external quant conversion")
+    ap.add_argument("--wv-model-dir", help="optional companion Qwen4 WV-v6.4 or NVFP4 directory for --wv-fastpath auto")
+    ap.add_argument("--wv-format", help="optional WV format tag (e.g. wv_v6.4 or nvfp4) for autotuner & fastpath")
     ap.add_argument("--no-check", action="store_true", help="skip reading the finished file back and comparing it with the source")
     ap.add_argument("--jobs", type=int, default=0, help="processes for the checksums (default: up to 8)")
     args = ap.parse_args()
@@ -502,7 +507,7 @@ def main():
         # the header's length does not depend on the values of the blobs' offsets (fixed-width integers), so it is
         # measured once with placeholders and the real offsets are then known before anything is written
         placeholder = {name: (0, blob_sizes[name]) for name in blob_files}
-        hlen = header_length(build_writer(reader, arch, layers, sums, placeholder), tmp_path)
+        hlen = header_length(build_writer(reader, arch, layers, sums, placeholder, args.wv_model_dir, args.wv_format), tmp_path)
         pos = align_up(hlen)
         for t in reader.tensors:
             pos = align_up(pos + t.data.nbytes) if t is not reader.tensors[-1] else pos + t.data.nbytes
@@ -512,7 +517,7 @@ def main():
             if name in blob_files:
                 blobs[name] = (pos, blob_sizes[name])
                 pos = align_up(pos + blob_sizes[name])
-        w = build_writer(reader, arch, layers, sums, blobs)
+        w = build_writer(reader, arch, layers, sums, blobs, args.wv_model_dir, args.wv_format)
 
         if others:
             print(f"split model: file 1 of {n_split} holds every routed expert and is converted; the other files are used as they are",

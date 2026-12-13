@@ -1630,9 +1630,56 @@ public:
         }
         llama_moe_stream_stats now;
         llama_moe_stream_layout lay;
-        if (!llama_moe_stream_get_stats(ctx_tgt, &now) || !llama_moe_stream_get_layout(ctx_tgt, &lay)) {
+        const bool has_moe = llama_moe_stream_get_stats(ctx_tgt, &now) && llama_moe_stream_get_layout(ctx_tgt, &lay);
+        llama_qsa_kv_stats qsa_st{};
+        const bool has_qsa_tier = llama_get_qsa_kv_stats(ctx_tgt, &qsa_st);
+        llama_wv_fastpath_stats wv_st{};
+        const bool has_wv_fp = llama_wv_fastpath_get_stats(ctx_tgt, &wv_st);
+        if (!has_moe && !has_qsa_tier && !has_wv_fp) {
             status = 1;
             return json();
+        }
+        if (!has_moe) {
+            status = 0;
+            const double mib = 1.0/1048576.0;
+            json out = json { { "moe_stream", false } };
+            if (has_qsa_tier) {
+                out["qsa_kv_tier"] = json {
+                    { "tier",                    qsa_st.tier == LLAMA_KV_OFFLOAD_NVME ? "nvme" : "ram" },
+                    { "n_qsa_layers",            qsa_st.n_qsa_layers },
+                    { "page_tokens",             qsa_st.page_tokens },
+                    { "vram_pages_cap",          qsa_st.vram_pages_cap },
+                    { "ram_pages_cap",           qsa_st.ram_pages_cap },
+                    { "direct_io_active",        qsa_st.direct_io_active != 0 },
+                    { "vram_hits",               qsa_st.vram_hits },
+                    { "ram_hits",                qsa_st.ram_hits },
+                    { "nvme_hits",               qsa_st.nvme_hits },
+                    { "disk_writes_skipped_tbw", qsa_st.disk_writes_skipped_tbw },
+                    { "h2d_mib",                 (double) qsa_st.bytes_h2d * mib },
+                    { "nvme_read_mib",           (double) qsa_st.bytes_nvme_read * mib },
+                    { "nvme_written_mib",        (double) qsa_st.bytes_nvme_written * mib },
+                    { "live_ram_miss_rate",      qsa_st.live_ram_miss_rate },
+                    { "live_nvme_miss_rate",     qsa_st.live_nvme_miss_rate },
+                };
+            }
+            if (has_wv_fp) {
+                out["wv_fastpath"] = json {
+                    { "active",           true },
+                    { "has_mtp",          wv_st.has_mtp != 0 },
+                    { "has_ple",          wv_st.has_ple != 0 },
+                    { "b_max",            wv_st.b_max },
+                    { "prefill_calls",    wv_st.n_prefill_calls },
+                    { "prefill_tokens",   wv_st.n_prefill_tokens },
+                    { "greedy_steps",     wv_st.n_greedy_steps },
+                    { "logits_steps",     wv_st.n_logits_steps },
+                    { "batch_steps",      wv_st.n_batch_steps },
+                    { "mtp_calls",        wv_st.n_mtp_calls },
+                    { "mtp_accepted",     wv_st.n_mtp_accepted },
+                    { "prefill_ms",       wv_st.t_prefill_ms },
+                    { "decode_ms",        wv_st.t_decode_ms },
+                };
+            }
+            return out;
         }
         status = 0;
         const bool         timing = lay.timing != 0;
@@ -1675,7 +1722,7 @@ public:
             prompt_pass = { { "active", true }, { "layer", pp_layer }, { "layers", pp_layers }, { "tokens", pp_tokens } };
         }
         const double mib = 1.0/1048576.0;
-        return json {
+        json out = json {
             { "moe_stream",  true },
             { "timing",      timing },
             { "prompt_pass", prompt_pass },
@@ -1708,6 +1755,45 @@ public:
                 } },
             } },
         };
+        if (has_qsa_tier) {
+            out["qsa_kv_tier"] = json {
+                { "tier",                    qsa_st.tier == LLAMA_KV_OFFLOAD_NVME ? "nvme" : "ram" },
+                { "n_qsa_layers",            qsa_st.n_qsa_layers },
+                { "page_tokens",             qsa_st.page_tokens },
+                { "vram_pages_cap",          qsa_st.vram_pages_cap },
+                { "ram_pages_cap",           qsa_st.ram_pages_cap },
+                { "direct_io_active",        qsa_st.direct_io_active != 0 },
+                { "vram_hits",               qsa_st.vram_hits },
+                { "ram_hits",                qsa_st.ram_hits },
+                { "nvme_hits",               qsa_st.nvme_hits },
+                { "evictions_to_ram",        qsa_st.evictions_to_ram },
+                { "evictions_to_nvme",       qsa_st.evictions_to_nvme },
+                { "disk_writes_skipped_tbw", qsa_st.disk_writes_skipped_tbw },
+                { "h2d_mib",                 (double) qsa_st.bytes_h2d * mib },
+                { "nvme_read_mib",           (double) qsa_st.bytes_nvme_read * mib },
+                { "nvme_written_mib",        (double) qsa_st.bytes_nvme_written * mib },
+                { "live_ram_miss_rate",      qsa_st.live_ram_miss_rate },
+                { "live_nvme_miss_rate",     qsa_st.live_nvme_miss_rate },
+            };
+        }
+        if (has_wv_fp) {
+            out["wv_fastpath"] = json {
+                { "active",         true },
+                { "has_mtp",        wv_st.has_mtp != 0 },
+                { "has_ple",        wv_st.has_ple != 0 },
+                { "b_max",          wv_st.b_max },
+                { "prefill_calls",  wv_st.n_prefill_calls },
+                { "prefill_tokens", wv_st.n_prefill_tokens },
+                { "greedy_steps",   wv_st.n_greedy_steps },
+                { "logits_steps",   wv_st.n_logits_steps },
+                { "batch_steps",    wv_st.n_batch_steps },
+                { "mtp_calls",      wv_st.n_mtp_calls },
+                { "mtp_accepted",   wv_st.n_mtp_accepted },
+                { "prefill_ms",     wv_st.t_prefill_ms },
+                { "decode_ms",      wv_st.t_decode_ms },
+            };
+        }
+        return out;
     }
 
 private:
@@ -2555,7 +2641,9 @@ private:
             cache_disk = std::make_unique<server_cache_disk>();
             // Off where this server makes no context snapshots (--ctx-checkpoints 0, or a model whose
             // memory can all be cut back: no recurrent layers, no SWA window) - the same rule as the prompt loop's do_checkpoint
-            const bool can_snap = params_base.n_ctx_checkpoints > 0 && (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+            llama_wv_fastpath_stats wv_snap_st{};
+            const bool wv_fp_no_snap = llama_wv_fastpath_get_stats(ctx_tgt, &wv_snap_st);
+            const bool can_snap = !wv_fp_no_snap && params_base.n_ctx_checkpoints > 0 && (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || n_swa > 0);
             cache_disk->max_snaps = can_snap ? params_base.cache_disk_checkpoints : 0;
             if (params_base.cache_disk_checkpoints > 0 && !can_snap) {
@@ -3791,6 +3879,10 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max,
             const std::vector<uint8_t> * data_call = nullptr,   // the bytes taken inside the call
             llama_pos call_pos = -1, size_t call_n = 0) {       // or read from the call's checkpoint at call_pos (call_n bytes)
+        llama_wv_fastpath_stats wv_ck_st{};
+        if (llama_wv_fastpath_get_stats(ctx_tgt, &wv_ck_st)) {
+            return;
+        }
         const int id_task = slot.task->id;
         // The largest buffer of a checkpoint erased below becomes the new checkpoint's (its pages are already there: a fresh
         // 74.9 MiB buffer cost page faults + zeroing + a second copy, ~75 ms per message for two on Ling Flash)
@@ -3895,6 +3987,10 @@ private:
             cur.data_tgt = *data_call;
         } else {
             cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (cur.data_tgt.empty()) {
+                slot.prompt.checkpoints.pop_back();
+                return;
+            }
         }
         // A reused buffer larger than this checkpoint (a model whose partial state size varies, e.g. SWA) would hold
         // memory its size() - the cache budget's measure - does not show; Ling's recurrent state has one size, so this never copies there
@@ -5512,7 +5608,9 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
+                    llama_wv_fastpath_stats wv_ckpt_st{};
+                    const bool wv_fp_active = llama_wv_fastpath_get_stats(ctx_tgt, &wv_ckpt_st);
+                    bool do_checkpoint = !wv_fp_active && params_base.n_ctx_checkpoints > 0;
 
                     // make checkpoints only for completion tasks
                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;

@@ -21575,9 +21575,51 @@ static int64_t el_meminfo_bytes(const char * key) {
 // the free the buffer reads as another program's. *lag gets what this process's shared memory fell by in the last two seconds: growth
 // of the returned number up to *lag may be that, and is not taken for another program's.
 // Not seen: memory another program holds inside the system (an integrated GPU's buffers) - a memory-pressure event still answers it
+//
+// In a container - under a memory cap smaller than the machine's RAM (vast.ai, RunPod, Docker -m) - /proc/meminfo is the whole host's,
+// and the memory of other containers on that host moves up and down all the time. They cannot take ours (each has its own cap), but
+// counted as "the other programs" every rise read as a need: the pools were given back step by step and never taken back, since the
+// host's number does not settle (a rented single-GPU container: 13.5 of 18.7 GiB of pools given back with 16 GiB of room under its cap).
+// There the other programs are the other processes under the cap: el_cap_others_all. The host running short still reaches the pools
+// through the free-RAM rule (el_room reads the host's MemAvailable as well as the cap's room)
+
+// Under a binding memory cap: the pages all processes under it hold for themselves in RAM or swap (the capping level's memory.stat - v2
+// anon + shmem and memory.swap.current, v1 total_rss + total_shmem + total_swap), and that level's directory in *where. INT64_MIN with no
+// cap below the machine's RAM, or a memory.stat without those keys: the machine's numbers are used then
+static int64_t el_cap_others_all(int64_t memtotal, std::string * where) {
+    const os_mem_cap c = os_mem_cap_get();
+    if (!c.has || memtotal <= 0 || c.max >= memtotal) {
+        return INT64_MIN;
+    }
+    const std::map<std::string, int64_t> st = os_cg_stat_all(c.path + "/memory.stat");
+    const auto key = [&](std::initializer_list<const char *> keys) {
+        for (const char * k : keys) {
+            const auto it = st.find(k);
+            if (it != st.end()) {
+                return it->second;
+            }
+        }
+        return (int64_t) -1;
+    };
+    int64_t anon = key({ "anon" }), shmem = key({ "shmem" }), swap = -1;
+    if (anon >= 0) {   // v2
+        swap = os_cg_read(c.path + "/memory.swap.current");
+    } else {           // v1: the hierarchical totals where offered (anonymous pages + swap cache, as v2's anon counts them)
+        anon  = key({ "total_rss", "rss" });
+        shmem = key({ "total_shmem", "shmem" });
+        swap  = key({ "total_swap", "swap" });
+    }
+    if (anon < 0 || shmem < 0) {
+        return INT64_MIN;
+    }
+    if (where) {
+        *where = c.path;
+    }
+    return anon + shmem + std::max<int64_t>(0, swap);
+}
+
 static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in_ram) {
     GGML_UNUSED(in_ram);
-    GGML_UNUSED(memtotal);
     enum { K_ANON, K_SHMEM, K_SWAPTOTAL, K_SWAPFREE, K_SWAPCACHED, K_N };
     static const char * const keys[K_N] = { "AnonPages", "Shmem", "SwapTotal", "SwapFree", "SwapCached" };
     int64_t v[K_N];
@@ -21629,7 +21671,16 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
         last = own_shm;
         *lag = std::max<int64_t>(0, hold - own_shm);
     }
-    return v[K_ANON] + v[K_SHMEM] + v[K_SWAPTOTAL] - v[K_SWAPFREE] - std::max<int64_t>(0, v[K_SWAPCACHED]) - own_anon - own_shm - own_swap;
+    const int64_t cap_all = el_cap_others_all(memtotal, nullptr);
+    const int64_t all     = cap_all != INT64_MIN ? cap_all
+                          : v[K_ANON] + v[K_SHMEM] + v[K_SWAPTOTAL] - v[K_SWAPFREE] - std::max<int64_t>(0, v[K_SWAPCACHED]);
+    return all - own_anon - own_shm - own_swap;
+}
+
+// where the other programs' memory is read (for the log line at the first look)
+static std::string el_others_scope(int64_t memtotal) {
+    std::string where;
+    return el_cap_others_all(memtotal, &where) != INT64_MIN ? format("under this container's memory cap (%s)", where.c_str()) : "on this machine";
 }
 
 // the machine's swap (Linux: /proc/swaps): 0 none, 1 compressed RAM only (zram devices), 2 any swap on a drive (a partition or a file;
@@ -21686,29 +21737,13 @@ static std::string el_cgroup_dir() {
     return dir;
 }
 
-static int64_t el_read_i64(const std::string & path) {   // "max" = no limit
-    FILE * f = fopen(path.c_str(), "r");
-    if (!f) {
-        return -1;
-    }
-    char buf[64] = "";
-    int64_t v = -1;
-    if (fgets(buf, sizeof(buf), f)) {
-        v = strncmp(buf, "max", 3) == 0 ? INT64_MAX : (int64_t) strtoll(buf, nullptr, 10);
-    }
-    fclose(f);
-    return v;
-}
-
-// The OS layer: a cgroup's room (memory.max - memory.current; INT64_MAX with no limit or not read) and this process's huge pages
-// (AnonHugePages MiB; -1)
+// The OS layer: the room under this process's memory cap (INT64_MAX with none) and this process's huge pages (AnonHugePages MiB; -1).
+// The room is the start plan's: the tightest level from the process's cgroup up to the container's root, cgroup v2 or v1, with the file
+// cache the kernel drops before anything else left out of the use. memory.current alone counts that cache as used - a downloaded model and
+// saved conversations read as 36 GB taken under a 54 GiB cap, room the pools could not grow into
 static int64_t el_cgroup_room(const std::string & cg) {
-    if (cg.empty()) {
-        return INT64_MAX;
-    }
-    const int64_t mx = el_read_i64(cg + "/memory.max"), cur = el_read_i64(cg + "/memory.current");
-    const int64_t leaf = mx > 0 && mx != INT64_MAX && cur >= 0 ? mx - cur : INT64_MAX;
-    return std::min<int64_t>(leaf, os_mem_cap_get().room());   // an ancestor's cap limits the take-backs too
+    GGML_UNUSED(cg);
+    return os_mem_cap_get().room();
 }
 static int64_t el_own_anon_huge_mib() {
     FILE * f = fopen("/proc/self/smaps_rollup", "r");
@@ -21813,6 +21848,7 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
     *in_ram = ((int64_t) pi.PhysicalTotal - (int64_t) pi.PhysicalAvailable) * (int64_t) pi.PageSize - (int64_t) pc.WorkingSetSize;
     return (int64_t) pi.CommitTotal * (int64_t) pi.PageSize - (int64_t) pc.PrivateUsage;
 }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static int el_read_swap_kind(std::string & desc) {
     desc.clear();
     if (getenv("MOE_STREAM_TEST_NO_SWAP") && atoi(getenv("MOE_STREAM_TEST_NO_SWAP")) != 0) {
@@ -21891,6 +21927,7 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
     }
     return memtotal - avail - (int64_t) ti.phys_footprint;
 }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static int el_read_swap_kind(std::string & desc) {
     if (getenv("MOE_STREAM_TEST_NO_SWAP") && atoi(getenv("MOE_STREAM_TEST_NO_SWAP")) != 0) {
         desc = "no swap (TEST ONLY: MOE_STREAM_TEST_NO_SWAP)";
@@ -21927,6 +21964,7 @@ static int64_t el_win_commit_free() { return INT64_MAX; }
 static int64_t el_meminfo_bytes(const char * key) { GGML_UNUSED(key); return -1; }
 static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in_ram) { GGML_UNUSED(memtotal); GGML_UNUSED(lag); GGML_UNUSED(in_ram); return INT64_MIN; }
 static int el_read_swap_kind(std::string & desc) { desc = "not read on this system"; return 0; }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static std::string el_cgroup_dir() { return ""; }
 static int64_t el_cgroup_room(const std::string & cg) { GGML_UNUSED(cg); return INT64_MAX; }
 static int64_t el_own_anon_huge_mib() { return -1; }
@@ -24733,6 +24771,13 @@ void llama_moe_stream::el_serve_pending() {
                 "%.0f MiB - the asks of one call added up", given/1048576.0, el_ask_peak/1048576.0, el_step/1048576.0);
     }
     el_req.fetch_sub(std::min(el_req.load(), given));
+    if (el_req.load() > 0 && !el_givable_any()) {
+        // every layer at its floor: what is left cannot be given (el_give drops a request it could give nothing of; this drops the rest of one
+        // it gave part of). Left pending, it held every take-back off while no call ran - the pools stayed short after the RAM came back
+        fprintf(stderr, "llama_moe_stream: elastic RAM: %.0f MiB of a give-back cannot be given (every layer at its floor) - dropped\n",
+                el_req.load()/1048576.0);
+        el_req.store(0);
+    }
     if (el_req.load() == 0) {
         el_ask_peak = 0;
     }
@@ -24980,8 +25025,9 @@ void llama_moe_stream::el_loop() {
                 el_ref_others  = others;
                 el_ref_ram_d   = in_ram != INT64_MIN ? in_ram - others : 0;
                 el_last_obj_us = now;
-                fprintf(stderr, "llama_moe_stream: elastic RAM: the other programs hold %.0f MiB (in RAM or swap) at %.3f s - the pools follow a "
-                        "change of %.0f MiB or more from here\n", others/1048576.0, now/1e6, el_follow/1048576.0);
+                fprintf(stderr, "llama_moe_stream: elastic RAM: the other programs %s hold %.0f MiB (in RAM or swap) at %.3f s - the pools "
+                        "follow a change of %.0f MiB or more from here\n", el_others_scope(el_memtotal).c_str(), others/1048576.0, now/1e6,
+                        el_follow/1048576.0);
             }
             const int64_t raw   = has_others && el_ref_others != INT64_MIN ? others - el_ref_others : 0;
             int64_t       grown = raw > 0 ? std::max<int64_t>(0, raw - lag) : raw;

@@ -7694,6 +7694,101 @@ static void test_reasoning_effort_caps() {
     assert_effort_levels("models/templates/Qwen-Qwen3-0.6B.jinja", {});
 }
 
+// reasoning_effort values a client sends: "off"/"none" mean no thinking (top-level or in
+// chat_template_kwargs), "minimal" maps to the lowest level the template offers, a valid level passes
+// through, and a value the template rejects comes back as std::invalid_argument (HTTP 400 at the route).
+static void test_reasoning_effort_values() {
+    LOG_DBG("%s\n", __func__);
+
+    // a template in the style of the Qwen ones: validates the effort when thinking is on, renders the
+    // effort it was given, and prefills an empty think block when thinking is off
+    const std::string tmpl_src =
+        "{%- if enable_thinking is undefined or enable_thinking is true %}"
+        "{%- if reasoning_effort is defined and reasoning_effort not in ('low', 'high', 'xhigh') %}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '.') }}"
+        "{%- endif %}{%- endif %}"
+        "{%- for message in messages %}{{ '<|' + message.role + '|>' + message.content + '<|end|>' }}{% endfor %}"
+        "{{- 'effort=' ~ reasoning_effort|default('unset') ~ ';' }}"
+        "{%- if add_generation_prompt %}<|assistant|>"
+        "{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% else %}<think>\n{% endif %}"
+        "{%- endif %}";
+
+    auto parse_prompt = [&](const json & body) {
+        server_chat_params opt;
+        opt.tmpls            = common_chat_templates_ptr(common_chat_templates_init(/* model= */ nullptr, tmpl_src));
+        opt.use_jinja        = true;
+        opt.enable_thinking  = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+
+        json b = body;
+        std::vector<raw_buffer> out_files;
+        common_chat_session     out_session;
+        return oaicompat_chat_params_parse(nullptr, b, opt, out_files, out_session).at("prompt").get<std::string>();
+    };
+
+    auto body_with = [](const json & extra) {
+        json body = { {"messages", json::array({ json{{ "role", "user" }, { "content", "hello" }} })} };
+        for (const auto & item : extra.items()) {
+            body[item.key()] = item.value();
+        }
+        return body;
+    };
+
+    const std::string empty_think = "<think>\n\n</think>";
+
+    // "off" / "none" mean no thinking, top-level or in chat_template_kwargs, and are not passed through
+    assert_contains(parse_prompt(body_with({ {"reasoning_effort", "off"} })),                                          empty_think);
+    assert_contains(parse_prompt(body_with({ {"reasoning_effort", "none"} })),                                         empty_think);
+    assert_contains(parse_prompt(body_with({ {"chat_template_kwargs", { {"reasoning_effort", "off"} }} })),          empty_think);
+    assert_contains(parse_prompt(body_with({ {"chat_template_kwargs", { {"reasoning_effort", "none"} }} })),         empty_think);
+
+    // "minimal" is not a level of this template: it maps to the lowest level the template offers
+    assert_contains(parse_prompt(body_with({ {"reasoning_effort", "minimal"} })), "effort=low;");
+
+    // a valid level passes through unchanged, thinking stays on
+    {
+        const std::string prompt = parse_prompt(body_with({ {"reasoning_effort", "high"} }));
+        assert_contains(prompt, "effort=high;");
+        assert_not_contains(prompt, empty_think);
+    }
+
+    // no effort: thinking stays on (the server default)
+    {
+        const std::string prompt = parse_prompt(body_with(json::object()));
+        assert_contains(prompt, "effort=unset;");
+        assert_not_contains(prompt, empty_think);
+    }
+
+    // a value the template rejects is an invalid request, with the template's own message
+    {
+        bool thrown = false;
+        try {
+            parse_prompt(body_with({ {"reasoning_effort", "bogus"} }));
+        } catch (const std::invalid_argument & e) {
+            thrown = true;
+            assert_contains(e.what(), "Unexpected reasoning effort bogus");
+        }
+        assert_equals(true, thrown);
+    }
+
+    // a real template that ignores the effort value: "off" still closes thinking
+    {
+        auto qwen_tmpls = read_templates("models/templates/Qwen3.5-4B.jinja");
+
+        server_chat_params opt;
+        opt.tmpls            = std::move(qwen_tmpls);
+        opt.use_jinja        = true;
+        opt.enable_thinking  = true;
+        opt.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+
+        json body   = body_with({ {"reasoning_effort", "off"} });
+        std::vector<raw_buffer> out_files;
+        common_chat_session     out_session;
+        const std::string prompt = oaicompat_chat_params_parse(nullptr, body, opt, out_files, out_session).at("prompt").get<std::string>();
+        assert_contains(prompt, empty_think);
+    }
+}
+
 static void test_msg_diffs_compute() {
     LOG_DBG("%s\n", __func__);
     {
@@ -7854,6 +7949,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
         test_reasoning_effort_caps();
+        test_reasoning_effort_values();
         test_prompt_parts();
         test_chat_session();
         test_chat_json_depth();

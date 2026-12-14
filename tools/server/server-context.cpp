@@ -7435,6 +7435,7 @@ void server_routes::init_routes() {
             meta->chat_params,
             files,
             session,
+            /* out_file_max_tokens */ nullptr,
             /* allow_media_marker_parts */ true);
         return handle_completions_impl(
             req,

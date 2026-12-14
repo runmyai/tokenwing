@@ -1460,11 +1460,17 @@ static size_t model_bytes_total(const std::string & path) {
 
     size_t total = 0;
     for (int i = 1; i <= count; i++) {
-        llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
-        if (f.size() == 0) {
+        size_t shard_size = 0;
+        try {
+            llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
+            shard_size = f.size();
+        } catch (const std::runtime_error &) {
+            shard_size = 0;   // a shard that is not next to the first file (given by --ple instead)
+        }
+        if (shard_size == 0) {
             return 0;   // a missing shard: the caller falls back to the one file it was given
         }
-        total += f.size();
+        total += shard_size;
     }
 
     return total;

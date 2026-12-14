@@ -380,11 +380,40 @@ static void test(void) {
         assert(p.n_ubatch == 1024);
     }
 
+    // No -c under --moe-stream: the context defaults to 65536 (not the trained length, 0); without
+    // --moe-stream it stays 0, and an explicit -c 0 keeps meaning the trained length
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.n_ctx == 65536);
+        assert(p.n_batch == 2048);
+        assert(p.n_ubatch == 2048);
+
+        common_params p0;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model", "-c", "0"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p0, LLAMA_EXAMPLE_COMMON));
+        assert(p0.n_ctx == 0);
+
+        common_params pn;
+        argv = {"binary_name", "-m", "m.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pn, LLAMA_EXAMPLE_COMMON));
+        assert(pn.n_ctx == 0);
+
+        common_params pb;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model", "-c", "0", "-b", "4096", "-ub", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pb, LLAMA_EXAMPLE_COMMON));
+        assert(pb.n_ctx == 0);
+        assert(pb.n_batch == 4096);
+        assert(pb.n_ubatch == 512);
+    }
+
     // Server auto-defaults under --moe-stream model (and explicit overrides)
     {
         common_params p;
         argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.n_ctx == 65536);
         assert(p.n_parallel == 1);
         assert(p.cache_ram_mib == 0);
         assert(p.cache_idle_slots == false);

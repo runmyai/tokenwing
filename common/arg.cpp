@@ -1054,6 +1054,15 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
         }
 
+        // No context size given (no -c/--ctx-size, no LLAMA_ARG_CTX_SIZE): with streaming the context defaults to
+        // 65536 tokens instead of the model's trained length (n_ctx 0), which a model trained for e.g. a million
+        // tokens would size a KV cache no PC can hold. An explicit -c 0 keeps meaning the trained length, and
+        // --kv-unified-per-slot keeps its own auto-sizing in the server. Without --moe-stream nothing changes.
+        if (!has("-c") && params.n_ctx == 0 && params.kv_unified_per_slot == 0) {
+            params.n_ctx = 65536;
+            LOG_INF("no context size given: using 65536 tokens; -c 0 = the model's full length\n");
+        }
+
         if (g_prefill) {
             if (!has("-b") && params.n_ctx >= 262144) {
                 params.n_batch = 1024;
@@ -2124,7 +2133,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-c", "--ctx-size"}, "N",
-        string_format("size of the prompt context (default: %d, 0 = loaded from model)", params.n_ctx),
+        string_format("size of the prompt context (default: %d, 0 = loaded from model; with --moe-stream and no -c given, 65536)", params.n_ctx),
         [](common_params & params, int value) {
             params.n_ctx = value;
             if (value == 0) {

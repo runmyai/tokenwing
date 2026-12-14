@@ -2451,7 +2451,10 @@ void llm_graph_context::moe_guess_finish_in(const llama_model & model, int il, g
         g.rec.base = g.pred_base;
         const int d_max = std::max(4, (int) mstream->lookahead);
         for (int d = 1; d <= d_max && d <= llm_graph_rec_leads::MAX_D; d++) {
-            if (il + d < (int) model.layers.size() && (uint32_t) (il + d) >= hparams.n_layer_dense_lead) {
+            // a layer in bounds whose router was not loaded (e.g. a file's MTP layer) is never a guess target:
+            // its tensors are null, and building its guess input would dereference them
+            if (il + d < (int) model.layers.size() && (uint32_t) (il + d) >= hparams.n_layer_dense_lead &&
+                    model.layers[il + d].ffn_gate_inp != nullptr) {
                 g.rec.gate   [d] = model.layers[il + d].ffn_gate_inp;
                 g.rec.norm   [d] = model.layers[il + d].ffn_norm;
                 g.rec.probs_b[d] = model.layers[il + d].ffn_exp_probs_b;
@@ -2496,7 +2499,9 @@ void llm_graph_context::moe_ws_layer(const llama_model & model, int il, ggml_ten
     }
     llm_graph_rec_leads ws_leads;
     for (int d = 1; d <= (int) mstream->lookahead && d <= llm_graph_rec_leads::MAX_D; d++) {
-        if (il + d < (int) model.layers.size() && (uint32_t) (il + d) >= hparams.n_layer_dense_lead) {
+        // as in moe_guess_finish_in: skip a target whose router was not loaded
+        if (il + d < (int) model.layers.size() && (uint32_t) (il + d) >= hparams.n_layer_dense_lead &&
+                model.layers[il + d].ffn_gate_inp != nullptr) {
             ws_leads.gate   [d] = model.layers[il + d].ffn_gate_inp;
             ws_leads.norm   [d] = model.layers[il + d].ffn_norm;
             ws_leads.probs_b[d] = model.layers[il + d].ffn_exp_probs_b;

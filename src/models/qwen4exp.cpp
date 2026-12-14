@@ -1852,7 +1852,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         if (defer) {   // the strided tail copied as it is (one copy instead of a contiguous copy and a copy), expanded later
             defer->push_back(ggml_cpy(ctx0, tail, dst));
         } else {
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst));
         }
     }
 

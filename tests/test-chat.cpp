@@ -2598,7 +2598,6 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     {
         // Qwen4: Qwen3-Coder tool calls, compact "<think>...</think>" with no separators
         auto tst = peg_tester("models/templates/Qwen4-35B-A3B.jinja", detailed_debug);
-        tst.specials(qwen3_coder_specials);
 
         tst.test("I'm\nthinking</think>Hello, world!\nWhat's up?")
             .reasoning_format(COMMON_REASONING_FORMAT_AUTO)

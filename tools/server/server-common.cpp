@@ -1575,7 +1575,11 @@ json oaicompat_chat_params_parse(
         } else if (!reasoning_effort.empty()) {
             if (reasoning_effort == "minimal" && !levels.empty() &&
                     std::find(levels.begin(), levels.end(), std::string("minimal")) == levels.end()) {
-                reasoning_effort = levels.front();
+                // the lowest level that still thinks ("none" can be listed first and would turn thinking off)
+                const auto lowest = std::find_if(levels.begin(), levels.end(), [](const std::string & l) { return l != "none"; });
+                if (lowest != levels.end()) {
+                    reasoning_effort = *lowest;
+                }
             }
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {

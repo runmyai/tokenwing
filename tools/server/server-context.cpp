@@ -34,6 +34,7 @@ static void srv_tt(const char * tag, long long arg = 0) {
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cinttypes>
@@ -1766,6 +1767,19 @@ private:
         llama_moe_stream_stats base{};
         moe_layers_t           base_layers;
     };
+    // Stop during a long prompt: the abort callback on ctx_tgt (installed at load) runs on the decode thread -
+    // between a layer-major call's layer groups and between ubatches, where the engine checks it - and ends the
+    // call when the task being decoded has a pending cancel, instead of after the whole prompt. Lock-free: the
+    // main loop stores the decoding task's id here around its decode and clears it (and the queue's cancel id)
+    // after; the queue records the cancel id from whichever thread posts the CANCEL task.
+    std::atomic<int> decoding_id {-1};
+
+    static bool decode_abort_cb(void * data) {
+        auto * impl = (server_context_impl *) data;
+        const int cur = impl->decoding_id.load(std::memory_order_acquire);
+        return cur >= 0 && impl->queue_tasks.cancel_id_get() == cur;
+    }
+
     std::mutex                 moe_stats_mtx;   // guards ctx_tgt's lifetime for the route, moe_reqs, moe_last
     std::vector<moe_stats_req> moe_reqs;        // per slot
     int64_t                    moe_req_seq = 0;
@@ -2258,6 +2272,9 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        // a Stop during a long prompt ends its decode at the next layer group / ubatch (decode_abort_cb)
+        llama_set_abort_callback(ctx_tgt, decode_abort_cb, this);
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -4219,6 +4236,7 @@ private:
                             break;
                         }
                     }
+                    queue_tasks.clear_cancel(task.id_target);
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
                 {
@@ -5842,6 +5860,17 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // the task this sub-batch decodes (a child slot's parent): the abort callback ends the call between
+        // layer groups / ubatches when a cancel for it is pending (see decoding_id)
+        int decode_task_id = -1;
+        for (int i = off; i < off + (int) batch.view.size() && decode_task_id < 0; ++i) {
+            const server_slot & slot = slots[(size_t) batch.tokens[(size_t) i].id_slot];
+            if (slot.task) {
+                decode_task_id = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+            }
+        }
+        decoding_id.store(decode_task_id, std::memory_order_release);
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5854,6 +5883,59 @@ private:
                 SRV_TT("S sync_e", 0);
             }
         });
+
+        const bool cancel_pending = decode_task_id >= 0 && queue_tasks.cancel_id_get() == decode_task_id;
+        decoding_id.store(-1, std::memory_order_release);
+        if (decode_task_id >= 0) {
+            queue_tasks.clear_cancel(decode_task_id);
+        }
+
+        if ((ret == 2 || ret == -3) && cancel_pending) {
+            // a Stop ended this call between layer groups / ubatches (2), or inside a graph on a backend that
+            // checks the callback itself, where the engine's layer-major abort could not cut a sequence in the
+            // middle and cleared it whole (-3 instead of 2): the engine took the call's (layer-major) or this
+            // ubatch's positions out of the memory, so drop this sub-batch's tokens from every slot that had
+            // them in it (and any checkpoint past them); on the -3 path the memory may be cleared whole, so the
+            // slot's prompt goes with it. The cancelled slot is released as a cancel - no error, as for a cancel
+            // processed between batches; the other slots in the batch refill their tokens (their earlier batches
+            // are still in the memory, unless cleared whole). Nothing of this sub-batch is sampled.
+            for (auto & slot : slots) {
+                if (!slot.is_processing() || !slot.task) {
+                    continue;
+                }
+                size_t n_batch_slot = 0;
+                for (int i = off; i < off + (int) batch.view.size(); ++i) {
+                    n_batch_slot += batch.tokens[(size_t) i].id_slot == slot.id ? 1 : 0;
+                }
+                if (n_batch_slot == 0) {
+                    continue;
+                }
+                if (ret == -3) {
+                    slot.prompt_clear();
+                } else {
+                    const int n_keep = std::max(0, slot.prompt.n_tokens() - (int) n_batch_slot);
+                    slot.prompt.tokens.keep_first((size_t) n_keep);
+                    while (!slot.prompt.checkpoints.empty() &&
+                           slot.prompt.checkpoints.back().n_tokens > n_keep) {
+                        slot.prompt.checkpoints.pop_back();
+                    }
+                }
+                const int id_task = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+                if (id_task == decode_task_id) {
+                    SLT_INF(slot, "%s", "stopped by a cancel during its prompt (the decode ended between layer groups / ubatches)\n");
+                    slot.release();
+                } else {
+                    if (ret == -3) {
+                        slot.state   = SLOT_STATE_STARTED;
+                    } else if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                        slot.state   = SLOT_STATE_PROCESSING_PROMPT;
+                    }
+                    slot.i_batch = -1;
+                    slot.spec_i_batch.clear();
+                }
+            }
+            throw server_reprocess();
+        }
 
         if (ret == 3) {   // the engine could not keep the call's context - its prompt is processed again from the start
             for (auto & slot : slots) {

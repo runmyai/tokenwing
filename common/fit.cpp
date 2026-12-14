@@ -1,5 +1,6 @@
 #include "fit.h"
 
+#include "common.h"
 #include "json.h"
 #include "log.h"
 

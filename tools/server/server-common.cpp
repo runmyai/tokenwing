@@ -9,6 +9,7 @@
 
 #include "server-common.h"
 
+#include <algorithm>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -1460,23 +1461,51 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
-    if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+    // The effort the request asks for, top-level or in chat_template_kwargs (the top-level field wins, as
+    // before): "off" and "none" mean no thinking. Pass that as enable_thinking=false and do not pass the
+    // value to the template - templates that know an "off" level raise on enable_thinking=true with it, and
+    // the rest do not know these values at all. "minimal" is the lowest level a template may offer: pass it
+    // to templates that list it, otherwise map it to the lowest level they offer (a template that does not
+    // use the effort at all is left alone). Any other value passes through unchanged.
+    {
+        std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+
+        if (reasoning_effort.empty() && inputs.chat_template_kwargs.contains("reasoning_effort")) {
+            const auto kwarg = json::parse_no_throw(inputs.chat_template_kwargs.at("reasoning_effort"));
+            if (!kwarg.is_discarded() && kwarg.is_string()) {
+                reasoning_effort = kwarg.get<std::string>();
+            }
+        }
+
+        if (reasoning_effort == "off" || reasoning_effort == "none") {
             inputs.enable_thinking = false;
             inputs.chat_template_kwargs.erase("reasoning_effort");
         } else if (!reasoning_effort.empty()) {
+            if (reasoning_effort == "minimal") {
+                const auto levels = caps.at("reasoning_effort_levels");
+                if (levels.is_array() && !levels.empty() &&
+                    std::find(levels.begin(), levels.end(), json("minimal")) == levels.end()) {
+                    reasoning_effort = levels.front().get<std::string>();
+                }
+            }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
 
     inputs.force_pure_content = opt.force_pure_content;
 
-    // Apply chat template to the list of messages
+    // Apply chat template to the list of messages. A template that rejects this request (an unknown
+    // reasoning_effort, a bad kwarg, ...) is a client error, not a server one: surface its message as
+    // std::invalid_argument, which the routes answer with HTTP 400.
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    try {
+        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (const std::exception & e) {
+        throw std::invalid_argument(e.what());
+    }
 
     llama_params["prompt"] = out_session.prompt().str();
 

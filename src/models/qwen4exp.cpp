@@ -741,10 +741,11 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             cb(cur, "ffn_out", il);
 
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+            res_hc = build_cvec(res_hc, il);
 
             moe_ws_layer(model, il, res_hc, g.pred_base, ffn_in_n, ws, base ? guess_in : nullptr);   // a word-start source's guesses
 
-            // "l_last" is the layer output name that build_cvec and imatrix look for
+            // "l_last" is the layer output name that imatrix looks for
             cb(res_hc, "l_last", il);
         }
     }

@@ -3364,6 +3364,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // window. A failed call that started later has already written its first ubatches over the window cells from before the call, and
     // seq_rm cannot bring them back: the retry would run with up to n_swa tokens missing their window - wrong text, silently. There
     // the error goes back as before, and the caller processes the prompt again)
+    // The caller's abort callback (a server's pending cancel, or a test's flag), checked host-side between a
+    // layer-major call's layer groups and between the ubatches of a multi-ubatch call: on a backend that never
+    // checks it inside a graph (CUDA) a long call still stops at the next group / ubatch instead of at its end.
+    // The checks below take the same unwinding as a graph that returned GGML_STATUS_ABORTED at that point.
+    const auto abort_requested = [&]() {
+        return abort_callback != nullptr && abort_callback(abort_callback_data);
+    };
     const auto lm_retry = [&](bool cut, ggml_status st, const char * what, int & r) -> bool {
         if (lend_again) {   // (a full card - the caller processes the prompt again, the lend doubled)
             lend_again    = false;
@@ -3637,6 +3644,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ms->lm_pp_layers.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);
         }
         for (int il0 = 0; il0 < lm_last0; il0 += lm_g) {
+            if (il0 > 0 && abort_requested()) {
+                const bool cut = lm_remove_call();
+                int r = 0;
+                if (lm_retry(cut, GGML_STATUS_ABORTED, "the call was aborted before this layer group", r)) {
+                    return r;
+                }
+                if (lm_reprocess) { lm_reprocess = false; return 3; }   // (the caller processes the prompt again)
+                return cut ? 2 : -3;
+            }
             if (auto * ms = ctx_moe_stream()) {
                 ms->lm_layer_begin(il0);
             }
@@ -3797,6 +3813,40 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     }
     do {
         const auto & ubatch = mctx->get_ubatch();
+
+        // Aborted between ubatches (or before the last layer group of a layer-major call, whose earlier ubatches
+        // have not run it yet): the same unwinding as the aborted graph below, at this ubatch's positions
+        if ((n_tokens_prev > 0 || (lm_on && lm_last0 > 0)) && abort_requested()) {
+            if (lm_on && lm_last0 > 0) {
+                const bool cut = lm_remove_call();
+                int r = 0;
+                if (lm_retry(cut, GGML_STATUS_ABORTED, "the call was aborted before this ubatch", r)) {
+                    return r;
+                }
+                if (lm_reprocess) { lm_reprocess = false; return 3; }   // (the caller processes the prompt again)
+                return cut ? 2 : -3;
+            }
+            llama_pos pos_min[LLAMA_MAX_SEQ];
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                pos_min[s] = std::numeric_limits<llama_pos>::max();
+            }
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const auto & seq_id = ubatch.seq_id[i][0];
+                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            }
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                    continue;
+                }
+                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                memory->seq_rm(s, pos_min[s], -1);
+            }
+            if (lend_again) {   // (a full card - the caller processes the prompt again, the lend doubled)
+                lend_again = false;
+                return 3;
+            }
+            return 2;
+        }
 
         // The last layer group takes the hidden state of the groups before it (step 2a: its rows of lm_hid)
         const llama_ubatch * ub_run = &ubatch;

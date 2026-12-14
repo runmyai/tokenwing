@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -30,6 +31,10 @@ private:
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
+    // the task id the last posted CANCEL targets (-1 = none), recorded in post() from any thread; read lock-free
+    // by the context's abort callback on the decode thread, cleared by the main loop after its decode
+    std::atomic<int> cancel_id_target {-1};
+
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
@@ -48,6 +53,22 @@ private:
 
 public:
     ~server_queue() { worker_stop(); }
+
+    void note_cancel(int id_target) {
+        cancel_id_target.store(id_target, std::memory_order_release);
+    }
+
+    int cancel_id_get() const {
+        return cancel_id_target.load(std::memory_order_acquire);
+    }
+
+    // clear the recorded cancel only if it is still this id (a newer cancel may have replaced it)
+    void clear_cancel(int id_target) {
+        int cur = cancel_id_target.load(std::memory_order_acquire);
+        while (cur == id_target &&
+               !cancel_id_target.compare_exchange_weak(cur, -1, std::memory_order_acq_rel)) {
+        }
+    }
 
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);

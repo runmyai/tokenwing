@@ -136,16 +136,19 @@ std::string gen_tool_call_id() {
     return random_string();
 }
 
-const char * get_media_marker() {
+std::string get_media_marker(bool use_global) {
+    if (!use_global) {
+        return std::string("<__media_") + random_string() + "__>";
+    }
     static const std::string marker = []() {
         // allow user to pin a reproducible marker via env var
         const char * env = getenv("LLAMA_MEDIA_MARKER");
         if (env && env[0] != '\0') {
             return std::string(env);
         }
-        return std::string("<__media_") + random_string() + "__>";
+        return get_media_marker(false);
     }();
-    return marker.c_str();
+    return marker;
 }
 
 //
@@ -963,16 +966,14 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(
+static void load_mtmd_bitmaps(
         mtmd_context * mctx,
-        const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder,
+        mtmd::bitmaps & bitmaps,
+        std::vector<mtmd_helper::video_ptr> & videos,
         const std::vector<int32_t> & file_max_tokens) {
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
     for (size_t i = 0; i < files.size(); i++) {
         const auto & file = files[i];
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
@@ -992,6 +993,91 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
+}
+
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    const common_chat_prompt & prompt = session.prompt();
+    const std::string & marker = session.media_marker();
+
+    // text segments are joined, so text tokenization is the same as with a single string
+    struct segment {
+        bool        is_media;
+        std::string text;
+    };
+    std::vector<segment> segs;
+    auto add_text = [&](const std::string & text) {
+        if (!segs.empty() && !segs.back().is_media) {
+            segs.back().text += text;
+        } else {
+            segs.push_back({ false, text });
+        }
+    };
+    for (const auto & part : prompt.parts) {
+        if (!part.is_media()) {
+            add_text(part.text);
+            continue;
+        }
+        size_t start = 0;
+        size_t pos;
+        while ((pos = part.text.find(marker, start)) != std::string::npos) {
+            if (pos > start) {
+                add_text(part.text.substr(start, pos - start));
+            }
+            segs.push_back({ true, "" });
+            start = pos + marker.size();
+        }
+        if (start < part.text.size()) {
+            add_text(part.text.substr(start));
+        }
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::runtime_error(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, {});
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder,
+        const std::vector<int32_t> & file_max_tokens) {
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, file_max_tokens);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1122,7 +1208,7 @@ json oaicompat_completion_params_parse(const json & body) {
 // - file:// for local files (only allowed if media_path is set)
 // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
 // - raw base64 encoded data
-static void handle_media(
+void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
         const std::string & media_path) {
@@ -1227,10 +1313,16 @@ static void oaicompat_content_load_media(
         json & content,
         const server_chat_params & opt,
         std::vector<raw_buffer> & out_files,
+        const std::string & marker,
+        bool allow_media_marker_parts = false,
         std::vector<int32_t> * out_file_max_tokens = nullptr) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
-        if (type == "image_url") {
+        if (type == "media_marker" && allow_media_marker_parts) {
+            // the caller already put the file in out_files
+            p["text"] = marker;
+
+        } else if (type == "image_url") {
             if (!opt.allow_image) {
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
@@ -1244,7 +1336,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1262,7 +1354,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1280,7 +1372,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
 
@@ -1297,7 +1389,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 
     std::vector<raw_buffer> files;
     std::vector<int32_t> file_max_tokens;
-    oaicompat_content_load_media(content, opt, files, &file_max_tokens);
+    oaicompat_content_load_media(content, opt, files, get_media_marker(), false, &file_max_tokens);
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1317,7 +1409,8 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    std::vector<int32_t> * out_file_max_tokens)
+    std::vector<int32_t> * out_file_max_tokens,
+    bool allow_media_marker_parts)
 {
     json llama_params;
 
@@ -1377,6 +1470,8 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    // new marker for each request, so the user cannot type it in the message text
+    const std::string media_marker = get_media_marker(false);
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1399,7 +1494,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, out_file_max_tokens);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, out_file_max_tokens);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1507,6 +1602,7 @@ json oaicompat_chat_params_parse(
     // std::invalid_argument, which the routes answer with HTTP 400.
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
+    session_params.media_marker = media_marker;
     try {
         out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
     } catch (const std::invalid_argument &) {

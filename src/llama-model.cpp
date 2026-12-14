@@ -3589,6 +3589,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->moe_stream->verify_pools();
         pimpl->moe_stream->print_repack_state();
     }
+    if (per_layer_tok_embd_s) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+
 
     return true;
 }

@@ -1372,6 +1372,25 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    // With streaming and the fast-prefill group, an explicit -c 0 (the trained length) read as 0 at argument time,
+    // so the batch rule there took the small-context branch. Now that the model is loaded, its trained length is
+    // known: re-apply the rule to -b/-ub the user did not set (cli_explicit still holds what was given on the
+    // command line or in the environment). The load's VRAM fit already used the argument-time -ub (the larger,
+    // safer side when this rule shrinks it); only the context created below sees the corrected sizes.
+    if (!params.moe_stream.empty() && params.moe_stream_fast_prefill != 0 && params.n_ctx == 0 &&
+        (int32_t) llama_model_n_ctx_train(model) >= 262144) {
+        if (params.cli_explicit.count("-b") == 0) {
+            params.n_batch = 1024;
+            cparams.n_batch = 1024;
+        }
+        if (params.cli_explicit.count("-ub") == 0) {
+            params.n_ubatch = std::min<int32_t>(1024, params.n_batch);
+            cparams.n_ubatch = params.n_ubatch;
+        }
+        COM_INF("%s: the trained context length (%u tokens) re-applies the fast-prefill batch rule: n_batch %d, n_ubatch %d\n",
+                __func__, llama_model_n_ctx_train(model), params.n_batch, params.n_ubatch);
+    }
+
     if (model_only) {
         return;
     }

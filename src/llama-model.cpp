@@ -1609,6 +1609,16 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
     return t;
 }
 
+// The hybrid architectures whose main-context memory llama_model::create_memory builds with il < n_layer() filters
+// (attention and recurrent, and the indexer for qwen4exp): their MTP/nextn block gets no cache in the main context -
+// its cache belongs to the draft context, built only when MTP is loaded - so the streaming memory plan must not count
+// it either. Mirrors create_memory's hybrid filter list; keep the two in step. Other hybrid architectures (Nemotron-H)
+// have il-free filters that may really hold an MTP layer, so they are not here.
+static bool llama_moe_stream_hybrid_trunk_only(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
+           arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 || arch == LLM_ARCH_BAILINGMOE3;
+}
+
 // One layer's KV cache rows or recurrent state for the context the model is loaded for (llama_model_params' moe_stream_ctx*), at
 // the sizes llama_kv_cache, llama_kv_cache_iswa and llama_memory_recurrent allocate for the plain, SWA and hybrid layouts; the
 // whole-layer VRAM check charges it to the layer's device. A sparse-attention indexer's own cache (qwen4exp) is counted with its layer;
@@ -1622,6 +1632,10 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const uint32_t n_ctx_seq = unified ? n_ctx : GGML_PAD(n_ctx/n_seq, 256);
     const uint32_t n_stream  = unified ? 1 : n_seq;
     const bool     hybrid    = llm_arch_is_hybrid(arch);
+    if (!p.load_mtp && hybrid && llama_moe_stream_hybrid_trunk_only(arch) &&
+        hp.n_layer_nextn > 0 && hp.n_layer() > 0 && hp.router_layer < 0 && il >= hp.n_layer()) {
+        return 0;   // the MTP block has no cache in the main context (llama_model::create_memory's filters above)
+    }
     if (llm_arch_is_recurrent(arch) || (hybrid && hp.is_recr(il))) {
         // the recurrent memory keeps its states in F32, max(1, n_seq) x (1 + the rollback rows) rows per layer
         const uint32_t rs_seq = llm_arch_supports_rs_rollback(arch) ? p.moe_stream_ctx_rs_seq : 0;

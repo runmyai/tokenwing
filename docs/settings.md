@@ -35,7 +35,7 @@ Each individual knob below remains available via CLI as an internal override (`-
 
 | Flag | What it does |
 |---|---|
-| `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model) (env: LLAMA_ARG_CTX_SIZE) |
+| `-c, --ctx-size N` | size of the prompt context (default: 0, 0 = loaded from model; with `--moe-stream` and no `-c` given, 65536 tokens are used instead, and an explicit `-c 0` makes the fast-prefill batch rule re-read the trained length once the model is loaded) (env: LLAMA_ARG_CTX_SIZE) |
 | `-n, --predict, --n-predict N` | number of tokens to predict (default: -1, -1 = infinity) (env: LLAMA_ARG_N_PREDICT) |
 | `--swa-full` | use full-size SWA cache (default: false) [(more info)](https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055) (env: LLAMA_ARG_SWA_FULL) |
 | `-fa, --flash-attn [on\|off\|auto]` | set Flash Attention use ('on', 'off', or 'auto', default: 'auto') (env: LLAMA_ARG_FLASH_ATTN) |

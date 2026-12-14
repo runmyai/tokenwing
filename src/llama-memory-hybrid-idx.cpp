@@ -375,6 +375,7 @@ struct llama_memory_hybrid_idx_context::kpool_snap {
     std::vector<uint32_t> is_new;
     uint32_t generation  = 0;
     uint32_t st_pool_real = 0;
+    uint32_t st_pool_ub   = 0;
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1;
 };
@@ -616,6 +617,7 @@ bool llama_memory_hybrid_idx_context::apply() {
                 snap.is_new       = kpool_st->is_new;
                 snap.generation   = kpool_st->generation;
                 snap.st_pool_real = kpool_st->n_pool_real;
+                snap.st_pool_ub   = kpool_st->n_pool_ub;
                 snap.n_new        = kpool_st->n_new;
                 snap.n_new_g      = kpool_st->n_new_g;
                 for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -717,6 +719,7 @@ bool llama_memory_hybrid_idx_context::reapply() {
             kpool_st->is_new      = snap.is_new;
             kpool_st->generation  = snap.generation;
             kpool_st->n_pool_real = snap.st_pool_real;
+            kpool_st->n_pool_ub   = snap.st_pool_ub;
             kpool_st->n_new       = snap.n_new;
             kpool_st->n_new_g     = snap.n_new_g;
         }

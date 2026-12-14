@@ -323,7 +323,7 @@ These are read once at start-up. The ones under "Test only" exist for tests: mos
 | `GGML_CUDA_DISABLE_GRAPHS` | When set to any value, turns CUDA graphs off. |
 | `GGML_CUDA_ENABLE_UNIFIED_MEMORY` | When set to a non-zero number, the CUDA backend allocates device buffers with cudaMallocManaged and reports memory like a unified-memory system. |
 | `GGML_CUDA_FUSE_AMAX` | When set to a non-zero number, the chain of ops that scales the down projection's input (ABS to DIV) runs as one CUDA kernel. |
-| `GGML_CUDA_FUSE_NORM_QUANT` | When set to a non-zero number, a one-row RMS_NORM plus MUL that feeds a matvec also writes the q8_1 copy of its output for that matvec. |
+| `GGML_CUDA_FUSE_NORM_QUANT` | Removed. A fused RMS_NORM plus MUL now writes the q8_1 rows of its output as convert scratch (registered in graph_optimize, on by default; `GGML_CUDA_CONVERT_SCRATCH=0` turns it off) and the matvecs that read it use those rows instead of quantizing their input again, which covers the cases this switch covered. Setting it does nothing. |
 | `GGML_CUDA_GRAPH_CHUNK_SIZE` | Sets how many ggml nodes go into one CUDA graph chunk (default 512; 0 captures the whole ggml graph as one CUDA graph). |
 | `GGML_CUDA_GRAPH_OPT` | When set to 1, the CUDA backend reorders graph nodes so that independent branches between a fork and a join run concurrently on separate streams. |
 | `GGML_CUDA_HC_FUSED` | Process-wide override for `--moe-stream-hc-fused` (1 = on, 0 = off), also in tools without `--moe-stream` flags such as `llama-bench`. |

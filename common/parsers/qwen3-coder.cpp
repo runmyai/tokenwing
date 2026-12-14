@@ -120,7 +120,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
             // The model may write an empty string with a single "\n"
             auto arg_lead   = p.gbnf(p.peek(p.literal("\n</parameter>\n")) | p.literal("\n") | p.eps(), "");
             auto arg_string = p.rule("xml-arg-string",
-                arg_lead + p.through(p.tool_arg_string_value(p.until("\n</parameter>\n")), arg_close));
+                arg_lead + p.ac(p.tool_arg_string_value(p.until("\n</parameter>\n")) + arg_close, "\n</parameter>\n"));
 
             auto tool_choice = p.choice();
             common_chat_foreach_tool(inputs.tools, inputs.tool_choice, [&](size_t tool_index, const json & tool) {

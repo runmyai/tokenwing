@@ -207,23 +207,6 @@ string string::strip(bool left, bool right, std::optional<const std::string_view
             }
         }
     }
-    std::vector<string_part> new_parts;
-    size_t offset = 0;
-    for (const auto & part : parts) {
-        const size_t part_start = offset;
-        const size_t part_end = offset + part.val.size();
-        offset = part_end;
-
-        const size_t keep_start = std::max(part_start, start);
-        const size_t keep_end = std::min(part_end, end);
-        if (keep_start < keep_end) {
-            new_parts.push_back({
-                part.mark,
-                part.val.substr(keep_start - part_start, keep_end - keep_start)
-            });
-        }
-    }
-    parts = std::move(new_parts);
     return *this;
 }
 

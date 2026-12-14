@@ -2060,6 +2060,27 @@ int ggml_cuda_try_fuse(
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        // a grouped norm the model's builder tagged (a hyper-connection mix's): its rows feed one quantized matvec through a
+        // reshape, which the convert scratch cannot describe (it keeps the producer's row shape), so the norm also writes
+        // that matvec's q8_1 copy into the shared entry (the float output as before: every other reader keeps it). When a
+        // convert scratch is registered for this MUL the fused norm writes it instead and the matvec reads it there.
+        if ((node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_MASK) == GGML_FUSE_TAG_MAGIC &&
+                (node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_Q8_1) && cuda_ctx->q8_1_share.active &&
+                cuda_ctx->curr_stream_no == 0 && ggml_cuda_convert_scratch(cgraph->nodes[i + 1]) == nullptr) {
+            ggml_tensor * out = cgraph->nodes[i + 1];
+            const ggml_tensor * mm_src1 = nullptr;
+            for (int j = i + 2; j < cgraph->n_nodes && j < i + 18 && mm_src1 == nullptr; j++) {
+                const ggml_tensor * t = cgraph->nodes[j];
+                if (t->op == GGML_OP_MUL_MAT && t->src[1] != nullptr && ggml_is_quantized(t->src[0]->type) &&
+                        (t->src[1] == out || t->src[1]->view_src == out)) {
+                    mm_src1 = t->src[1];
+                }
+            }
+            if (mm_src1 != nullptr && ggml_cuda_norm_rows_q8_shape_ok(node, out, mm_src1)) {
+                ggml_cuda_op_rms_norm_mul_rows_q8_1(*cuda_ctx, node, out, mm_src1);
+                return 1;
+            }
+        }
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }

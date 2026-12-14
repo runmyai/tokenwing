@@ -1462,11 +1462,11 @@ json oaicompat_chat_params_parse(
     }
 
     // The effort the request asks for, top-level or in chat_template_kwargs (the top-level field wins, as
-    // before): "off" and "none" mean no thinking. Pass that as enable_thinking=false and do not pass the
-    // value to the template - templates that know an "off" level raise on enable_thinking=true with it, and
-    // the rest do not know these values at all. "minimal" is the lowest level a template may offer: pass it
-    // to templates that list it, otherwise map it to the lowest level they offer (a template that does not
-    // use the effort at all is left alone). Any other value passes through unchanged.
+    // before): "off" and "none" mean no thinking (enable_thinking=false); "none" is also passed to the
+    // template when it lists that level, and "off" reaches it under that same name. "minimal" is the
+    // lowest level a template may offer: pass it to templates that list it, otherwise map it to the lowest
+    // level they offer (a template that does not use the effort at all is left alone). Any other value
+    // passes through unchanged unless the template raises on it, which the probe recorded as rejected.
     {
         std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
 
@@ -1477,20 +1477,23 @@ json oaicompat_chat_params_parse(
             }
         }
 
+        const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
         if (reasoning_effort == "off" || reasoning_effort == "none") {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            // Some templates use reasoning_effort = none and some throw an exception on it, so check
+            // the model's list of effort levels first
+            if (std::find(levels.begin(), levels.end(), std::string("none")) != levels.end()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json("none").dump();
+            } else {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
         } else if (!reasoning_effort.empty()) {
-            if (reasoning_effort == "minimal") {
-                const auto levels = caps.at("reasoning_effort_levels");
-                if (levels.is_array() && !levels.empty() &&
-                    std::find(levels.begin(), levels.end(), json("minimal")) == levels.end()) {
-                    reasoning_effort = levels.front().get<std::string>();
-                }
+            if (reasoning_effort == "minimal" && !levels.empty() &&
+                    std::find(levels.begin(), levels.end(), std::string("minimal")) == levels.end()) {
+                reasoning_effort = levels.front();
             }
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
-                const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
                 throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();

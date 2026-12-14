@@ -5,6 +5,9 @@
 #include <hipblas/hipblas.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_bf16.h>
+#include <cstdint>
+
+typedef uint64_t ggml_cuda_thread_mask_t;
 
 #ifdef GGML_USE_NCCL
 #include <rccl/rccl.h>

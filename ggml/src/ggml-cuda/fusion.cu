@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
+#include <unordered_map>
 
 static inline bool ggml_cuda_is_ext_type(ggml_type type) {
     return type >= GGML_TYPE_EXT0 && type <= GGML_TYPE_EXT5;
@@ -2059,40 +2060,6 @@ int ggml_cuda_try_fuse(
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        // a grouped norm the model's builder tagged (a hyper-connection mix's): its rows feed one quantized matvec through a
-        // reshape - the norm also writes that matvec's q8_1 copy (the float output as before: every other reader keeps it)
-        if ((node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_MASK) == GGML_FUSE_TAG_MAGIC &&
-                (node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_Q8_1) && cuda_ctx->q8_1_share.active &&
-                cuda_ctx->curr_stream_no == 0) {
-            const ggml_tensor * out     = cgraph->nodes[i + 1];
-            const ggml_tensor * mm_src1 = nullptr;
-            for (int j = i + 2; j < cgraph->n_nodes && j < i + 18 && mm_src1 == nullptr; j++) {
-                const ggml_tensor * t = cgraph->nodes[j];
-                if (t->op == GGML_OP_MUL_MAT && t->src[1] != nullptr && ggml_is_quantized(t->src[0]->type) &&
-                        (t->src[1] == out || t->src[1]->view_src == out)) {
-                    mm_src1 = t->src[1];
-                }
-            }
-            if (mm_src1 != nullptr && ggml_cuda_norm_rows_q8_shape_ok(node, out, mm_src1)) {
-                ggml_cuda_op_rms_norm_mul_rows_q8_1(*cuda_ctx, node, cgraph->nodes[i + 1], mm_src1);
-                return 1;
-            }
-        }
-        // GGML_CUDA_FUSE_NORM_QUANT=1: one row feeding a quantized matvec soon after - the norm writes its q8_1 copy
-        // too (the float output as before: every other reader keeps it)
-        if (ggml_cuda_fuse_norm_q8_on() && cuda_ctx->q8_1_share.active && cuda_ctx->curr_stream_no == 0 &&
-                ggml_cuda_norm_q8_shape_ok(node, cgraph->nodes[i + 1])) {
-            const ggml_tensor * out = cgraph->nodes[i + 1];
-            bool feeds = false;
-            for (int j = i + 2; j < cgraph->n_nodes && j < i + 18 && !feeds; j++) {
-                const ggml_tensor * t = cgraph->nodes[j];
-                feeds = t->op == GGML_OP_MUL_MAT && t->src[1] == out && ggml_is_quantized(t->src[0]->type) && !ggml_cuda_is_ext_type(t->src[0]->type);
-            }
-            if (feeds) {
-                ggml_cuda_op_rms_norm_mul_q8_1(*cuda_ctx, node, cgraph->nodes[i + 1]);
-                return 1;
-            }
-        }
         ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
@@ -2306,5 +2273,124 @@ auto add_alloc_deps = [&](size_t start, size_t last_node) {
                 }
             }
         }
+    }
+}
+
+// [TAG_CONVERT_SCRATCH]
+// the producer of src1: src1 itself or the source of a view/reshape of all of it
+static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
+    if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
+        return src1->view_src;
+    }
+    return src1;
+}
+
+const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+        return nullptr;
+    }
+
+    // written in the current graph_compute call, for all rows of src1
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+        return nullptr;
+    }
+
+    return scratch->data;
+}
+
+// A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
+// Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
+static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
+    constexpr int horizon = 8;
+
+    const ggml_tensor * chain[horizon + 1] = { cgraph->nodes[j] };
+    int n_chain = 1;
+    int end     = j;
+
+    for (int k = j + 1; k < cgraph->n_nodes && k <= j + horizon; ++k) {
+        const ggml_tensor * node = cgraph->nodes[k];
+        bool depends = false;
+        for (int s = 0; s < GGML_MAX_SRC && !depends; ++s) {
+            for (int c = 0; c < n_chain && !depends; ++c) {
+                depends = node->src[s] != nullptr && (node->src[s] == chain[c] || node->src[s]->view_src == chain[c]);
+            }
+        }
+        if (depends) {
+            chain[n_chain++] = node;
+            end = k;
+        }
+    }
+
+    return end;
+}
+
+void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
+        return env == nullptr || atoi(env) != 0;
+    }();
+
+    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    struct producer_info {
+        int norm; // the RMS_NORM, the MUL is norm + 1
+        int last; // the last node that may read the converted rows, -1 if none
+    };
+    std::unordered_map<const ggml_tensor *, producer_info> producers;
+
+    for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+        ggml_tensor * node = cgraph->nodes[i];
+        ggml_tensor * mul  = cgraph->nodes[i + 1];
+        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+            continue;
+        }
+        // a link left from an earlier split of the same graph
+        mul->extra = nullptr;
+
+        // only checks that do not depend on the batch size, the norm kernel checks the rest
+        const int64_t ne0 = mul->ne[0];
+        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+            continue;
+        }
+        producers[mul] = { i, -1 };
+    }
+
+    if (producers.empty()) {
+        return;
+    }
+
+    for (int j = 0; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+            continue;
+        }
+        const ggml_tensor * src0 = node->src[0];
+        const ggml_tensor * src1 = node->src[1];
+        if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+            continue;
+        }
+        auto it = producers.find(ggml_cuda_convert_producer(src1));
+        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+        }
+    }
+
+    for (auto & [producer, info] : producers) {
+        if (info.last < 0) {
+            continue;
+        }
+        // sized for the largest MMVQ batch, so the size does not depend on the batch size
+        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        const_cast<ggml_tensor *>(producer)->extra = scratch;
+        scratch->extra = const_cast<ggml_tensor *>(producer);
     }
 }

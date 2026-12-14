@@ -3078,6 +3078,11 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_graph::node_properties prop = {};
         memcpy(&prop.node, cgraph->nodes[i], sizeof(ggml_tensor));
 
+        // [TAG_CONVERT_SCRATCH] the scratch is not a src of any node, but the captured kernels use its data
+        if (const ggml_tensor * scratch = ggml_cuda_convert_scratch(cgraph->nodes[i])) {
+            prop.extra_data = scratch->data;
+        }
+
         for (int j = 0; j < GGML_MAX_SRC; ++j) {
             if (cgraph->nodes[i]->src[j]) {
                 prop.node_src_data_ptrs[j] = cgraph->nodes[i]->src[j]->data;
@@ -3802,6 +3807,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                                       new ggml_cuda_trace_rec{ trace_t_issue, (int64_t) cgraph->n_nodes, cuda_ctx->device }));
     }
 
+    // [TAG_CONVERT_SCRATCH]
+    cuda_ctx->convert_scratch_clear();
+
     return GGML_STATUS_SUCCESS;
 }
 
@@ -3852,6 +3860,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
     if (!disable_fusion) {
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+
+        // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
+        ggml_cuda_convert_add_scratch(cgraph, params);
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -3862,15 +3873,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
-
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
-
-    if (!enable_graph_optimization) {
-        return;
-    }
 
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
     stream_context.reset();

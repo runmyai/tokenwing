@@ -387,6 +387,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (mstream && mstream->p1.hc_q8) {
         qwen4exp_fuse_tag(xn, GGML_FUSE_TAG_Q8_1);
     }
+    // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
+    cb(xn, "norm", il);
     xn = ggml_mul(ctx0, xn, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);

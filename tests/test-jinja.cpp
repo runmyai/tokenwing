@@ -2,6 +2,7 @@
 #include <iostream>
 #include <random>
 #include <cstdlib>
+#include <future>
 
 #include "json.h"
 #include "subproc.h"

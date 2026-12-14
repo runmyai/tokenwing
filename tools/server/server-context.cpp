@@ -5890,12 +5890,15 @@ private:
             queue_tasks.clear_cancel(decode_task_id);
         }
 
-        if (ret == 2 && cancel_pending) {
-            // a Stop ended this call between layer groups / ubatches: the engine took the call's (layer-major)
-            // or this ubatch's positions out of the memory, so drop this sub-batch's tokens from every slot that
-            // had them in it (and any checkpoint past them). The cancelled slot is released as a cancel - no
-            // error, as for a cancel processed between batches; the other slots in the batch refill their tokens
-            // (their earlier batches are still in the memory). Nothing of this sub-batch is sampled.
+        if ((ret == 2 || ret == -3) && cancel_pending) {
+            // a Stop ended this call between layer groups / ubatches (2), or inside a graph on a backend that
+            // checks the callback itself, where the engine's layer-major abort could not cut a sequence in the
+            // middle and cleared it whole (-3 instead of 2): the engine took the call's (layer-major) or this
+            // ubatch's positions out of the memory, so drop this sub-batch's tokens from every slot that had
+            // them in it (and any checkpoint past them); on the -3 path the memory may be cleared whole, so the
+            // slot's prompt goes with it. The cancelled slot is released as a cancel - no error, as for a cancel
+            // processed between batches; the other slots in the batch refill their tokens (their earlier batches
+            // are still in the memory, unless cleared whole). Nothing of this sub-batch is sampled.
             for (auto & slot : slots) {
                 if (!slot.is_processing() || !slot.task) {
                     continue;
@@ -5907,21 +5910,27 @@ private:
                 if (n_batch_slot == 0) {
                     continue;
                 }
-                const int n_keep = std::max(0, slot.prompt.n_tokens() - (int) n_batch_slot);
-                slot.prompt.tokens.keep_first((size_t) n_keep);
-                while (!slot.prompt.checkpoints.empty() &&
-                       slot.prompt.checkpoints.back().n_tokens > n_keep) {
-                    slot.prompt.checkpoints.pop_back();
+                if (ret == -3) {
+                    slot.prompt_clear();
+                } else {
+                    const int n_keep = std::max(0, slot.prompt.n_tokens() - (int) n_batch_slot);
+                    slot.prompt.tokens.keep_first((size_t) n_keep);
+                    while (!slot.prompt.checkpoints.empty() &&
+                           slot.prompt.checkpoints.back().n_tokens > n_keep) {
+                        slot.prompt.checkpoints.pop_back();
+                    }
                 }
                 const int id_task = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
                 if (id_task == decode_task_id) {
                     SLT_INF(slot, "%s", "stopped by a cancel during its prompt (the decode ended between layer groups / ubatches)\n");
                     slot.release();
                 } else {
-                    if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                    if (ret == -3) {
+                        slot.state   = SLOT_STATE_STARTED;
+                    } else if (slot.state == SLOT_STATE_DONE_PROMPT) {
                         slot.state   = SLOT_STATE_PROCESSING_PROMPT;
-                        slot.i_batch = -1;
                     }
+                    slot.i_batch = -1;
                     slot.spec_i_batch.clear();
                 }
             }

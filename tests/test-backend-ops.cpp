@@ -3714,6 +3714,34 @@ struct test_scale : public test_case {
     }
 };
 
+// tagged SCALE -> SILU over a 3D row-strided view source: the fused kernel reads rows of
+// ne[0] at the source's row stride, which is only the view when it is 2D; a 3D source must
+// fall back to the two unfused ops (the CPU backend ignores the tag and is the reference)
+struct test_scale_silu_tagged_3d : public test_case {
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SCALE_SILU_TAGGED_3D";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * base = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 8, 6, 4);
+        ggml_set_param(base);
+        ggml_set_name(base, "base");
+
+        ggml_tensor * a = ggml_view_3d(ctx, base, 8, 3, 4, base->nb[1], base->nb[2], 0);
+        ggml_set_name(a, "a");
+
+        ggml_tensor * scaled = ggml_scale(ctx, a, 1.5f);
+        scaled->op_params[GGML_FUSE_TAG_PARAM] = GGML_FUSE_TAG_MAGIC | GGML_FUSE_TAG_SCALE_SILU;
+        ggml_tensor * out = ggml_silu(ctx, scaled);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
 struct test_softcap : public test_case {
     const ggml_type type;
@@ -11157,6 +11185,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F32, {16, 5, 4, 3}, {1, 1, 1, 1}, 16));
 
     test_cases.emplace_back(new test_scale());
+    test_cases.emplace_back(new test_scale_silu_tagged_3d());
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f));
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {10, 10, 10, 10}, 2.0f, 1.0f, true)); // inplace test
     test_cases.emplace_back(new test_scale(GGML_TYPE_F32, {100, 10, 10, 10}, 2.0f, 1.0f));

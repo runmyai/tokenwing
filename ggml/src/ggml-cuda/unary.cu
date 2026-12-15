@@ -841,6 +841,7 @@ void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scal
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_NEG_BLOCK_SIZE, 0, ctx.stream());
         ggml_cuda_kernel_launch(scale_silu_f32, launch_params, (const float *) src0->data, (float *) silu_node->data, scale, bias, k);
     } else {
+        GGML_ASSERT(src0->ne[2] == 1 && src0->ne[3] == 1 && "the rows kernel reads a 2D source by row");
         const int64_t ne00  = silu_node->ne[0];
         const int64_t k     = ggml_nelements(silu_node);
         const int64_t blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;

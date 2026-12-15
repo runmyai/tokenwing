@@ -141,6 +141,7 @@ struct llama_moe_stream_p1 {
     bool        prompt_values  = false;   // policy "decay": a prompt's expert uses count as decode words would
     float       prompt_end_halflife = 128.0f;   // tokens
     std::string chance_model;             // probability table for the 1-ahead reads, "" = off
+    std::vector<std::string> model_files; // every file the loader opened for this model (main + shards given by path); empty = derive the numbered siblings next to the main file
     float       read_threshold = 0.3f;    // read a 1-ahead candidate when its probability is at least this
     bool        cpu_skip_zero  = false;   // the CPU expert matmul writes 0 for the zero slices instead of computing them
     int         cpu_x4         = 0;       // 4-row MXFP4 kernel (same bits): 0 off, 1 256-bit, 2 512-bit registers

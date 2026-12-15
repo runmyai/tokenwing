@@ -2649,6 +2649,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         llama_moe_stream_p1 p1;
+        p1.model_files         = ml.file_paths;
         p1.io_wake_chunk       = params.moe_stream_io_wake == 1;
         p1.promote             = params.moe_stream_promote != 0;
         p1.guess_cap           = params.moe_stream_guess_cap;

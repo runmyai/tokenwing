@@ -1458,45 +1458,20 @@ static size_t model_bytes_total(const std::string & path) {
         return 0;
     }
 
+    // sum the shards that are there: a shard given by path from elsewhere is not next to the first file, and
+    // the loader's own opened-file list (the real load) already counts it; here (the plan, which opens no
+    // shards) the sum of what sits next to the first file is the available approximation
     size_t total = 0;
     for (int i = 1; i <= count; i++) {
-        size_t shard_size = 0;
         try {
             llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
-            shard_size = f.size();
+            total += f.size();
         } catch (const std::runtime_error &) {
-            shard_size = 0;   // a shard that is not next to the first file (given by --ple instead)
+            // not next to the first file (given by path instead): not counted here
         }
-        if (shard_size == 0) {
-            return 0;   // a missing shard: the caller falls back to the one file it was given
-        }
-        total += shard_size;
     }
 
     return total;
-}
-
-// A split GGUF given to --moe-stream model: the number (2, 3 ...) of the first file after the first that holds a routed-expert tensor,
-// 0 when every one is in the first file (the experts are streamed from it; a table that is a file of its own - qwen4exp's n-gram
-// table - stays where it is, read by the loader), -1 when a file's header cannot be read
-static int model_shard_with_experts(const std::string & path) {
-    for (int i = 1; model_shard_path(path, i) != path; i++) {
-        const std::string sp = model_shard_path(path, i);
-        gguf_context * g = gguf_init_from_file(sp.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
-        if (!g) {
-            return -1;
-        }
-        bool found = false;
-        for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
-            const char * tn = gguf_get_tensor_name(g, t);
-            found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
-        }
-        gguf_free(g);
-        if (found) {
-            return i + 1;
-        }
-    }
-    return 0;
 }
 
 // A split GGUF is several files, so the size the sidecar recorded is the sum of the shards while
@@ -2367,14 +2342,45 @@ llama_moe_stream::llama_moe_stream(
 
     json meta;
 
+    // every file actually opened for this model (the loader's paths, shards given by path included); without
+    // them (the plan), the main file's numbered siblings that sit next to it
+    std::vector<std::string> opened_files = p1_in.model_files;
+    if (opened_files.empty()) {
+        opened_files.push_back(model_path);
+        for (int i = 1;; i++) {
+            const std::string sp = model_shard_path(model_path, i);
+            if (sp == model_path) {
+                break;
+            }
+            try {
+                llama_file f(sp.c_str(), "rb");
+                opened_files.push_back(sp);
+            } catch (const std::runtime_error &) {
+                break;
+            }
+        }
+    }
+
     if (model_file) {
-        if (model_bytes_total(model_path) > 0) {
-            const int k = model_shard_with_experts(model_path);
-            if (k != 0) {
-                throw std::runtime_error(format("'%s' is the first file of a split GGUF and %s: --moe-stream model streams the experts from "
-                            "the first file only (merge the shards with llama-gguf-split --merge, then convert it with "
-                            "tokenwing-tools/experts/make_model_file.py)", model_path.c_str(),
-                            k < 0 ? "another of its files cannot be read" : format("file %d holds routed experts too", k).c_str()));
+        // no opened file after the first may hold routed experts: --moe-stream model streams from the first only
+        for (size_t fi = 1; fi < opened_files.size(); fi++) {
+            gguf_context * g = gguf_init_from_file(opened_files[fi].c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
+            if (!g) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and another of its files cannot be read: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)", model_path.c_str()));
+            }
+            bool found = false;
+            for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
+                const char * tn = gguf_get_tensor_name(g, t);
+                found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
+            }
+            gguf_free(g);
+            if (found) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and file %zu holds routed experts too: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)",
+                            model_path.c_str(), fi + 1));
             }
         }
 
@@ -2479,7 +2485,7 @@ llama_moe_stream::llama_moe_stream(
 
     // A split GGUF is several files, and a sidecar of one has to say which file each tensor
     // is in before the read-back check can compare anything against the model
-    model_is_split = model_bytes_total(model_path) > 0;
+    model_is_split = opened_files.size() > 1;
 
     // What layout the sidecar stores, and whether that is what the pools will hold
     if (meta.contains("expert_layout") && meta.at("expert_layout").is_string()) {

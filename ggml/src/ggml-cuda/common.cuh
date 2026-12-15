@@ -1615,8 +1615,8 @@ struct ggml_cuda_q8_1_share {
     std::vector<void *> retired;              // outgrown buffers: still referenced by captured CUDA graphs
     const ggml_cgraph * cgraph = nullptr;     // the graph being computed and the node (or first node of a fused
     int                 i_node = 0;           // group) being computed now
-    // GGML_CUDA_FUSE_NORM_QUANT: a fused RMS_NORM + MUL wrote this entry's q8_1 copy; the group's own write note
-    // drops it, so the node loop registers it again right after that note
+    // a fused kernel (a tagged grouped norm, a scale+SiLU with the q8 tag) wrote this entry's q8_1 copy; the
+    // group's own write note drops it, so the node loop registers it again right after that note
     int                 pending      = -1;
     const ggml_tensor * pending_src1 = nullptr;
 

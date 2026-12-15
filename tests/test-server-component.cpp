@@ -1,6 +1,7 @@
 #include "testing.h"
 
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 
 #include <cstdlib>
@@ -433,6 +434,33 @@ static void test_glob_match(testing & t) {
     });
 }
 
+// two cancels noted back to back: neither may be lost when the other arrives, and
+// clearing one must not clear the other (the decode loop reads this after its call)
+static void test_server_queue_cancel_pending(testing & t) {
+    server_queue q;
+
+    q.note_cancel(11);
+    q.note_cancel(12);
+
+    t.assert_true("first cancel still pending", q.cancel_pending_for(11));
+    t.assert_true("second cancel pending", q.cancel_pending_for(12));
+
+    q.clear_cancel(11);
+    t.assert_true("first cancel cleared", !q.cancel_pending_for(11));
+    t.assert_true("second cancel survives first clear", q.cancel_pending_for(12));
+
+    q.clear_cancel(12);
+    t.assert_true("second cancel cleared", !q.cancel_pending_for(12));
+
+    q.note_cancel(13);
+    q.note_cancel(13);
+    t.assert_true("duplicate note pending", q.cancel_pending_for(13));
+    q.clear_cancel(99);
+    t.assert_true("unknown clear keeps pending", q.cancel_pending_for(13));
+    q.clear_cancel(13);
+    t.assert_true("cleared at the end", !q.cancel_pending_for(13));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -453,6 +481,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",   test_server_pipe);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("server_queue_cancel", test_server_queue_cancel_pending);
 
     return t.summary();
 }

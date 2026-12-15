@@ -5885,7 +5885,7 @@ private:
             }
         });
 
-        const bool cancel_pending = decode_task_id >= 0 && queue_tasks.cancel_id_get() == decode_task_id;
+        const bool cancel_pending = queue_tasks.cancel_pending_for(decode_task_id);
         decoding_id.store(-1, std::memory_order_release);
         if (decode_task_id >= 0) {
             queue_tasks.clear_cancel(decode_task_id);
@@ -5922,9 +5922,10 @@ private:
                     }
                 }
                 const int id_task = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
-                if (id_task == decode_task_id) {
+                if (queue_tasks.cancel_pending_for(id_task)) {
                     SLT_INF(slot, "%s", "stopped by a cancel during its prompt (the decode ended between layer groups / ubatches)\n");
                     slot.release();
+                    queue_tasks.clear_cancel(id_task);
                 } else {
                     if (ret == -3) {
                         slot.state   = SLOT_STATE_STARTED;

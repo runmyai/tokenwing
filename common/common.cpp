@@ -1372,6 +1372,22 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
 
     pimpl->model.reset(model);
 
+    // The no -c streaming default set at argument time (65536) did not know the model's trained length yet:
+    // clamp it to min(65536, n_ctx_train) now that the model is loaded, so a model trained for less never gets
+    // a context past its training length from the default alone. An explicit -c (cli_explicit, also via env) is
+    // the user's to keep; the context layer still warns past the trained length. This runs for every tool and
+    // the server, which all create their context from these params after the load.
+    if (!params.moe_stream.empty() && params.n_ctx == 65536 && params.cli_explicit.count("-c") == 0 &&
+            params.cli_explicit.count("--ctx-size") == 0) {
+        const int32_t n_ctx_train = (int32_t) llama_model_n_ctx_train(model);
+        if (n_ctx_train > 0 && n_ctx_train < params.n_ctx) {
+            params.n_ctx  = n_ctx_train;
+            cparams.n_ctx = n_ctx_train;
+            COM_INF("%s: no context size given: the streaming default clamps to the trained length (%u tokens)\n",
+                    __func__, llama_model_n_ctx_train(model));
+        }
+    }
+
     // With streaming and the fast-prefill group, an explicit -c 0 (the trained length) read as 0 at argument time,
     // so the batch rule there took the small-context branch. Now that the model is loaded, its trained length is
     // known: re-apply the rule to -b/-ub the user did not set (cli_explicit still holds what was given on the

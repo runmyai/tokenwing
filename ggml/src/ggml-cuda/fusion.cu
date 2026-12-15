@@ -2206,8 +2206,8 @@ int ggml_cuda_try_fuse(
         if (ggml_can_fuse(cgraph, i, scale_silu_ops, 2)) {
             ggml_tensor * silu = cgraph->nodes[i + 1];
             if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == node && node->src[0]->type == GGML_TYPE_F32 &&
-                    node->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 && ggml_is_contiguous(node->src[0]) &&
-                    ggml_is_contiguous(silu)) {
+                    node->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+                    (ggml_is_contiguous(node->src[0]) || node->src[0]->nb[0] == sizeof(float)) && ggml_is_contiguous(silu)) {
                 // with the q8_1 tag, one row read by a quantized matvec within the next nodes (the q8_1 sharing on): the kernel also
                 // writes that matvec's q8_1 copy, so the matvec does not quantize its input itself
                 bool q8 = false;

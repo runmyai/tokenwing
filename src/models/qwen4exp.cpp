@@ -404,10 +404,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        if (mstream && mstream->p1.hc_silu) {
+            // split first: lo's scale fuses into its SiLU below (the tagged kernel reads the view's rows by stride);
+            // inject keeps its own SCALE node on the raw view, which the combine's fused post folds in
+            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+            lo     = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+            inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+            // --moe-stream-hc-silu: the scale and the SiLU below as one CUDA kernel (with --moe-stream-hc-q8 it also writes the
+            // q8_1 copy the up matvec reads)
+            qwen4exp_fuse_tag(lo, GGML_FUSE_TAG_SCALE_SILU | (mstream->p1.hc_q8 ? GGML_FUSE_TAG_Q8_1 : 0));
+        } else {
+            // scale the combined rows before the split; both lo and inject use 1/hc
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+        }
         cb(inject, "hc_inject", il);
     } else {
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);

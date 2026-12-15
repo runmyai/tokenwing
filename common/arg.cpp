@@ -1010,7 +1010,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             if (!has("--moe-stream-cpu-dispatch"))     { params.moe_stream_cpu_dispatch   = 1; }
             if (!has("--moe-stream-cpu-down-scale"))   { params.moe_stream_cpu_down_scale = 1; }
             if (!has("--moe-stream-cpu-topk"))         { params.moe_stream_cpu_topk       = 1; }
-            if (!has("--moe-stream-cpu-q8-tiled"))     { params.moe_stream_cpu_q8_tiled   = 1; }
             if (!has("--moe-stream-cpu-fa"))           { params.moe_stream_cpu_fa         = 1; }
             if (!has("--moe-stream-cpu-mmid-merge"))   { params.moe_stream_cpu_mmid_merge = 1; }
             if (!has("--moe-stream-cpu-iqk"))          { params.moe_stream_cpu_iqk        = 8; }
@@ -5182,7 +5181,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "with --moe-stream: q8_0 weights (attention, shared experts, dense layers, output head) take the CPU's tiled matmul "
         "from N activation rows up (1 = from 12 rows, measured on one machine; 2 or more = from N rows, at least the tiled path's own 8) "
         "- prompts - with Q8_K activations and a float scale per 32 values (rounding-level against the "
-        "Q8_0 path). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
+        "Q8_0 path; may reduce quality - opt-in only, not in the fast-cpu group). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
         "their own path (default: 0 = off)",
         [](common_params & params, int value) {
             params.moe_stream_cpu_q8_tiled = std::max(value, 0);

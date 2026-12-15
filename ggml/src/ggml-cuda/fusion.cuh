@@ -3,6 +3,14 @@
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 
+static inline bool ggml_cuda_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    const char * a0 = (const char *) a->data;
+    const char * b0 = (const char *) b->data;
+    const char * a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+    const char * b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+    return a0 < b1 && b0 < a1;
+}
+
 // try and fuse nodes starting at node i and return the number of nodes to skip;
 // moe_mark_bit/moe_mark_capt let the MoE wave prefill fusion report marked nodes through out_marked_through
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,

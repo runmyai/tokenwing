@@ -5180,8 +5180,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream-cpu-q8-tiled"}, "N",
         "with --moe-stream: q8_0 weights (attention, shared experts, dense layers, output head) take the CPU's tiled matmul "
         "from N activation rows up (1 = from 12 rows, measured on one machine; 2 or more = from N rows, at least the tiled path's own 8) "
-        "- prompts - with Q8_K activations and a float scale per 32 values (rounding-level against the "
-        "Q8_0 path; may reduce quality - opt-in only, not in the fast-cpu group). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
+        "- prompts - with Q8_K activations (one scale per 256 values, so coarser than the Q8_0 path's per-32 scales; "
+        "may reduce quality - opt-in only, not in the fast-cpu group). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
         "their own path (default: 0 = off)",
         [](common_params & params, int value) {
             params.moe_stream_cpu_q8_tiled = std::max(value, 0);

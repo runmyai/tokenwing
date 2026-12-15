@@ -899,7 +899,8 @@ struct common_params {
     int32_t     moe_stream_ple_late    = 0;       // 1 = qwen4exp's n-gram rows gathered right before the layer that reads them
     int32_t     moe_stream_hc_silu     = 0;       // 1 = a hyper-connection mix's scale + SiLU as one CUDA kernel (same bits)
     int32_t     moe_stream_hc_q8       = 0;       // 1 = a hyper-connection mix's norm (and SiLU) write the matvecs' q8_1 copies
-    int32_t     moe_stream_rs_inplace  = 0;       // 1 = qwen4exp's delta step reads its state row in place (same bits)
+    int32_t     moe_stream_rs_inplace  = 0;       // 1 = qwen4exp's delta step reads its state row in place (same bits);
+                                                  //     0 = auto (on for qwen4exp), -1 = off (an explicit 0 on the command line)
     int32_t     moe_stream_gpu_share_q8 = 0;      // 1 = CUDA matvecs share one q8_1 copy of the same input (same bits)
     int32_t     moe_stream_vram_experts = 0;      // N most-picked experts per streamed layer kept in VRAM, 0 = off
     std::string moe_stream_vram_experts_file = ""; // their ranked list (tokenwing vram-experts v1)

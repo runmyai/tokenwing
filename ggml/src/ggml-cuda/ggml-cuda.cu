@@ -3856,13 +3856,22 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
+    static bool enable_graph_optimization = [] {
+        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr && atoi(env) == 1;
+    }();
+
     const bool disable_fusion = ggml_cuda_fusion_disabled();
 
     if (!disable_fusion) {
+        // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+        // TODO: consolidate fusion paths in graph_optimize and graph_compute
         ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
-        ggml_cuda_convert_add_scratch(cgraph, params);
+        if (!enable_graph_optimization) {
+            ggml_cuda_convert_add_scratch(cgraph, params);
+        }
     }
 
 #ifdef USE_CUDA_GRAPH
@@ -3873,6 +3882,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
+
+    if (!enable_graph_optimization) {
+        return;
+    }
 
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
     stream_context.reset();

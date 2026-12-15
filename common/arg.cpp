@@ -5481,7 +5481,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 value = std::min(std::max(value, 0), 1);
                 LOG_WRN("--moe-stream-rs-inplace must be 0 or 1: %d -> %d\n", v0, value);
             }
-            params.moe_stream_rs_inplace = value;
+            params.moe_stream_rs_inplace = value == 1 ? 1 : -1;   // explicit 0 = off everywhere; unset (0) = on for qwen4exp
         }
     ).set_internal());
     add_opt(common_arg(

@@ -475,7 +475,8 @@ extern "C" {
         int32_t      moe_stream_hc_q8;          // 1 = hyper-connection models: a mix's grouped norm (and, with moe_stream_hc_silu,
                                                 //      its SiLU) write the q8_1 copies the CUDA matvecs read (same output), 0 = off
         int32_t      moe_stream_rs_inplace;     // 1 = qwen4exp reply graphs of one sequence: the delta step reads its recurrent
-                                                //      state from the cache row instead of a gathered copy (same output), 0 = off
+                                                //      state from the cache row instead of a gathered copy (same output);
+                                                //      0 = auto (on for qwen4exp), -1 = off (an explicit 0 on the command line)
         int32_t      moe_stream_gpu_share_q8;   // 1 = CUDA matvecs that read the same input bytes in one graph
                                                 //      share one q8_1 copy of it (same output), 0 = off
         int32_t      moe_stream_vram_experts;   // the first N experts of the list file of every streamed layer are kept in

@@ -2721,7 +2721,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.ple_late            = params.moe_stream_ple_late == 1;
         p1.hc_silu             = params.moe_stream_hc_silu == 1;
         p1.hc_q8               = params.moe_stream_hc_q8 == 1;
-        p1.rs_inplace          = params.moe_stream_rs_inplace == 1;
+        p1.rs_inplace          = params.moe_stream_rs_inplace == 1 ||
+                                 (params.moe_stream_rs_inplace == 0 && arch == LLM_ARCH_QWEN4EXP);
         p1.gpu_share_q8        = params.moe_stream_gpu_share_q8 == 1;
         p1.vram_experts        = params.moe_stream_vram_experts > 0 ? (uint32_t) params.moe_stream_vram_experts : 0;
         p1.vram_experts_file   = params.moe_stream_vram_experts_file ? params.moe_stream_vram_experts_file : "";

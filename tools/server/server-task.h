@@ -589,9 +589,20 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
+    // A reply cut while it was written (a cancel) had already picked its next word, not yet in the memory: a request
+    // equal to these tokens, or to them without some of the reply's last words (they did not reach the client), goes
+    // on with those words and this one instead of stepping back (which a model with a running summary cannot do
+    // without re-reading everything). Valid while the tokens are next_at long; the reply starts at next_from.
+    llama_token next      = LLAMA_TOKEN_NULL;
+    int         next_at   = -1;
+    int         next_from = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        next      = LLAMA_TOKEN_NULL;
+        next_at   = -1;
+        next_from = -1;
     }
 
     int n_tokens() const {
@@ -602,6 +613,9 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            next,
+            next_at,
+            next_from,
         };
     }
 };

@@ -1957,13 +1957,14 @@ namespace {
 
 constexpr char     CD_MAGIC[8]   = { 'T', 'K', 'W', 'I', 'N', 'G', 'C', 'D' };
 constexpr char     CD_END[8]     = { 'T', 'K', 'W', 'I', 'N', 'G', 'E', 'N' };
-constexpr uint32_t CD_VERSION    = 6;      // 2: + draft / control-vector / checkpoint / LoRA fields, the body checksum;
+constexpr uint32_t CD_VERSION    = 7;      // 2: + draft / control-vector / checkpoint / LoRA fields, the body checksum;
                                            // 3: + the second chat-id hash, the model overrides, the draft's flash attention;
                                            // 4: + kind 2 (a chat's "start of message" snapshot) and, in a chat /
                                            //    prefix file, the list of the chat's snapshot positions kept in their own files;
                                            // 5: + kv_unified, swa_full, n_ubatch at the header's end
                                            // 6: + the K / V rotation sizes of the target and draft caches;
                                            //    a format-5 file is still read: its rotation is the default rule's
+                                           // 7: + a cut reply's kept next word (server_prompt::next); older files have none
 constexpr uint32_t CD_VERSION_MIN = 5;     // the oldest format this server reads
 
 static bool cd_version_ok(uint32_t v) {
@@ -1982,6 +1983,9 @@ struct cd_header {
     int64_t  t_write   = 0;
     uint64_t n_tokens  = 0;
     uint64_t total     = 0;   // the whole file's size
+    int32_t  next      = LLAMA_TOKEN_NULL;   // format 7: server_prompt::next, next_at, next_from
+    int32_t  next_at   = -1;
+    int32_t  next_from = -1;
 };
 
 inline uint64_t cd_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
@@ -2075,6 +2079,9 @@ void cd_put_header(cd_writer & w, const cd_header & h) {
     if (h.version >= 6) {
         w.put(h.cfg.rot_k); w.put(h.cfg.rot_v); w.put(h.cfg.rot_k_dft); w.put(h.cfg.rot_v_dft);   // format 6
     }
+    if (h.version >= 7) {
+        w.put(h.next); w.put(h.next_at); w.put(h.next_from);   // format 7
+    }
 }
 
 // false = not a file of this tier (bad magic or a truncated header); the version is checked by the caller
@@ -2100,6 +2107,9 @@ bool cd_get_header(cd_reader & r, cd_header & h) {
         r.get(h.cfg.rot_k); r.get(h.cfg.rot_v); r.get(h.cfg.rot_k_dft); r.get(h.cfg.rot_v_dft);
     } else {
         h.cfg.rot_k = h.cfg.rot_v = h.cfg.rot_k_dft = h.cfg.rot_v_dft = -2;   // format 5: saved under the default rule
+    }
+    if (h.version >= 7) {
+        r.get(h.next); r.get(h.next_at); r.get(h.next_from);
     }
     return r.ok;
 }
@@ -2692,6 +2702,9 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     h.chat_check = is_chat ? chat_check_of(conv_id) : 0;
     h.lora_hash  = lora_hash;
     h.n_tokens  = toks.size();
+    h.next      = prompt.next;
+    h.next_at   = prompt.next_at;
+    h.next_from = prompt.next_from;
 
     uint64_t n_header = 0;
     {
@@ -3031,6 +3044,9 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
             cd_reader r { f, fsize };
             cd_header h;
             const bool hdr = cd_get_header(r, h);
+            p_new.next      = h.next;   // a cut reply's kept next word goes with the state (server_prompt::next)
+            p_new.next_at   = h.next_at;
+            p_new.next_from = h.next_from;
             if (hdr && cd_version_ok(h.version) && h.total != fsize) {
                 why       = "its size changed since it was indexed (replaced or being written)";
                 transient = true;

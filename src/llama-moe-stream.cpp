@@ -1,4 +1,5 @@
 #include "llama-moe-stream.h"
+#include "llama-os-file.h"
 
 // TEST ONLY: MOE_STREAM_TEST_ORACLE_LIST=1 - the oracle feeds the waiting list (chosen once in the constructor; see oracle_list_add below)
 
@@ -313,6 +314,129 @@ FILE * llama_moe_os_fopen_utf8(const char * utf8_path, const char * mode) {
     return _wfopen(wp.data(), wm.data());
 #else
     return fopen(utf8_path, mode);
+#endif
+}
+
+// The OS layer: the KV store's file (llama-os-file.h). Direct I/O where the file system takes it (Linux O_DIRECT, Windows
+// FILE_FLAG_NO_BUFFERING - written from the documented API, to do: run on Windows; macOS F_NOCACHE), else buffered.
+intptr_t llama_os_file_open_rw(const char * utf8_path, bool & direct) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return -1;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    HANDLE h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    direct = h != INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return h == INVALID_HANDLE_VALUE ? -1 : (intptr_t) h;
+#else
+    int fd = -1;
+#if defined(O_DIRECT)
+    fd = open(utf8_path, O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC, 0600);
+    direct = fd >= 0;
+#endif
+    if (fd < 0) {
+        fd = open(utf8_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        direct = false;
+#if defined(__APPLE__)
+        if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) {
+            direct = true;
+        }
+#endif
+    }
+    return fd;
+#endif
+}
+
+bool llama_os_file_pwrite(intptr_t fh, const void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD put = 0;
+        if (!WriteFile((HANDLE) fh, (const char *) buf + done, chunk, &put, &ov) || put == 0) {
+            return false;
+        }
+        done += put;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pwrite((int) fh, (const char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+bool llama_os_file_pread(intptr_t fh, void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD got = 0;
+        if (!ReadFile((HANDLE) fh, (char *) buf + done, chunk, &got, &ov) || got == 0) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread((int) fh, (char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+void llama_os_file_close(intptr_t fh) {
+    if (fh < 0) {
+        return;
+    }
+#ifdef _WIN32
+    CloseHandle((HANDLE) fh);
+#else
+    ::close((int) fh);
+#endif
+}
+
+bool llama_os_file_remove(const char * utf8_path) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return false;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    return DeleteFileW(wp.data()) != 0;
+#else
+    return ::unlink(utf8_path) == 0;
 #endif
 }
 

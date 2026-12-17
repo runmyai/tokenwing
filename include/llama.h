@@ -729,6 +729,10 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // a directory for the sparse-attention KV store (a copy of those layers' finished KV blocks in RAM and in a file
+        // per sequence); NULL = no store
+        const char * kv_store_dir;
     };
 
     struct llama_model_tensor_override {

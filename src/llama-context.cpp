@@ -494,7 +494,15 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_store_dir =*/ params.kv_store_dir ? std::string(params.kv_store_dir) : std::string(),
+            /*.io_busy      =*/ nullptr,
         };
+        if (auto * ms = ctx_moe_stream()) {
+            params_mem.io_busy = [ms]() {
+                std::lock_guard<std::mutex> lk(ms->mtx);
+                return ms->n_inflight > 0 || !ms->q_demand.empty();
+            };
+        }
 
         // MOE_STREAM_TEST_CTX_ALLOC_FAIL=1 (test only): with whole GPU MoE layers, the first context's memory fails as if device memory
         // were short, once per process, so the reload with one whole layer fewer (common) can be tested
@@ -853,6 +861,14 @@ llama_context::~llama_context() {
         }
     }
     for (auto ev : lm_evs) {   // the per-layer events of the window's signals
+        if (ev) {
+            ggml_backend_event_free(ev);
+        }
+    }
+    if (memory) {
+        memory->device_wait();   // the KV store's thread may still wait on its group events
+    }
+    for (auto ev : kvs_evs) {
         if (ev) {
             ggml_backend_event_free(ev);
         }
@@ -1288,6 +1304,12 @@ void llama_context::synchronize() {
     // The graph of the last recorded word is done (a no-op unless --moe-stream-record is on)
     if (auto * mstream = ctx_moe_stream()) {
         mstream->rec_word_end(ggml_time_us());
+    }
+
+    // every step launched so far is done on the device: its KV blocks can be copied off it now (not inside a decode call,
+    // whose later steps may still write the blocks it committed)
+    if (memory && decode_depth == 0) {
+        memory->device_done();
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -2660,6 +2682,32 @@ void llama_context::lm_signal_done(int il_from, int il_to) {
         }
         ms->lm_layer_done(il, ev);
     }
+    // the memory's copy of the KV (the sparse-attention KV store) takes this group's layers now: an event on every GPU
+    // backend marks when the group's work there has completed (CPU work has, when its graph returned)
+    if (memory && memory->wants_layer_events()) {
+        std::vector<ggml_backend_event_t> evs;
+        size_t ib = 0;
+        for (const auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            const size_t key = (size_t) il_from*backends.size() + ib++;
+            if (kvs_evs.size() <= key) {
+                kvs_evs.resize(key + 1, nullptr);
+            }
+            if (kvs_evs[key] == nullptr) {
+                kvs_evs[key] = ggml_backend_event_new(dev);
+            }
+            if (kvs_evs[key] != nullptr) {
+                ggml_backend_event_record(kvs_evs[key], backend.get());
+                evs.push_back(kvs_evs[key]);
+            } else {
+                ggml_backend_synchronize(backend.get());
+            }
+        }
+        memory->device_layers_done(il_from, il_to, evs);
+    }
 }
 
 int llama_context::sched_n_gpu() const {
@@ -2769,6 +2817,13 @@ bool llama_context::lm_remove_call() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // inside a call the device may hold blocks half-written (a layer-major prompt writes a layer at a time): the memory's
+    // device_done waits for the call's end (synchronize)
+    struct in_call_t {
+        int & d;
+        explicit in_call_t(int & d) : d(d) { ++d; }
+        ~in_call_t() { --d; }
+    } in_call(decode_depth);
     // TEST ONLY: one TT line per step of a prompt call, the process_ubatch sums at its end (after end_call: declared first)
     struct tt_call_t {
         bool on;
@@ -6828,6 +6883,7 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_store_dir                =*/ nullptr,
     };
 
     return result;

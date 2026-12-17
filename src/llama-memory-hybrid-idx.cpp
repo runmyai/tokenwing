@@ -6,6 +6,7 @@
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -57,7 +58,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+       const std::string & kv_store_dir,
+     std::function<bool()> kv_store_io_busy) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -131,6 +134,44 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         LLAMA_LOG_INFO("%s: %10s indexer store size = %8.2f MiB (%zu layers, %u pooled + %u raw rows per sequence, %u seqs)\n",
                 __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0,
                 st.layers.size(), st.pool_rows, st.raw_rows, n_seq_max);
+    }
+
+    // the KV store: the sparse-attention layers' K / V, block by block, in RAM and in a file per sequence
+    if (!kv_store_dir.empty() && !no_alloc) {
+        std::vector<llama_kv_store::layer> kl;
+        std::string why;
+        for (const auto & [il, t] : st.layers) {
+            llama_kv_store::layer l;
+            l.il = il;
+            if (!get_mem_attn()->get_layer_tensors(il, l.k, l.v) || l.k.empty() || !l.k[0] || !l.v[0]) {
+                continue;
+            }
+            l.k_row = l.k[0]->nb[1];
+            l.v_row = l.v[0]->nb[1];
+            kl.push_back(std::move(l));
+        }
+        if (get_mem_attn()->get_v_trans()) {
+            why = "its V rows are transposed (flash attention off)";
+        } else {
+            llama_kv_store::params kp;
+            kp.dir     = kv_store_dir;
+            kp.kpool   = kpool;
+            kp.n_seq   = n_seq_max;
+            kp.io_busy = std::move(kv_store_io_busy);
+            if (!kl.empty() && kl[0].k[0]->buffer) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kl[0].k[0]->buffer));
+                if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    kp.host_buft = ggml_backend_dev_host_buffer_type(dev);
+                }
+            }
+            kv_store = llama_kv_store::create(kp, std::move(kl), why);
+        }
+        if (kv_store) {
+            LLAMA_LOG_INFO("%s: KV store in '%s': %.1f MiB segments, %.1f MiB of RAM slots\n", __func__, kv_store_dir.c_str(),
+                    kv_store->seg_bytes()/1024.0/1024.0, kv_store->ram_bytes()/1024.0/1024.0);
+        } else {
+            LLAMA_LOG_WARN("%s: no KV store: %s\n", __func__, why.c_str());
+        }
     }
 }
 
@@ -208,6 +249,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
 }
 
 void llama_memory_hybrid_idx::clear(bool data) {
+    kv_store_edit(-1, 0, false);
     llama_memory_hybrid::clear(data);
 
     if (store) {
@@ -255,6 +297,8 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
         // before the attention cache drops the cells: the stale position depends on the sequence's first one
         mem_idx_stale_set(seq_id, mem_idx_stale_pos(seq_id, p0));
     }
+    // the KV store forgets the blocks from p0 on before their cells change
+    kv_store_edit(seq_id, p0, false);
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
@@ -263,6 +307,9 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
     // only whole sequences are copied: the recurrent state ignores the range
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
+    if (seq_id_src != seq_id_dst) {
+        kv_store_edit(seq_id_dst, 0, true);   // the destination's blocks come back all at once, from its new cells
+    }
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
     if (store && seq_id_src != seq_id_dst) {
@@ -287,6 +334,11 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
 
 void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
     // the other sequences lose their cells, so their layouts empty at the next update; the kept one is untouched
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ && kv_store; ++s) {
+        if (s != seq_id) {
+            kv_store_edit(s, 0, false);
+        }
+    }
     llama_memory_hybrid::seq_keep(seq_id);
 
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -300,6 +352,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
     // a negative shift moves the cells below p0, so they regroup as well (pooled again from the ring, see set_input_kpool)
     const llama_pos stale = store ? mem_idx_stale_pos(seq_id, shift < 0 ? p0 + shift : p0) : 0;
 
+    kv_store_edit(seq_id, stale, false);   // the shifted cells' K changes (rotated again)
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (store) {
@@ -308,6 +361,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    kv_store_edit(seq_id, 0, false);
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
 
     if (store) {
@@ -379,6 +433,10 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     // note: repeats llama_memory_hybrid::state_read, and a half-failed restore must leave all the caches alike
+    // the KV store: a restore brings the sequence's cells from elsewhere (a partial state touches no attention cells)
+    if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        kv_store_edit(seq_id, 0, true);
+    }
     try {
         get_mem_attn()->state_read(io, seq_id, flags);
         get_mem_recr()->state_read(io, seq_id, flags);
@@ -566,7 +624,95 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 
 }
 
-llama_memory_hybrid_idx::~llama_memory_hybrid_idx() = default;
+llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (!kv_store) {
+        return;
+    }
+    // MOE_STREAM_TEST_KV_STORE_CHECK=1 (test only): every block held compared with its cells on the device
+    static const bool test_check = getenv("MOE_STREAM_TEST_KV_STORE_CHECK") && atoi(getenv("MOE_STREAM_TEST_KV_STORE_CHECK")) != 0;
+    if (test_check) {
+        std::string why;
+        const bool ok = kv_store->check(why);
+        fprintf(stderr, "llama_kv_store: check %s: %s\n", ok ? "passed" : "FAILED", why.c_str());
+    }
+    kv_store->barrier();
+    const auto s = kv_store->get_stats();
+    fprintf(stderr, "llama_kv_store: %" PRIu64 " blocks copied (%.1f MiB, %.1f ms), %" PRIu64 " segments written (%.1f MiB, %.1f ms; "
+            "%.1f ms waiting for the expert reader), %" PRIu64 " read back\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
+            s.t_copy_us/1000.0, s.segs_written, s.bytes_written/1024.0/1024.0, s.t_write_us/1000.0, s.t_wait_io_us/1000.0,
+            s.segs_read_back);
+    kv_store.reset();
+}
+
+void llama_memory_hybrid_idx::device_done() {
+    if (kv_store) {
+        kv_store->device_done();
+    }
+}
+
+void llama_memory_hybrid_idx::device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) {
+    if (kv_store) {
+        const uint64_t m = kv_store->layer_mask(il_from, il_to);
+        if (m != 0) {
+            kv_store->layers_done(m, std::vector<ggml_backend_event *>(evs.begin(), evs.end()));
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::kv_store_edit(llama_seq_id seq, llama_pos p0, bool full) {
+    if (!kv_store) {
+        return;
+    }
+    kv_store->barrier();
+    const uint32_t kpool = get_kpool();
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (seq >= 0 && s != seq) {
+            continue;
+        }
+        uint32_t block = 0;
+        if (p0 > 0 && kpool_lay) {
+            // the first block holding a cell at or after p0: the blocks before it keep their cells
+            const auto & cells = kpool_lay->seqs[s].cells;
+            const size_t rank = std::lower_bound(cells.begin(), cells.end(), std::make_pair(p0, 0u)) - cells.begin();
+            block = (uint32_t) (rank / kpool);
+        }
+        kv_store->seq_drop_from(s, block);
+        if (full) {
+            kv_store_full[s] = true;
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::kv_store_commit(const std::vector<std::pair<llama_seq_id, uint32_t>> & new_list) {
+    if (!kv_store || !kpool_lay) {
+        return;
+    }
+    const uint32_t kpool = get_kpool();
+    const auto & lay = *kpool_lay;
+    uint32_t cells[4] = { 0, 0, 0, 0 };
+    const auto put = [&](llama_seq_id s, uint32_t pi) {
+        const auto & sq = lay.seqs[s];
+        if (pi >= sq.pools.size()) {
+            return;
+        }
+        const uint32_t j = sq.pools[pi];
+        for (uint32_t k = 0; k < kpool; ++k) {
+            cells[k] = sq.cells[j + k].second;
+        }
+        kv_store->commit(s, sq.strm, pi, cells);
+    };
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (kv_store_full[s] && !lay.seqs[s].pools.empty()) {
+            kv_store_full[s] = false;
+            for (uint32_t pi = 0; pi < (uint32_t) lay.seqs[s].pools.size(); ++pi) {
+                put(s, pi);
+            }
+        }
+    }
+    for (const auto & [s, pi] : new_list) {
+        put(s, pi);
+    }
+}
 
 void llama_memory_hybrid_idx::kpool_layout_forget(llama_seq_id seq_id) {
     if (!kpool_lay) {
@@ -744,6 +890,10 @@ bool llama_memory_hybrid_idx_context::next() {
     // the table rows this ubatch wrote are current now (a failed ubatch is not committed, so its retry writes them again)
     if (kpool_st && i_kpool == i_cur && kpool_st->tab_seq >= 0) {
         mem->kpool_tab_set_ok(kpool_st->tab_seq, kpool_st->tab_to);
+    }
+    // and the blocks it completed or regrouped go to the KV store (copied once the device is done with this step)
+    if (kpool_st && i_kpool == i_cur && mem != nullptr) {
+        mem->kv_store_commit(kpool_st->new_list);
     }
 
     ++i_cur;

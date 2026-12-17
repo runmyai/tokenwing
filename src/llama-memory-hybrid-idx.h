@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-memory-hybrid.h"
+#include "llama-kv-store.h"
 
 #include <array>
 #include <limits>
@@ -41,7 +42,10 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* the KV store: its directory (empty = none) and the expert reader's busy check */
+       const std::string & kv_store_dir = std::string(),
+     std::function<bool()> kv_store_io_busy = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -74,9 +78,18 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    void device_done() override;
+    bool wants_layer_events() const override { return kv_store != nullptr; }
+    void device_wait() override { if (kv_store) { kv_store->barrier(); } }
+    void device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) override;
+
     //
     // llama_memory_hybrid_idx specific API
     //
+
+    // the KV store (llama-kv-store.h): the blocks a successful ubatch completed or regrouped, and every block of a sequence
+    // whose cells came from elsewhere (a restore, a copy) - committed now, copied off the device at the next device_done()
+    void kv_store_commit(const std::vector<std::pair<llama_seq_id, uint32_t>> & new_list);
 
     // whether the model carries an indexer
     bool has_idx() const { return store != nullptr; }
@@ -146,6 +159,14 @@ private:
     std::unique_ptr<kpool_layout> kpool_lay;
 
     std::array<uint32_t, LLAMA_MAX_SEQ> kpool_tab_ok_n = {}; // see kpool_tab_ok
+
+    // the KV store, null without a directory or where it cannot run; declared after the caches' members so it is
+    // destroyed (its thread joined) first
+    std::unique_ptr<llama_kv_store> kv_store;
+    std::array<bool, LLAMA_MAX_SEQ> kv_store_full = {};   // the sequence's blocks are all to be committed again
+    // the store must not read cells about to change: wait for its copies, then forget the blocks of seq from position p0
+    // on (seq < 0: every sequence); full = they come back all at once (a restore, a copy)
+    void kv_store_edit(llama_seq_id seq, llama_pos p0, bool full);
 
     // drop seq_id's grouping (every sequence's if seq_id < 0), so the next update groups its cells from scratch without
     // pooling anything again: after a restore placed the sequence in other cells

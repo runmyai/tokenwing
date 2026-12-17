@@ -2263,6 +2263,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--kv-store-dir"}, "DIR",
+        "a directory for the sparse-attention KV store: a copy of those layers' finished KV blocks in RAM and in a file per "
+        "sequence (Qwen4-type models; the files are removed when the context ends; default: none)",
+        [](common_params & params, const std::string & value) {
+            params.kv_store_dir = value;
+        }
+    ).set_env("LLAMA_ARG_KV_STORE_DIR"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

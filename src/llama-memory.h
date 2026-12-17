@@ -4,6 +4,7 @@
 #include "llama-graph.h"
 
 #include <map>
+#include <string>
 #include <memory>
 #include <functional>
 #include <vector>
@@ -29,6 +30,11 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // the sparse-attention KV store's directory (llama_context_params::kv_store_dir), empty = none, and whether the expert
+    // reader has reads in flight (the store's file writes wait for it), may be empty
+    std::string           kv_store_dir;
+    std::function<bool()> io_busy;
 };
 
 // Whether the last failed allocation of a context's memory (KV cache, recurrent state, compute buffers) was in device memory, not host
@@ -140,6 +146,19 @@ struct llama_memory_i {
 
     // simulate full cache, used for allocating worst-case compute buffers
     virtual llama_memory_context_ptr init_full() = 0;
+
+    // the device finished every step launched so far (llama_context::synchronize): a memory that copies data off the
+    // device (the sparse-attention KV store) may take it now
+    virtual void device_done() {}
+
+    // inside a call: model layers [il_from, il_to) are final for this call once evs have completed (a layer-by-layer prompt's
+    // finished layer group); wants_layer_events: whether the memory takes them at all (the caller records events only then)
+    virtual bool wants_layer_events() const { return false; }
+    // wait until nothing of the memory's own works on the device's data (before the caller frees the events it was given)
+    virtual void device_wait() {}
+    virtual void device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) {
+        GGML_UNUSED(il_from); GGML_UNUSED(il_to); GGML_UNUSED(evs);
+    }
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update

@@ -1258,6 +1258,17 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+bool llama_kv_cache::get_layer_tensors(int32_t il, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v) const {
+    const auto it = map_layer_ids.find(il);
+    if (it == map_layer_ids.end()) {
+        return false;
+    }
+    const auto & L = layers[it->second];
+    k = L.k_stream;
+    v = L.v_stream;
+    return !k.empty() && k.size() == v.size();
+}
+
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
     const int32_t ikv = map_layer_ids.at(il);
 

@@ -151,6 +151,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_depth = 0;   // > 0 while a decode call runs (llama_context::synchronize)
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -452,6 +453,7 @@ private:
     // backend they are recorded on
     bool                              lm_complete = false;
     std::vector<ggml_backend_event_t> lm_evs;
+    std::vector<ggml_backend_event_t> kvs_evs;   // per layer group and GPU backend: the KV store's 'group done' marks
     ggml_backend_t                    lm_ev_be = nullptr;
     void lm_signal_done(int il_from, int il_to);   // lm_layer_done for the streamed layers of [il_from, il_to)
 

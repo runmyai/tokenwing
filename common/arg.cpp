@@ -5764,6 +5764,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_MOE_TRACE}));
     add_opt(common_arg(
+        {"--attn-picks"},
+        "llama-moe-trace: instead of the experts, record which pooled key blocks every sparse-attention layer picks for\n"
+        "every token (the indexer's top_k), to <prefix>.attn.bin + <prefix>.attn.json; only the last prompt token is an output",
+        [](common_params & params) {
+            params.moe_trace_attn_picks = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_MOE_TRACE}));
+    add_opt(common_arg(
         {"--routing-topk"}, "N",
         "llama-moe-trace: also dump the top N router scores and expert ids of every layer, in a\n"
         "compact per-token form (~2.9 KB/token on Flash). N must be >= n_expert_used",

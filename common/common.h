@@ -795,6 +795,7 @@ struct common_params {
     // common params
     std::string out_file; // output filename for all example programs
     bool moe_trace_dump_router_input = false; // llama-moe-trace: also dump the router input
+    bool moe_trace_attn_picks        = false; // llama-moe-trace: record the sparse-attention layers' picked blocks instead
     // llama-moe-trace: also dump the top-N router scores/ids per layer,
     // 0 = off. The selection bias is added, because that is what the router selects on.
     int32_t moe_trace_routing_topk = 0;

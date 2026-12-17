@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,13 @@ struct moe_trace {
     std::vector<uint16_t> hin;   // [n_rows, n_moe, n_embd] float16
 
     llama_context * ctx = nullptr;
+
+    // --attn-picks: the picked pooled key blocks of every sparse-attention layer, streamed to a file as they come.
+    // A record = int32 {layer, position of its first token, tokens, picks per token} + picks [tokens][picks] int32.
+    // Each layer is computed in token order, so a running token count per layer gives the positions.
+    FILE *                 attn = nullptr;
+    std::map<int, int64_t> attn_pos;
+    int                    attn_k = 0;
 
     bool        failed = false;
     std::string err;
@@ -155,6 +163,36 @@ static int moe_index(const moe_trace & tr, int il) {
 // the rows of the graph being captured start at tr.n_rows; a new graph (a new micro
 // batch) is recognized when a layer arrives after the last layer of the previous graph.
 // MoE layers are always computed in layer order, also across backend splits.
+static const char * const NAME_ATTN_TOPK = "indexer_top_k-";
+
+static bool attn_picks_cb(moe_trace & tr, ggml_tensor * t, const char * name, bool ask) {
+    if (strncmp(name, NAME_ATTN_TOPK, strlen(NAME_ATTN_TOPK)) != 0) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    const int il = atoi(name + strlen(NAME_ATTN_TOPK));
+    if (t->type != GGML_TYPE_I32 || t->ne[1] < 1) {
+        return trace_fail(tr, "tensor " + std::string(name) + " has an unexpected shape or type");
+    }
+    const int32_t k = (int32_t) t->ne[0];
+    const int32_t n = (int32_t) t->ne[1];
+    tr.attn_k = std::max(tr.attn_k, (int) k);
+
+    std::vector<int32_t> rows((size_t) k * n);
+    // the scheduler has just synchronized the backend that computed t, no extra sync needed
+    read_rows(t, rows.data(), k * sizeof(int32_t), n);
+
+    int64_t & pos = tr.attn_pos[il];
+    const int32_t head[4] = { il, (int32_t) pos, n, k };
+    if (fwrite(head, sizeof(head), 1, tr.attn) != 1 || fwrite(rows.data(), sizeof(int32_t), rows.size(), tr.attn) != rows.size()) {
+        return trace_fail(tr, "cannot write the attention picks");
+    }
+    pos += n;
+    return true;
+}
+
 static bool moe_trace_cb(ggml_tensor * t, bool ask, void * ud) {
     moe_trace & tr = *(moe_trace *) ud;
 
@@ -163,6 +201,10 @@ static bool moe_trace_cb(ggml_tensor * t, bool ask, void * ud) {
     }
 
     const char * name = ggml_get_name(t);
+
+    if (tr.attn) {
+        return attn_picks_cb(tr, t, name, ask);
+    }
 
     bool        is_topk = false;
     const char * suffix = nullptr;
@@ -356,6 +398,13 @@ int main(int argc, char ** argv) {
     }
 
     params.warmup            = false;
+    if (params.moe_trace_attn_picks) {
+        tr.attn = fopen((params.out_file + ".attn.bin").c_str(), "wb");
+        if (!tr.attn) {
+            LOG_ERR("%s: cannot open '%s.attn.bin' for writing\n", __func__, params.out_file.c_str());
+            return 1;
+        }
+    }
     params.cb_eval           = moe_trace_cb;
     params.cb_eval_user_data = &tr;
 
@@ -498,7 +547,9 @@ int main(int argc, char ** argv) {
         tool_batch_clear(batch);
 
         for (int i = 0; i < n; i++) {
-            tool_batch_add(batch, tokens[off + i], off + i, { 0 }, true);
+            // (--attn-picks: every layer picks for every row whether or not it is an output - the last layer is cut to the
+            // output rows only after its attention - so only the last prompt token needs logits)
+            tool_batch_add(batch, tokens[off + i], off + i, { 0 }, !tr.attn || off + i == n_prompt - 1);
         }
 
         batch.n_tokens = n;
@@ -574,6 +625,39 @@ int main(int argc, char ** argv) {
     if (tr.failed) {
         LOG_ERR("%s: trace failed: %s\n", __func__, tr.err.c_str());
         return 1;
+    }
+
+    if (tr.attn) {
+        const bool closed = fclose(tr.attn) == 0;
+        tr.attn = nullptr;
+        if (!closed || tr.attn_pos.empty()) {
+            LOG_ERR("%s: %s\n", __func__, closed ? "no sparse-attention layer was recorded" : "cannot write the attention picks");
+            return 1;
+        }
+        std::vector<int> layers;
+        for (const auto & [il, n] : tr.attn_pos) {
+            // a piece computed twice (a retried call) or a missing one would shift every later position
+            if (n != (int64_t) trace_ids.size()) {
+                LOG_ERR("%s: layer %d recorded %lld tokens, %zu were processed\n", __func__, il, (long long) n, trace_ids.size());
+                return 1;
+            }
+            layers.push_back(il);
+        }
+        common_json root = common_json::object();
+        root["model"]    = tr.model_path;
+        root["layers"]   = layers;
+        root["n_prompt"] = n_prompt;
+        root["n_decode"] = n_decode;
+        root["k_max"]    = tr.attn_k;
+        root["note"]     = "a pick is a pool index; for one sequence starting at position 0, pool i holds positions "
+                           "4i..4i+3, and a token at position p sees pools 0..(p+1)/4-1: higher picks are unused slots";
+        const std::string text = root.dump(1) + "\n";
+        if (!write_file(params.out_file + ".attn.json", text.data(), text.size())) {
+            return 1;
+        }
+        LOG_INF("%s: recorded the picks of %zu sparse-attention layers for %zu tokens (%d prompt, %d decode) in %.2f s\n",
+                __func__, layers.size(), trace_ids.size(), n_prompt, n_decode, t_s);
+        return 0;
     }
 
     tr.n_rows += tr.n_tok_graph;

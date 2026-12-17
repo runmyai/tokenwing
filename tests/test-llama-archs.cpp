@@ -11,6 +11,7 @@
 #include "../src/llama-arch.h"
 #include "../src/llama-model-saver.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -724,6 +725,86 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// qwen4exp: the first half saved as a sequence state and restored into a fresh context must give the second half the logits of
+// the reference; and an indexer section from an older layout (a per-token cache, which starts with its stream count, 1) must be
+// refused with the sequence left empty. Returns the nmse of the restored run, or -1 when the old section was not refused.
+static double check_state_roundtrip(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const uint32_t n_tokens = tokens.size();
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx           = 0;
+    ctx_params.n_threads       = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.n_ubatch        = 64;
+
+    auto new_ctx = [&]() {
+        llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+        if (!lctx) {
+            throw std::runtime_error("failed to create llama context");
+        }
+        return lctx;
+    };
+
+    // the first half, then its state
+    llama_context_ptr ctx_a = new_ctx();
+    common_batch batch(ctx_a.get());
+    for (uint32_t pos = 0; pos < n_tokens/2; pos++) {
+        batch.add(tokens[pos], pos, 0, false);
+    }
+    if (llama_process(ctx_a.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    std::vector<uint8_t> state(llama_state_seq_get_size(ctx_a.get(), 0));
+    if (llama_state_seq_get_data(ctx_a.get(), state.data(), state.size(), 0) != state.size()) {
+        throw std::runtime_error("failed to save the sequence state");
+    }
+
+    // an older indexer section: the section's first word is the store's tag ("IPB1"), the last one written
+    std::vector<uint8_t> old = state;
+    const uint8_t tag[4] = { 'I', 'P', 'B', '1' };
+    auto it = std::find_end(old.begin(), old.end(), tag, tag + 4);
+    GGML_ASSERT(it != old.end());
+    const uint32_t one = 1;
+    memcpy(&*it, &one, sizeof(one));
+    llama_context_ptr ctx_old = new_ctx();
+    if (llama_state_seq_set_data(ctx_old.get(), old.data(), old.size(), 0) != 0 ||
+            llama_memory_seq_pos_max(llama_get_memory(ctx_old.get()), 0) != -1) {
+        return -1.0;
+    }
+
+    // restored, then the second half - into a context that holds another chat in the same sequence (a different number of
+    // tokens), so the restore replaces cells the indexer's layout already knew
+    llama_context_ptr ctx_b = new_ctx();
+    {
+        common_batch other(ctx_b.get());
+        for (uint32_t pos = 0; pos < n_tokens/2 + 3; pos++) {
+            other.add(tokens[n_tokens - 1 - pos], pos, 0, false);
+        }
+        if (llama_process(ctx_b.get(), LLAMA_PROCESS_TYPE_DECODE, other.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        llama_memory_seq_rm(llama_get_memory(ctx_b.get()), 0, -1, -1);
+    }
+    if (llama_state_seq_set_data(ctx_b.get(), state.data(), state.size(), 0) != state.size()) {
+        throw std::runtime_error("failed to restore the sequence state");
+    }
+    common_batch batch_b(ctx_b.get());
+    for (uint32_t pos = n_tokens/2; pos < n_tokens; pos++) {
+        batch_b.add(tokens[pos], pos, 0, true);
+    }
+    if (llama_process(ctx_b.get(), LLAMA_PROCESS_TYPE_DECODE, batch_b.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    std::vector<float> logits;
+    for (uint32_t i = 0; i < n_tokens - n_tokens/2; i++) {
+        const float * logits_ith = llama_get_logits_ith(ctx_b.get(), i);
+        logits.insert(logits.end(), logits_ith, logits_ith + n_vocab);
+    }
+    const std::vector<float> ref(logits_ref.begin() + (size_t) (n_tokens/2)*n_vocab, logits_ref.end());
+    return nmse(ref, logits);
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1116,6 +1197,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                            const double nmse_state = check_state_roundtrip(model_and_ctx_dev.first.get(), tokens, logits_dev);
+                            if (!(nmse_state >= 0.0 && nmse_state <= 1e-4)) {
+                                if (test_ok) {
+                                    status_nmse = nmse_state < 0.0 ? "\033[1;31mFAIL\033[0m (old state accepted)" : "\033[1;31mFAIL\033[0m (state)";
                                 }
                                 test_ok = false;
                             }

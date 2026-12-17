@@ -11,8 +11,9 @@
 // llama_memory_hybrid_idx
 //
 
-// llama_memory_hybrid plus a third cache with one indexer key per token, for block-sparse attention (qwen4exp QSA)
-// the indexer is a side buffer over the attention cells: same size, padding, streams and slots, so cell j is one token in both
+// llama_memory_hybrid plus the indexer's store, for block-sparse attention (qwen4exp QSA): per sparse-attention layer, the
+// pooled key of every complete block of kpool tokens (one row per block, in each sequence's block order) and a ring of the
+// recent raw keys, the only raw keys pooling still reads. The blocks follow the attention cache's cells.
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
@@ -35,6 +36,7 @@ public:
                  uint32_t   n_rs_seq,
                      bool   offload,
                      bool   unified,
+                 uint32_t   n_ubatch,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
@@ -76,7 +78,20 @@ public:
     // llama_memory_hybrid_idx specific API
     //
 
-    llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+    // whether the model carries an indexer
+    bool has_idx() const { return store != nullptr; }
+
+    // The store, per sparse-attention layer il:
+    //   pooled: [indexer_head_size, pool_rows*n_seq_max + spare + 1] - the pooled key of block k of sequence s in row
+    //           s*pool_rows + k; then the spare rows that the padded new entries of a ubatch write; the last row stays zero
+    //   raw:    [indexer_head_size, raw_rows*n_seq_max] - the raw key of the token of rank r of sequence s in row
+    //           s*raw_rows + r % raw_rows (rank = place in the sequence's cells, sorted by position)
+    ggml_tensor * get_idx_pooled(int32_t il) const;
+    ggml_tensor * get_idx_raw   (int32_t il) const;
+    uint32_t get_idx_pool_rows() const;
+    uint32_t get_idx_raw_rows () const;
+    uint32_t get_idx_spare_row() const; // the first spare row of pooled
+    uint32_t get_idx_zero_row () const; // the last row of pooled, never written
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -114,14 +129,18 @@ private:
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
     void state_drop(llama_seq_id seq_id);
 
-    // the indexer cache holds one key head per layer, so it needs its own hparams:
-    // llama_kv_cache keeps a reference to what it is given
     llama_hparams hparams_idx;
 
-    const std::unique_ptr<llama_kv_cache> mem_idx;
+    // the indexer's store, see get_idx_pooled; null without an indexer
+    struct idx_store;
+    std::unique_ptr<idx_store> store;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    // drop seq_id's grouping (every sequence's if seq_id < 0), so the next update groups its cells from scratch without
+    // pooling anything again: after a restore placed the sequence in other cells
+    void kpool_layout_forget(llama_seq_id seq_id);
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -134,19 +153,21 @@ private:
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
+    // one sparse-attention layer's store, as graph ops
     class kpool_access {
     public:
-        ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
-        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
-        ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * write_raw(ggml_tensor * values, ggml_tensor * rows) const; // raw keys into the ring
+        ggml_tensor * gather_raw(ggml_tensor * rows) const;                      // raw keys of the given ring rows (F32)
+        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * rows) const;
+        ggml_tensor * gather_pooled(ggml_tensor * rows) const;                   // pooled keys of the given rows (F32)
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled) : ctx(ctx), raw(raw), pooled(pooled) {}
 
         ggml_context * ctx;
-        ggml_tensor  * key_gate;
+        ggml_tensor  * raw;
         ggml_tensor  * pooled;
     };
 
@@ -188,8 +209,8 @@ public:
     // llama_memory_hybrid_idx_context specific API
     //
 
-    // nullptr with no indexer
-    const llama_kv_cache_context * get_idx() const;
+    // whether the model carries an indexer
+    bool has_idx() const { return mem != nullptr && mem->has_idx(); }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
@@ -197,7 +218,11 @@ public:
     // glm5-next and qwen4exp, complete pools of kpool cells per sequence, scored as whole pools.
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
-    kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+    kpool_access get_kpool_access(ggml_context * ctx, int32_t il) const;
+    // the raw keys this ubatch writes: n_seq_id[i] of them for token i (one per sequence), see set_input_raw
+    uint32_t get_n_raw(const llama_ubatch & ubatch) const;
+    // raw_src (I32 [n_raw]): the ubatch token each written raw key is; raw_rows (I64 [n_raw]): its row in the raw ring
+    void set_input_raw(ggml_tensor * raw_src, ggml_tensor * raw_rows, const llama_ubatch * ubatch) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
@@ -207,16 +232,13 @@ public:
 private:
     llama_memory_hybrid_idx * mem = nullptr;
 
-    // streams per ubatch, read from the slot infos before ctx_idx takes them
+    // streams per ubatch, read from the slot infos
     // declared first, so it is initialised while sinfos_idx is still intact
     const std::vector<uint32_t> ns_ubatch;
 
     // the indexer cells of each ubatch, kept for pools in cache order (qwen4exp): token s*n + i of ubatch u
     // sits in cell idxs[s][i] of stream strm[s] of sinfos_kpool[u], and several cells can share a position
     const slot_info_vec_t sinfos_kpool;
-
-    // null unless the model has an indexer
-    const llama_memory_context_ptr ctx_idx;
 
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;

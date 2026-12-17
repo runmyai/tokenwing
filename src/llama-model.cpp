@@ -1560,14 +1560,27 @@ struct llama_moe_stream_srv_terms {
     int64_t stage   = 0;   // the in-call checkpoints' staging (--ctx-checkpoints + 1 snapshots), kept
 };
 
-// The bytes per token, on one attention layer, of a sparse-attention indexer's own cache (llama_memory_hybrid_idx, which
-// create_memory builds for qwen4exp: one key row of indexer_head_size x the k-pool row's slots per token, in the K cache type, no
-// V); 0 for a model without one. The KV cache sizes below add it on the layers that have it (the attention layers)
+// The bytes per token, on one attention layer, of a sparse-attention indexer's store (llama_memory_hybrid_idx, which
+// create_memory builds for qwen4exp): one pooled key of indexer_head_size per kpool tokens, in the K cache type, rounded up;
+// 0 for a model without one. The KV cache sizes below add it on the layers that have it (the attention layers). The store's
+// fixed rows per sequence (the raw-key ring and the padding, llama_moe_stream_idx_fixed) come on top
 static int64_t llama_moe_stream_idx_row(const llama_hparams & hp, llm_arch arch, ggml_type tk) {
-    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_head_size == 0) {
+    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_head_size == 0 || hp.indexer_kpool == 0) {
         return 0;
     }
-    return (int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size*(hp.indexer_kpool > 0 ? hp.indexer_kpool_row : 1));
+    return ((int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size) + hp.indexer_kpool - 1)/hp.indexer_kpool;
+}
+
+// The store's rows beside the pooled keys, per attention layer: per sequence the raw-key ring (n_ubatch + kpool + n_rs_seq rows)
+// and 64 rows of padding, plus the spare rows a ubatch's padded entries write and the zero row (llama_memory_hybrid_idx)
+static int64_t llama_moe_stream_idx_fixed(const llama_hparams & hp, llm_arch arch, ggml_type tk, uint32_t n_ubatch, uint32_t n_seq, uint32_t n_rs_seq) {
+    if (llama_moe_stream_idx_row(hp, arch, tk) == 0) {
+        return 0;
+    }
+    const int64_t kpool = hp.indexer_kpool;
+    const int64_t ring  = GGML_PAD((int64_t) n_ubatch + kpool + n_rs_seq, kpool);
+    const int64_t rows  = (int64_t) n_seq*(ring + 64) + n_ubatch/kpool + n_seq + 1;
+    return rows*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
 }
 
 static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hparams & hp, llm_arch arch, const llama_moe_stream_srv & srv) {
@@ -1587,7 +1600,13 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
             continue;
         }
         const int64_t kv_row = (int64_t) ggml_row_size(tk, hp.n_embd_k_gqa(il)) + (int64_t) ggml_row_size(tv, hp.n_embd_v_gqa(il)) +
-                llama_moe_stream_idx_row(hp, arch, tk);   // (the indexer's rows are saved with the state too)
+                llama_moe_stream_idx_row(hp, arch, tk);   // (the indexer's pooled rows are saved with the state too)
+        if (llama_moe_stream_idx_row(hp, arch, tk) > 0) {
+            // every state, a snapshot's too, carries the sequence's raw-key ring (llama_memory_hybrid_idx::state_write)
+            const int64_t kpool = hp.indexer_kpool;
+            const uint32_t n_ub = srv.n_ubatch > 0 ? srv.n_ubatch : 512u;
+            t.snap += GGML_PAD((int64_t) n_ub + kpool, kpool)*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
+        }
         if (hp.is_swa(il) && !srv.swa_full) {
             // the window cannot be rolled back. A sequence's state writes only the cells inside the window
             // (llama_kv_cache::state_write skips the SWA-masked ones), n_swa per layer - not n_swa + n_ubatch, the cache's size;
@@ -1655,8 +1674,12 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const uint32_t kv_size = swa ? GGML_PAD(std::min(n_ctx_seq, hp.n_swa*(unified ? n_seq : 1) + n_ubatch), 256) : n_ctx_seq;
     const int64_t  k = (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_k, hp.n_embd_k_gqa(il));
     const int64_t  v = hp.is_mla() ? 0 : (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_v, hp.n_embd_v_gqa(il));   // (MLA: V is a view of K)
-    const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, (ggml_type) p.moe_stream_ctx_type_k);   // the indexer cache: as long as the KV cache
-    return (k + v + idx)*(int64_t) kv_size*(int64_t) n_stream;
+    // the indexer store: a region of pooled rows per sequence (kv_size / kpool each, unified or not) and its fixed rows
+    const ggml_type tk_idx = (ggml_type) p.moe_stream_ctx_type_k;
+    const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, tk_idx)*(int64_t) kv_size*(int64_t) n_seq +
+            llama_moe_stream_idx_fixed(hp, arch, tk_idx, n_ubatch, n_seq,
+                    llm_arch_supports_rs_rollback(arch) ? p.moe_stream_ctx_rs_seq : 0);
+    return (k + v)*(int64_t) kv_size*(int64_t) n_stream + idx;
 }
 
 // the bytes to add to the non-pool memory for it (0 when it fits in the reserve's headroom), and the start-up line
@@ -4718,6 +4741,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* n_rs_seq          */ cparams.n_rs_seq,
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
+                            /* n_ubatch          */ cparams.n_ubatch,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx));

@@ -908,6 +908,8 @@ void llama_memory_hybrid_idx_context::set_input_raw(ggml_tensor * raw_src, ggml_
     const auto &   sinfo = sinfos_kpool[i_cur];
     const uint32_t n_tps = (uint32_t) sinfo.size();
     const uint32_t R     = mem->get_idx_raw_rows();
+    // the ring holds a whole ubatch and the block before it: a bigger ubatch would overwrite raw keys it still pools
+    GGML_ASSERT(ubatch->n_tokens + mem->get_kpool() <= R && "a ubatch larger than the raw-key ring");
 
     int32_t * src  = (int32_t *) raw_src->data;
     int64_t * rows = (int64_t *) raw_rows->data;

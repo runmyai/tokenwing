@@ -2013,6 +2013,78 @@ uint64_t cd_mix(uint64_t h, const void * data, size_t n) {
     return r;
 }
 
+// cd_mix over n bytes that arrive in pieces: the same value as one cd_mix call over all of them (n seeds it, so it is
+// given first), so a state written or read a piece at a time keeps the file's checksum - and its bytes - unchanged
+struct cd_mix_stream {
+    static constexpr uint64_t K1 = 0x9E3779B97F4A7C15ull, K2 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t a = 0, c = 0;
+    uint8_t  carry[16] = {};
+    size_t   n_carry = 0;
+
+    void begin(uint64_t h, uint64_t n) {
+        a = h ^ (n * K2);
+        c = h + K1;
+        n_carry = 0;
+    }
+    void word(const uint8_t * b) {
+        uint64_t w0, w1;
+        memcpy(&w0, b, 8);
+        memcpy(&w1, b + 8, 8);
+        a = cd_rotl(a ^ (w0 * K2), 31) * K1;
+        c = cd_rotl(c ^ (w1 * K2), 29) * K1;
+    }
+    void update(const void * data, size_t len) {
+        const uint8_t * b = (const uint8_t *) data;
+        if (n_carry > 0) {
+            const size_t take = std::min(16 - n_carry, len);
+            memcpy(carry + n_carry, b, take);
+            n_carry += take; b += take; len -= take;
+            if (n_carry < 16) {
+                return;
+            }
+            word(carry);
+            n_carry = 0;
+        }
+        for (; len >= 16; b += 16, len -= 16) {
+            word(b);
+        }
+        memcpy(carry, b, len);
+        n_carry = len;
+    }
+    uint64_t finish() {
+        for (size_t i = 0; i < n_carry; i++) {
+            a = (a ^ carry[i]) * 0x100000001B3ull;
+        }
+        uint64_t r = a ^ cd_rotl(c, 17);
+        r ^= r >> 33; r *= K2; r ^= r >> 29;
+        return r;
+    }
+};
+
+// the pieces of a streamed state, bounded so the server never holds a whole context in memory
+static constexpr size_t CD_STATE_PIECE = 32u*1024*1024;
+
+// checked once: cd_mix_stream over pieces of every split must equal one cd_mix call
+static bool cd_mix_stream_check() {
+    std::vector<uint8_t> d(1000);
+    for (size_t i = 0; i < d.size(); i++) {
+        d[i] = (uint8_t) (i*131 + 7);
+    }
+    for (size_t n : { (size_t) 0, (size_t) 15, (size_t) 16, (size_t) 17, (size_t) 1000 }) {
+        for (size_t step : { (size_t) 1, (size_t) 3, (size_t) 16, (size_t) 37, (size_t) 1000 }) {
+            cd_mix_stream st;
+            st.begin(0x1234, n);
+            for (size_t i = 0; i < n; i += step) {
+                st.update(d.data() + i, std::min(step, n - i));
+            }
+            if (st.finish() != cd_mix(0x1234, d.data(), n)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // writes (f) or only counts (f == nullptr); while `hashing`, every piece also goes into the checksum
 struct cd_writer {
     FILE *   f       = nullptr;
@@ -2034,6 +2106,22 @@ struct cd_writer {
     }
     template <typename T> void put(const T & v) { bytes(&v, sizeof(T)); }
     void blob(const std::vector<uint8_t> & v) { put<uint64_t>(v.size()); bytes(v.data(), v.size()); }
+
+    // a blob of len bytes written in pieces (stream_bytes), the same bytes and checksum as blob()
+    cd_mix_stream st = {};
+    void stream_begin(uint64_t len) { put<uint64_t>(len); if (hashing) { st.begin(hash, len); } }
+    void stream_bytes(const void * p, size_t len) {
+        if (hashing && len > 0) {
+            const int64_t t0 = ggml_time_us();
+            st.update(p, len);
+            t_hash_us += ggml_time_us() - t0;
+        }
+        if (f) {
+            ok = ok && (len == 0 || fwrite(p, 1, len, f) == len);
+        }
+        n += len;
+    }
+    void stream_end() { if (hashing) { hash = st.finish(); } }
 };
 
 // every length is checked against the bytes left in the file before anything is allocated
@@ -2064,6 +2152,22 @@ struct cd_reader {
         v.resize(len);
         bytes(v.data(), len);
     }
+
+    // a blob whose length was read with get(), read in pieces (stream_bytes): the same checksum as blob()
+    cd_mix_stream st = {};
+    void stream_begin(uint64_t len) { if (hashing) { st.begin(hash, len); } }
+    bool stream_bytes(void * p, uint64_t len) {
+        if (!ok || len > left()) { ok = false; return false; }
+        ok = len == 0 || fread(p, 1, len, f) == len;
+        pos += len;
+        if (ok && hashing && len > 0) {
+            const int64_t t0 = ggml_time_us();
+            st.update(p, len);
+            t_hash_us += ggml_time_us() - t0;
+        }
+        return ok;
+    }
+    void stream_end() { if (hashing) { hash = st.finish(); } }
 };
 
 void cd_put_header(cd_writer & w, const cd_header & h) {
@@ -2739,21 +2843,10 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     // writeback memory before and after, for the slow saves (dirty-page throttling or the file system's writeback?)
     int64_t mi_dirty0 = 0, mi_wb0 = 0;
     cd_meminfo(mi_dirty0, mi_wb0);
-    const int64_t t_copy0 = ggml_time_us();
-    server_prompt_data data;
-    try {
-        data.main.resize(size_tgt);
-        data.drft.resize(size_dft);
-    } catch (const std::exception &) {
-        SRV_ERR("cache-disk: not saved: cannot allocate %.1f MB for the state\n", (size_tgt + size_dft)/1e6);
-        return false;
-    }
-    if (llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt ||
-        (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
-        SRV_ERR("%s", "cache-disk: not saved: the state could not be read from the context\n");
-        return false;
-    }
-    const int64_t t_copy = ggml_time_us() - t_copy0;
+    // the main and the draft state go into the file a piece at a time while it is written (no buffer of a whole context)
+    static const bool mix_ok = cd_mix_stream_check();
+    GGML_ASSERT(mix_ok && "cd_mix_stream differs from cd_mix");
+    int64_t t_copy = 0;
     int64_t t_open = 0, t_write = 0, t_fsync = 0, t_close = 0, t_evict = 0, t_rename = 0, t_dirsync = 0;
 
     const std::string path = (fs::path(dir) / name).string();
@@ -2797,8 +2890,35 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
         for (const int64_t pos : disk_pos) {
             w.put<int64_t>(pos);
         }
-        w.blob(data.main);
-        w.blob(data.drft);
+        // the main and the draft state, streamed as blobs (the writer's own time is the file write; the rest of each call is
+        // the copy out of the context). An empty blob is a plain blob(): it leaves the checksum as the file format has it
+        struct state_sink { cd_writer * w; int64_t t_us; };
+        state_sink sink { &w, 0 };
+        const auto put_piece = [](const void * data, size_t size, void * ud) -> bool {
+            auto * sk = (state_sink *) ud;
+            const int64_t t0 = ggml_time_us();
+            sk->w->stream_bytes(data, size);
+            sk->t_us += ggml_time_us() - t0;
+            return sk->w->ok;
+        };
+        const int64_t t_state0 = ggml_time_us();
+        const auto put_state = [&](llama_context * ctx, size_t size, const char * what) {
+            if (size == 0) {
+                w.blob(std::vector<uint8_t>());
+                return;
+            }
+            w.stream_begin(size);
+            const size_t got = llama_state_seq_get_data_cb(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE, put_piece, &sink, CD_STATE_PIECE);
+            w.stream_end();
+            if (w.ok && got != size) {
+                SRV_ERR("cache-disk: the %s state could not be read from the context (%zu of %zu B)\n", what, got, size);
+                w.ok = false;
+            }
+        };
+        put_state(ctx_tgt, size_tgt, "main");
+        put_state(ctx_dft, ctx_dft ? size_dft : 0, "draft");
+        const int64_t t_main_copy = ggml_time_us() - t_state0 - sink.t_us;
+        t_copy += t_main_copy;
         w.hashing = false;
         w.put<uint64_t>(w.hash);
         w.bytes(CD_END, sizeof(CD_END));
@@ -2811,7 +2931,7 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
             err_write = errno;
             w.ok = false;
         }
-        t_write = ggml_time_us() - tp - w.t_hash_us;
+        t_write = ggml_time_us() - tp - w.t_hash_us - t_main_copy;
         tp = ggml_time_us();
 #ifndef _WIN32
         if (w.ok && fsync(fileno(f)) != 0) {
@@ -3016,14 +3136,20 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
     entry & e = index[pk.i];
     const std::string path = (std::filesystem::path(dir) / e.name).string();
 
-    // read and check the whole entry before touching the slot, so a bad file is refused without harm; every length is
-    // bounded by the bytes left in the file and by --cache-disk-gb, and an allocation failure is a refusal, never a crash.
-    // The main state (the largest piece next to the checkpoints) is read into memory that is not zero-filled first; the
-    // checkpoints are std::vector<uint8_t> (the server's own type), which a resize zero-fills
+    // the header and the checkpoints are read and checked before the slot is touched, so a bad header is refused without
+    // harm; every length is bounded by the bytes left in the file and by --cache-disk-gb, and an allocation failure is a
+    // refusal, never a crash. The main state (the largest part: a whole context) goes into the slot a piece at a time as it
+    // is read, with no buffer of its size; its checksum is known only at the file's end, so a damaged main state is found
+    // after the slot was written (RESTORE_FAILED: the caller clears the slot and the request re-reads). The checkpoints are
+    // std::vector<uint8_t> (the server's own type), which a resize zero-fills
+    static const bool mix_ok = cd_mix_stream_check();
+    GGML_ASSERT(mix_ok && "cd_mix_stream differs from cd_mix");
     server_prompt                  p_new;
-    std::unique_ptr<uint8_t[]>     main_buf;
     uint64_t                       main_len = 0;
-    std::vector<uint8_t>           drft;
+    bool                           touched  = false;   // the slot's memory was written
+    bool                           main_loaded = false;
+    bool                           drft_ok     = false;   // the draft state, as the server's draft context needs it
+    uint64_t                       drft_len    = 0;
     llama_tokens                   toks;
     bool ok        = false;
     bool transient = false;   // cannot open / replaced between the size and the open: tried again at the next lookup
@@ -3101,26 +3227,59 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                 if (r.ok && (main_len > r.left() || (sizeof(size_t) < 8 && main_len > SIZE_MAX))) {
                     r.ok = false;
                 }
-                if (r.ok) {
-                    main_buf.reset(new uint8_t[(size_t) main_len]);   // default-initialised: no zero fill
-                    r.bytes(main_buf.get(), main_len);
+                // a state blob of len bytes into ctx's slot sequence, a piece at a time as it is read
+                struct state_src { cd_reader * r; uint64_t left; };
+                const auto get_piece = [](void * dst, size_t size, void * ud) -> bool {
+                    auto * ms = (state_src *) ud;
+                    if (size > ms->left) {
+                        return false;   // the state asks for more than its blob holds
+                    }
+                    ms->left -= size;
+                    return ms->r->stream_bytes(dst, size);
+                };
+                const auto load_state = [&](llama_context * ctx, uint64_t len) {
+                    state_src src { &r, len };
+                    touched = true;
+                    r.stream_begin(len);
+                    const size_t got = llama_state_seq_set_data_cb(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE, get_piece, &src, CD_STATE_PIECE);
+                    const bool loaded = got == len && src.left == 0;
+                    if (!loaded) {
+                        r.ok = false;   // the reader stands inside the blob: the rest of the file cannot be read in step
+                    }
+                    r.stream_end();
+                    return loaded;
+                };
+                if (r.ok && main_len > 0) {
+                    main_loaded = load_state(ctx_tgt, main_len);
                 }
-                r.blob(drft);
+                r.get(drft_len);
+                if (r.ok && drft_len > r.left()) {
+                    r.ok = false;
+                }
+                if (r.ok && drft_len > 0 && ctx_dft) {
+                    drft_ok = load_state(ctx_dft, drft_len);
+                } else if (r.ok && drft_len > 0) {
+                    r.ok = false;   // a draft state this server has no context for (the header's settings normally refuse it first)
+                } else {
+                    drft_ok = !ctx_dft;
+                }
                 r.hashing = false;
                 t_hash_us = r.t_hash_us;
                 uint64_t sum = 0;
                 r.get(sum);
                 char end[8];
                 r.bytes(end, sizeof(end));
-                if (!r.ok || r.pos != fsize || memcmp(end, CD_END, sizeof(end)) != 0) {
+                if (touched && (!main_loaded || (drft_len > 0 && ctx_dft && !drft_ok))) {
+                    why = "the state did not load into the slot (damaged, or another engine's layout)";
+                } else if (!r.ok || r.pos != fsize || memcmp(end, CD_END, sizeof(end)) != 0) {
                     why = "truncated or damaged contents";
                 } else if (sum != r.hash) {
                     why = "checksum mismatch (the file was damaged or changed)";
                 } else if (main_len == 0) {
                     why = "an empty main state";   // set_data(.., 0) would "succeed" over the slot's old KV
-                } else if (!drft.empty() && !ctx_dft) {
+                } else if (drft_len > 0 && !ctx_dft) {
                     why = "it holds a draft state but this server has no draft context";
-                } else if (drft.empty() && ctx_dft) {
+                } else if (drft_len == 0 && ctx_dft) {
                     why = "this server has a draft context but the file holds no draft state";
                 } else {
                     ok = true;
@@ -3140,7 +3299,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
             e.why    = why;
         }
         SRV_WRN("cache-disk: refused %s: %s (left in place; %sthe request re-reads)\n", e.name.c_str(), why.c_str(),
-                transient ? "its index entry is checked again; " : "");
+                transient ? "its index entry is checked again; " : touched ? "the slot is cleared, " : "");
         if (transient) {
             // a file that is gone leaves the index; one that changed (e.g. replaced) is read again from its header, so a
             // stale entry cannot keep winning the lookup
@@ -3166,21 +3325,12 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                 index[ei] = std::move(fresh);
             }
         }
-        return RESTORE_REFUSED;
+        return touched ? RESTORE_FAILED : RESTORE_REFUSED;
     }
 
     // the RAM tier's restore (server_prompt_cache::load): the state into the slot's sequence, then the prompt
     try {
-        if (llama_state_seq_set_data_ext(ctx_tgt, main_buf.get(), (size_t) main_len, id_slot, 0) != main_len) {
-            SRV_ERR("cache-disk: failed to restore %s (%llu B) into the slot; the slot is cleared, the request re-reads\n", e.name.c_str(), (unsigned long long) main_len);
-            return RESTORE_FAILED;
-        }
-        main_buf.reset();
-        if (!drft.empty() &&
-            llama_state_seq_set_data_ext(ctx_dft, drft.data(), drft.size(), id_slot, 0) != drft.size()) {
-            SRV_ERR("cache-disk: failed to restore the draft state of %s; the slot is cleared, the request re-reads\n", e.name.c_str());
-            return RESTORE_FAILED;
-        }
+        // (the main and the draft state are in the slot already, read with the file)
         const size_t n_tok = toks.size();
         p_new.tokens = server_tokens(toks, tokens_new.has_mtmd);   // keeps the multimodal flag, as the RAM tier's clone() does
         prompt = std::move(p_new);

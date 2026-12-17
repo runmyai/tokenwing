@@ -760,6 +760,39 @@ static double check_state_roundtrip(llama_model * model, const std::vector<llama
         throw std::runtime_error("failed to save the sequence state");
     }
 
+    // the same state in pieces (a small piece size, so tensor data crosses many piece boundaries): the same bytes
+    struct pieces { std::vector<uint8_t> bytes; size_t pos = 0; size_t limit = SIZE_MAX; size_t max_call = 0; };
+    pieces streamed;
+    const auto put_piece = [](const void * data, size_t size, void * ud) -> bool {
+        auto * p = (pieces *) ud;
+        p->max_call = std::max(p->max_call, size);
+        p->bytes.insert(p->bytes.end(), (const uint8_t *) data, (const uint8_t *) data + size);
+        return true;
+    };
+    const auto get_piece = [](void * dst, size_t size, void * ud) -> bool {
+        auto * p = (pieces *) ud;
+        if (p->pos + size > std::min(p->bytes.size(), p->limit)) {
+            return false;
+        }
+        memcpy(dst, p->bytes.data() + p->pos, size);
+        p->pos += size;
+        return true;
+    };
+    if (llama_state_seq_get_data_cb(ctx_a.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, put_piece, &streamed, 1000) != state.size() ||
+            streamed.bytes != state || streamed.max_call > 1000) {
+        return -1.0;
+    }
+    // a source that ends part-way: refused, the sequence left empty
+    {
+        llama_context_ptr ctx_short = new_ctx();
+        pieces cut = streamed;
+        cut.limit = cut.bytes.size()/2;
+        if (llama_state_seq_set_data_cb(ctx_short.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, get_piece, &cut, 999) != 0 ||
+                llama_memory_seq_pos_max(llama_get_memory(ctx_short.get()), 0) != -1) {
+            return -1.0;
+        }
+    }
+
     // an older indexer section: the section's first word is the store's tag ("IPB1"), the last one written
     std::vector<uint8_t> old = state;
     const uint8_t tag[4] = { 'I', 'P', 'B', '1' };
@@ -786,7 +819,9 @@ static double check_state_roundtrip(llama_model * model, const std::vector<llama
         }
         llama_memory_seq_rm(llama_get_memory(ctx_b.get()), 0, -1, -1);
     }
-    if (llama_state_seq_set_data(ctx_b.get(), state.data(), state.size(), 0) != state.size()) {
+    // restored in pieces (another piece size than the save's)
+    streamed.pos = 0;
+    if (llama_state_seq_set_data_cb(ctx_b.get(), 0, LLAMA_STATE_SEQ_FLAGS_NONE, get_piece, &streamed, 999) != state.size()) {
         throw std::runtime_error("failed to restore the sequence state");
     }
     common_batch batch_b(ctx_b.get());

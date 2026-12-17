@@ -1554,7 +1554,7 @@ struct llama_moe_stream_srv_terms {
     int64_t snap    = 0;   // one context snapshot: the memory parts that cannot be rolled back (running states, SWA window)
     int64_t kv_tok  = 0;   // the attention layers' cache bytes per token of a saved state
     int64_t ckpts   = 0;   // --ctx-checkpoints x slots x snap
-    int64_t restore = 0;   // with --cache-disk: the largest state file in RAM (a full context, its snapshots), one at a time
+    int64_t restore = 0;   // with --cache-disk: a state file's snapshots and one piece of its main state, one file at a time
     int64_t need    = 0;   // the peak of both - the restoring slot's own snapshots are freed before the file is
                            // read, so that slot holds max(its snapshots, the restore buffer), the other slots their snapshots
     int64_t stage   = 0;   // the in-call checkpoints' staging (--ctx-checkpoints + 1 snapshots), kept
@@ -1618,7 +1618,9 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
     }
     // a model whose memory can all be rolled back makes no snapshots
     t.ckpts   = t.snap > 0 ? (int64_t) std::max(0, srv.n_ctx_checkpoints) * n_seq * t.snap : 0;
-    t.restore = srv.state_files ? t.snap * (1 + std::max(0, srv.n_ctx_checkpoints)) + t.kv_tok * n_ctx_seq : 0;
+    // the server streams a state file's main state through 32 MiB pieces (CD_STATE_PIECE in tools/server/server-task.cpp,
+    // llama_state_seq_get_data_cb / _set_data_cb), so only its snapshots and one piece are in RAM, not a whole context
+    t.restore = srv.state_files ? t.snap * (1 + std::max(0, srv.n_ctx_checkpoints)) + 32ll*1024*1024 : 0;
     const int64_t per_slot = n_seq > 0 ? t.ckpts / n_seq : 0;
     t.need    = t.ckpts - per_slot + std::max(per_slot, t.restore);
     // in-call checkpoints copy recurrent rows (llama_context::call_checkpoints_ok needs the hybrid memory's recurrent part),

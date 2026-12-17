@@ -175,6 +175,10 @@ struct llama_context {
     size_t get_call_checkpoint(llama_pos pos, uint8_t * dst, size_t size);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
 
+    // the same bytes through a callback, piece_size bytes at most per call (llama_state_seq_get_data_cb / _set_data_cb)
+    size_t state_seq_get_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_write_fn fn, void * ud, size_t piece_size);
+    size_t state_seq_set_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_read_fn  fn, void * ud, size_t piece_size);
+
     bool state_load_file(
             const char * filepath,
            llama_token * tokens_out,

@@ -1260,6 +1260,30 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // The same bytes as llama_state_seq_get_data_ext / set_data_ext, passed through a callback in pieces of at most
+    // piece_size bytes (tensor data is copied off / onto the device one piece at a time), so no buffer holds the whole state.
+    // A callback returns false to stop: the call then returns 0 (a failed read leaves the sequence empty, as a failed
+    // llama_state_seq_set_data_ext does). The read side must hand back exactly the bytes the write side passed.
+    // LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported here (returns 0).
+    typedef bool (*llama_state_write_fn)(const void * data, size_t size, void * user_data);
+    typedef bool (*llama_state_read_fn)(void * dst, size_t size, void * user_data);
+
+    LLAMA_API size_t llama_state_seq_get_data_cb(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+            llama_state_write_fn   write_fn,
+                            void * user_data,
+                          size_t   piece_size);
+
+    LLAMA_API size_t llama_state_seq_set_data_cb(
+            struct llama_context * ctx,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags,
+             llama_state_read_fn   read_fn,
+                            void * user_data,
+                          size_t   piece_size);
+
     // Checkpoints taken inside one decode call (llama-server's context checkpoints without cutting the
     // prompt into several calls). Only with --moe-stream-layer-major 1, one sequence per call, no recurrent rollback snapshots.
     //  - llama_call_checkpoints_ok: whether the next call can take them

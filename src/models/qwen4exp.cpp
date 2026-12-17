@@ -996,7 +996,7 @@ public:
     ggml_tensor * k_rot         = nullptr; // F32 [idx_dim, idx_dim] optional Hadamard rotation for quantized keys
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         store row of each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
-    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], or I32 [2, n_tokens]: each token's visible pools as (start, count)
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   ring rows of the members of the blocks to re-pool this ubatch
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
@@ -1030,7 +1030,23 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->k_rot      = mctx_hyb->get_attn()->build_input_k_rot(ctx0, (int32_t) hparams.indexer_head_size);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // a token sees one run of pools (its sequence's, up to its own place), so the mask is a (start, count) pair per token
+    // where every sparse-attention layer's device reads that form; else the full f16 row (filled per pool and token)
+    bool mask_range = true;
+    {
+        ggml_tensor * q = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hparams.indexer_head_size, hparams.indexer_n_head, n_tokens);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hparams.indexer_head_size, 1, n_pool);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.indexer_n_head, n_tokens);
+        ggml_tensor * m = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
+        ggml_tensor * probe = ggml_lightning_indexer(ctx0, q, k, w, m);
+        for (uint32_t il = 0; il < hparams.n_layer() && mask_range; ++il) {
+            if (hparams.dsv4_compress_ratios[il] == kpool) {
+                mask_range = ggml_backend_dev_supports_op(model.dev_layer(il), probe);
+            }
+        }
+    }
+    inp->pool_mask  = mask_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
+                                   ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);

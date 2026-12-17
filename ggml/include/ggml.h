@@ -2723,6 +2723,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
+    //      or  [2,          n_batch,    1,       ne33] !! i32 !! a range per batch row: keys [start, start + count) are
+    //          kept, the others get -inf (a row that sees a run of keys needs 2 values instead of n_kv)
     // res:     [n_kv,       n_batch,    1,       ne3 ]
     //
     // broadcast:

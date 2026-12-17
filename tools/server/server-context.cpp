@@ -5922,7 +5922,8 @@ private:
                     }
                 }
                 const int id_task = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
-                if (queue_tasks.cancel_pending_for(id_task)) {
+                // (the decoded task's own cancel was cleared above, right after the decode: it is this one)
+                if (id_task == decode_task_id || queue_tasks.cancel_pending_for(id_task)) {
                     SLT_INF(slot, "%s", "stopped by a cancel during its prompt (the decode ended between layer groups / ubatches)\n");
                     slot.release();
                     queue_tasks.clear_cancel(id_task);

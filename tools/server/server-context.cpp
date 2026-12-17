@@ -594,7 +594,7 @@ struct server_slot {
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
-    std::unique_ptr<const server_task> task;
+    std::unique_ptr<server_task> task;   // (not const: a request may be re-cut to the memory's own tokens, see update_slots)
     std::unique_ptr<const server_task> task_prev; // used for debugging
 
     // used to determine the slot that has been used the longest
@@ -1399,7 +1399,7 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
-        const auto & ptask = task ? task : task_prev;
+        const server_task * ptask = task ? task.get() : task_prev.get();
 
         if (ptask) {
             res["id_task"] = ptask->id;
@@ -3203,7 +3203,7 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
-        slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.task = std::make_unique<server_task>(std::move(task));
 
         // The streaming engine's counters are cumulative over the life of the model, so the
         // per-request line has to subtract what they were when this request started. The snapshot is
@@ -5185,6 +5185,39 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                // The memory holds the earlier replies as the model wrote them; the request holds the
+                                // same text tokenized again, which can cut it differently ('"' + 'She' against '"She').
+                                // The token ids then part before the memory's end, and a memory that cannot be cut back
+                                // (recurrent layers) would read the whole chat again. Where the text is the same, the
+                                // request takes the memory's own tokens and only the rest is read.
+                                if ((size_t) n_past < slot.prompt.tokens.size() && slot.can_split()) {
+                                    const auto piece = [&](llama_token t) { return common_token_to_piece(vocab, t, false); };
+                                    const auto special = [&](llama_token t) {
+                                        return (llama_vocab_get_attr(vocab, t) &
+                                                (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+                                    };
+                                    const auto [n_mem, n_req] = slot.prompt.tokens.get_common_text_prefix(input_tokens, n_past, piece, special);
+                                    if (n_mem > (size_t) n_past) {
+                                        server_tokens recut = slot.prompt.tokens.spliced(n_mem, input_tokens, n_req);
+                                        // (the context check above, for the new count)
+                                        if ((int) recut.size() < slot.n_ctx) {
+                                            SLT_INF(slot, "the request's text is the memory's up to its token %zu (the request's %zu), cut "
+                                                    "into tokens differently from token %d: the memory's own tokens are kept\n",
+                                                    n_mem, n_req, n_past);
+                                            const int64_t shift = (int64_t) n_mem - (int64_t) n_req;
+                                            for (auto & sp : slot.task->params.message_spans.spans) {
+                                                if (sp.pos >= n_req) {
+                                                    sp.pos = (size_t) ((int64_t) sp.pos + shift);
+                                                } else if (sp.pos + sp.len > n_req) {
+                                                    sp.len = (size_t) ((int64_t) sp.len + shift);
+                                                }
+                                            }
+                                            slot.task->tokens = std::move(recut);
+                                            n_past = (int) n_mem;
+                                        }
+                                    }
+                                }
 
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {

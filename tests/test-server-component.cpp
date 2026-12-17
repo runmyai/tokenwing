@@ -5,6 +5,7 @@
 #include "../tools/server/server-schema.h"
 
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -150,6 +151,37 @@ static void test_server_tokens_clone(testing & t) {
     t.assert_true("get_text_tokens", cl.get_text_tokens() == llama_tokens({1, 2, 3, 4}));
 }
 
+// The same text cut into tokens differently: the model wrote '"' + 'She', tokenizing the text again gives '"She'.
+static void test_server_tokens_common_text_prefix(testing & t) {
+    // 1 '"', 2 'She', 3 '"She', 4 ' asked', 5 the special end-of-message token, 6 'hi', 7 ' told', 8 '<|im', 9 '_end|>'
+    const std::map<llama_token, std::string> vocab = {
+        {1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}, {8, "<|im"}, {9, "_end|>"},
+    };
+    const auto piece   = [&](llama_token tok) { return vocab.at(tok); };
+    const auto special = [](llama_token tok) { return tok == 5; };
+    const auto prefix  = [&](llama_tokens a, llama_tokens b) {
+        const server_tokens sa(a, false);
+        const server_tokens sb(b, false);
+        return sa.get_common_text_prefix(sb, sa.get_common_prefix(sb), piece, special);
+    };
+    // (as "tokens of the memory, tokens of the request", compared as text for the test's messages)
+    const auto P = [](size_t a, size_t b) { return std::to_string(a) + "," + std::to_string(b); };
+    const auto str = [](std::pair<size_t, size_t> p) { return std::to_string(p.first) + "," + std::to_string(p.second); };
+
+    // the memory ends after the reply; the request continues with a new message
+    t.assert_equal("same text, other cut", P(4, 3), str(prefix({6, 1, 2, 5}, {6, 3, 5, 4})));
+    {
+        const server_tokens mem(llama_tokens{6, 1, 2, 5}, false);
+        const server_tokens req(llama_tokens{6, 3, 5, 4}, false);
+        const server_tokens out = mem.spliced(4, req, 3);
+        t.assert_true("spliced: the memory's tokens, then the request's rest", out.get_tokens() == llama_tokens{6, 1, 2, 5, 4});
+    }
+    t.assert_equal("the text really differs after the common part", P(3, 2), str(prefix({6, 1, 2, 4}, {6, 3, 7})));
+    t.assert_equal("a special token never matches its spelling as text", P(1, 1), str(prefix({6, 5}, {6, 8, 9})));
+    t.assert_equal("the memory's text stops inside a request token", P(1, 1), str(prefix({6, 1}, {6, 3})));
+    t.assert_equal("identical lists", P(4, 4), str(prefix({6, 1, 2, 5}, {6, 1, 2, 5})));
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -157,6 +189,7 @@ static void test_server_tokens(testing & t) {
     t.test("common_prefix", test_server_tokens_common_prefix);
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
+    t.test("common_text_prefix", test_server_tokens_common_text_prefix);
 }
 
 //

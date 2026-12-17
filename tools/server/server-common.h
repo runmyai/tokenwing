@@ -248,6 +248,17 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
+    // From `from` on (where the token ids first differ): the furthest point up to which this list and `b` hold the same
+    // text, as {tokens of this list, tokens of b}. The same text can be cut into tokens differently - a model may write
+    // '"' + 'She' where tokenizing the text again gives '"She'. Ordinary tokens are compared by their text (`piece`),
+    // special tokens (`special`) and media only by id, so a special token never matches text that merely spells it.
+    std::pair<size_t, size_t> get_common_text_prefix(const server_tokens & b, size_t from,
+            const std::function<std::string(llama_token)> & piece,
+            const std::function<bool(llama_token)> & special) const;
+
+    // The first `n` tokens of this list, then the tokens of `b` from `from` on (media included).
+    server_tokens spliced(size_t n, const server_tokens & b, size_t from) const;
+
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
 

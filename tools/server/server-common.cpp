@@ -827,6 +827,76 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     return n_media == map_idx_to_media.size();
 }
 
+std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tokens & b, size_t from,
+        const std::function<std::string(llama_token)> & piece,
+        const std::function<bool(llama_token)> & special) const {
+    size_t i = from;
+    size_t j = from;
+    size_t best_i = from;
+    size_t best_j = from;
+    std::string ta; // the text of this list since the last common point
+    std::string tb; // the text of b since the last common point
+    while (true) {
+        if (ta.size() <= tb.size()) {
+            if (i >= tokens.size()) {
+                break;
+            }
+            const llama_token t = tokens[i];
+            if (t == LLAMA_TOKEN_NULL || special(t)) {
+                // media stop here; a special token matches only itself, at a common point
+                if (t == LLAMA_TOKEN_NULL || !ta.empty() || !tb.empty() || j >= b.tokens.size() || b.tokens[j] != t) {
+                    break;
+                }
+                ++i;
+                ++j;
+                best_i = i;
+                best_j = j;
+                continue;
+            }
+            ta += piece(t);
+            ++i;
+        } else {
+            if (j >= b.tokens.size()) {
+                break;
+            }
+            const llama_token t = b.tokens[j];
+            if (t == LLAMA_TOKEN_NULL || special(t)) {
+                break; // (this list's text is pending: b would need the special token as text)
+            }
+            tb += piece(t);
+            ++j;
+        }
+        const size_t n = std::min(ta.size(), tb.size());
+        if (ta.compare(0, n, tb, 0, n) != 0) {
+            break;
+        }
+        if (ta.size() == tb.size()) {
+            best_i = i;
+            best_j = j;
+            ta.clear();
+            tb.clear();
+        }
+    }
+    return { best_i, best_j };
+}
+
+server_tokens server_tokens::spliced(size_t n, const server_tokens & b, size_t from) const {
+    server_tokens out = clone();
+    out.keep_first(n);
+    for (size_t k = from; k < b.tokens.size();) {
+        if (b.tokens[k] == LLAMA_TOKEN_NULL) {
+            const auto & chunk = b.find_chunk(k);
+            GGML_ASSERT(chunk);
+            out.push_back(chunk.get());
+            k += mtmd_input_chunk_get_n_tokens(chunk.get());
+        } else {
+            out.push_back(b.tokens[k]);
+            ++k;
+        }
+    }
+    return out;
+}
+
 server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;

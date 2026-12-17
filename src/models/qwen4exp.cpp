@@ -965,8 +965,9 @@ public:
         if (k_rot) {
             mctx->get_attn()->set_input_k_rot(k_rot);
         }
-        mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+        // a one-sequence ubatch's pool_idxs is the table on the device, not an input
+        mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
+                              new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -980,13 +981,14 @@ public:
 
         res &= raw_rows->ne[0]   == mctx->get_n_raw(params.ubatch);
         res &= raw_direct        == (raw_rows->ne[0] == params.ubatch.n_tokens);
-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
+        res &= n_pool            == mctx->get_n_kpool();
+        res &= n_tab             == (pool_seq >= 0 ? mctx->get_n_kpool_tab() : 0);
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == mctx->get_attn()->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= pool_seq          == (params.ubatch.n_seqs_unq == 1 ? params.ubatch.seq_id_unq[0] : -1);
+        res &= pool_seq          == mctx->get_kpool_seq(params.ubatch);
 
         return res;
     }
@@ -994,8 +996,11 @@ public:
     ggml_tensor * raw_src       = nullptr; // I32 [n_raw]          ubatch token of each raw key written (one per sequence of a token)
     ggml_tensor * raw_rows      = nullptr; // I64 [n_raw]          its row in the raw-key ring
     ggml_tensor * k_rot         = nullptr; // F32 [idx_dim, idx_dim] optional Hadamard rotation for quantized keys
-    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         store row of each block's pooled key
-    ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
+    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         store row of each block's pooled key (several sequences)
+    ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block: an input with the n_kv sentinel for the
+                                           //                      padded blocks (several sequences), or the device table's region
+    ggml_tensor * tab_vals      = nullptr; // F32 [kpool, n_tab]   one sequence: the cells of the table rows to write
+    ggml_tensor * tab_rows      = nullptr; // I64 [n_tab]          and their rows
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens], or I32 [2, n_tokens]: each token's visible pools as (start, count)
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool - 1, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]   ring rows of the members of the blocks to re-pool this ubatch
@@ -1010,6 +1015,8 @@ public:
     uint32_t n_kv  = 0;
     bool raw_direct = true; // one raw key per token: written straight from the projection, no gather
     llama_seq_id pool_seq = -1; // the ubatch's one sequence: the scan reads its region in place; -1 = gathered by pool_cells
+    uint32_t n_pool = 0;
+    uint32_t n_tab  = 0; // table rows written per ubatch, padded to a stable bound (one sequence only)
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1028,8 +1035,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     ggml_set_input(inp->raw_rows);
     // the same rotation the attention cache uses for its own keys, at the indexer's head size
     inp->k_rot      = mctx_hyb->get_attn()->build_input_k_rot(ctx0, (int32_t) hparams.indexer_head_size);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+    inp->n_pool   = n_pool;
+    inp->pool_seq = mctx_hyb->get_kpool_seq(ubatch);
+    if (inp->pool_seq >= 0) {
+        // one sequence: the pools' cells come from the table on the device, written where they changed
+        inp->n_tab    = mctx_hyb->get_n_kpool_tab();
+        inp->tab_vals = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kpool, inp->n_tab);
+        inp->tab_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_tab);
+        ggml_set_input(inp->tab_vals);
+        ggml_set_input(inp->tab_rows);
+        inp->pool_idxs = mctx_hyb->build_kpool_tab(ctx0, inp->tab_vals, inp->tab_rows, inp->pool_seq, n_pool);
+    } else {
+        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+        ggml_set_input(inp->pool_cells);
+        ggml_set_input(inp->pool_idxs);
+    }
     // a token sees one run of pools (its sequence's, up to its own place), so the mask is a (start, count) pair per token
     // where every sparse-attention layer's device reads that form; else the full f16 row (filled per pool and token)
     bool mask_range = true;
@@ -1048,8 +1069,6 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->pool_mask  = mask_range ? ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens) :
                                    ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
-    ggml_set_input(inp->pool_cells);
-    ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_mask);
     ggml_set_input(inp->tail_idxs);
 
@@ -1059,14 +1078,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     if (inp->k_rot) {
         ggml_build_forward_expand(gf, inp->k_rot);
     }
-    ggml_build_forward_expand(gf, inp->pool_cells);
+    // (the table's write and its I32 copy too: every layer reads the copy, the first one builds it)
+    if (inp->pool_cells) {
+        ggml_build_forward_expand(gf, inp->pool_cells);
+    }
     ggml_build_forward_expand(gf, inp->pool_idxs);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
 
     inp->n_kv  = mctx_hyb->get_attn()->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
-    inp->pool_seq = ubatch.n_seqs_unq == 1 ? ubatch.seq_id_unq[0] : -1;
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
@@ -1095,7 +1116,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
+    const int64_t n_pool  = inp_kpool->n_pool;
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);

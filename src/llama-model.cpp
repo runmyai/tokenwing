@@ -1679,7 +1679,20 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, tk_idx)*(int64_t) kv_size*(int64_t) n_seq +
             llama_moe_stream_idx_fixed(hp, arch, tk_idx, n_ubatch, n_seq,
                     llm_arch_supports_rs_rollback(arch) ? p.moe_stream_ctx_rs_seq : 0);
-    return (k + v)*(int64_t) kv_size*(int64_t) n_stream + idx;
+    // the indexer's block table (kpool F32 cell numbers per pooled row, llama_memory_hybrid_idx::get_idx_tab): once, on the
+    // first layer with a cache
+    int64_t tab = 0;
+    if (idx > 0) {
+        uint32_t il0 = 0;
+        while (il0 < hp.n_layer() && !hp.has_kv(il0)) {
+            ++il0;
+        }
+        if (il == il0) {
+            const int64_t kpool = hp.indexer_kpool;
+            tab = ((int64_t) n_seq*(kv_size/kpool + 64) + n_ubatch/kpool + n_seq + 1)*kpool*(int64_t) sizeof(float);
+        }
+    }
+    return (k + v)*(int64_t) kv_size*(int64_t) n_stream + idx + tab;
 }
 
 // the bytes to add to the non-pool memory for it (0 when it fits in the reserve's headroom), and the start-up line

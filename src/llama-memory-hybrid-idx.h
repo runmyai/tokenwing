@@ -92,6 +92,13 @@ public:
     uint32_t get_idx_raw_rows () const;
     uint32_t get_idx_spare_row() const; // the first spare row of pooled
     uint32_t get_idx_zero_row () const; // the last row of pooled, never written
+    //   tab:    [kpool, rows of pooled] F32 - the cells of block k of sequence s in row s*pool_rows + k (a cell number is
+    //           exact in an F32 below 2^24); once, on the first sparse-attention layer's device, read by every such layer
+    ggml_tensor * get_idx_tab() const;
+    // the leading pools of seq_id whose table row is current on the device: raised after a ubatch that wrote them succeeded,
+    // dropped to 0 when the sequence's cells move (restore, copy, clear)
+    uint32_t kpool_tab_ok(llama_seq_id seq_id) const { return kpool_tab_ok_n[seq_id]; }
+    void     kpool_tab_set_ok(llama_seq_id seq_id, uint32_t n) { kpool_tab_ok_n[seq_id] = n; }
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -137,6 +144,8 @@ private:
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
+
+    std::array<uint32_t, LLAMA_MAX_SEQ> kpool_tab_ok_n = {}; // see kpool_tab_ok
 
     // drop seq_id's grouping (every sequence's if seq_id < 0), so the next update groups its cells from scratch without
     // pooling anything again: after a restore placed the sequence in other cells
@@ -228,11 +237,22 @@ public:
     uint32_t get_n_raw(const llama_ubatch & ubatch) const;
     // raw_src (I32 [n_raw]): the ubatch token each written raw key is; raw_rows (I64 [n_raw]): its row in the raw ring
     void set_input_raw(ggml_tensor * raw_src, ggml_tensor * raw_rows, const llama_ubatch * ubatch) const;
+    // A ubatch of one sequence reads its pools' cells from the block table on the device (llama_memory_hybrid_idx::get_idx_tab):
+    // it writes the table rows that are not current (tab_vals F32 [kpool, n], tab_rows I64 [n], n = get_n_kpool_tab(), padded
+    // to a stable count) and reads the region as the graph's I32 [kpool, n_pool] pool_idxs (build_kpool_tab). A ubatch of
+    // several sequences uploads pool_cells / pool_idxs instead.
+    uint32_t get_n_kpool_tab() const;
+    // the ubatch's one sequence when its pools fit a store region (they always do outside the worst-case reserve of several
+    // sequences): its pooled keys are read in place and its pools' cells from the table; else -1 (gathered, uploaded)
+    llama_seq_id get_kpool_seq(const llama_ubatch & ubatch) const;
+    ggml_tensor * build_kpool_tab(ggml_context * ctx, ggml_tensor * tab_vals, ggml_tensor * tab_rows, llama_seq_id s, int64_t n_pool) const;
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+    // pool_cells / pool_idxs are null for a one-sequence ubatch, tab_vals / tab_rows null for the others
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_tensor * tab_vals = nullptr, ggml_tensor * tab_rows = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

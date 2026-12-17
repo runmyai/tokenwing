@@ -885,10 +885,17 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
     return ggml_get_rows(ctx, pooled, rows);
 }
 
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::region_pooled(ggml_tensor * stored, llama_seq_id s, int64_t n) const {
+    // a region holds pool_rows >= kpool_pad(its blocks) rows: the padded blocks read rows of the region itself, each a
+    // pooled key written earlier or still zero (finite either way; the mask drops them)
+    GGML_ASSERT(stored->ne[1] == pooled->ne[1] && n <= (int64_t) pool_rows);
+    return ggml_view_3d(ctx, stored, stored->ne[0], 1, n, stored->nb[1], stored->nb[1], (size_t) s*pool_rows*stored->nb[1]);
+}
+
 llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(ggml_context * ctx, int32_t il) const {
     GGML_ASSERT(mem != nullptr && mem->has_idx());
 
-    return kpool_access(ctx, mem->get_idx_raw(il), mem->get_idx_pooled(il));
+    return kpool_access(ctx, mem->get_idx_raw(il), mem->get_idx_pooled(il), mem->get_idx_pool_rows());
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_raw(const llama_ubatch & ubatch) const {

@@ -160,15 +160,20 @@ public:
         ggml_tensor * gather_raw(ggml_tensor * rows) const;                      // raw keys of the given ring rows (F32)
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * rows) const;
         ggml_tensor * gather_pooled(ggml_tensor * rows) const;                   // pooled keys of the given rows (F32)
+        // the first n blocks of sequence s in place, as [dim, 1, n] in the store's type; stored = the scatter's result,
+        // so the read follows this call's writes
+        ggml_tensor * region_pooled(ggml_tensor * stored, llama_seq_id s, int64_t n) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled) : ctx(ctx), raw(raw), pooled(pooled) {}
+        kpool_access(ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled, uint32_t pool_rows) :
+            ctx(ctx), raw(raw), pooled(pooled), pool_rows(pool_rows) {}
 
         ggml_context * ctx;
         ggml_tensor  * raw;
         ggml_tensor  * pooled;
+        uint32_t       pool_rows;
     };
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;

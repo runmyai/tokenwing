@@ -986,6 +986,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == mctx->get_attn()->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
+        res &= pool_seq          == (params.ubatch.n_seqs_unq == 1 ? params.ubatch.seq_id_unq[0] : -1);
 
         return res;
     }
@@ -1008,6 +1009,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     bool raw_direct = true; // one raw key per token: written straight from the projection, no gather
+    llama_seq_id pool_seq = -1; // the ubatch's one sequence: the scan reads its region in place; -1 = gathered by pool_cells
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1048,6 +1050,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     inp->n_kv  = mctx_hyb->get_attn()->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->pool_seq = ubatch.n_seqs_unq == 1 ? ubatch.seq_id_unq[0] : -1;
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
 
@@ -1121,11 +1124,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
-    ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    // scatter the fresh pooled keys into their rows; the scan then reads all n_pool of them, the older ones from the rows
+    // earlier ubatches wrote: one sequence's blocks are consecutive rows of its region, read in place in the store's type;
+    // several sequences' are gathered by row (F32)
+    ggml_tensor * stored = kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep);
+    ggml_build_forward_expand(gf, stored);
+    ggml_tensor * pooled = inp_kpool->pool_seq >= 0 ?
+        kpool_cache.region_pooled(stored, inp_kpool->pool_seq, n_pool) :
+        ggml_reshape_3d(ctx0, kpool_cache.gather_pooled(inp_kpool->pool_cells), idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);

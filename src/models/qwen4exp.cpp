@@ -667,7 +667,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             if (const char * e = getenv("MOE_STREAM_TEST_KVC_GUESS")) {
                 for (const char * p = e; *p; ) {
                     const int k = atoi(p);
-                    if (k > 0) { v.push_back(k); }
+                    if (k > 0 || *p == '0') { v.push_back(k); }   // (0: this layer's own ranking, recorded as k99, sorted)
                     while (*p && *p != ',') { ++p; }
                     if (*p == ',') { ++p; }
                 }
@@ -1369,9 +1369,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             qg = ggml_reshape_3d(ctx0, llama_mul_mat_hadamard(ctx0, qg, inp_kpool->k_rot), idx_dim, n_idx_h, n_tokens);
         }
         static const int64_t guess_w = getenv("MOE_STREAM_TEST_KVC_GUESS_W") ? atoll(getenv("MOE_STREAM_TEST_KVC_GUESS_W")) : 0;
-        ggml_tensor * tg = ggml_top_k(ctx0, ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask),
-                                      std::min<int64_t>(n_pool, guess_w > 0 ? guess_w : n_top_pool));   // (TEST ONLY: a wider guess)
-        ggml_format_name(tg, "indexer_guess_k%d-%d", k, il);
+        ggml_tensor * gsc = ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask);
+        const int64_t gw  = std::min<int64_t>(n_pool, guess_w > 0 ? guess_w : n_top_pool);   // (TEST ONLY: a wider guess)
+        ggml_tensor * tg  = k == 0 ? ggml_argsort_top_k(ctx0, gsc, gw) : ggml_top_k(ctx0, gsc, gw);
+        ggml_format_name(tg, "indexer_guess_k%d-%d", k == 0 ? 99 : k, il);
         ggml_build_forward_expand(gf, tg);
     }
     qsa_guess_in.clear();

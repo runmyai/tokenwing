@@ -157,7 +157,6 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kp.dir     = kv_store_dir;
             kp.kpool   = kpool;
             kp.n_seq   = n_seq_max;
-            kp.ram_tokens = get_mem_attn()->get_size();   // RAM keeps the whole chat (the card's cache reads it there)
             kp.io_busy = std::move(kv_store_io_busy);
             if (!kl.empty() && kl[0].k[0]->buffer) {
                 ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kl[0].k[0]->buffer));
@@ -173,6 +172,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         } else {
             LLAMA_LOG_WARN("%s: no KV store: %s\n", __func__, why.c_str());
         }
+    }
+
+    if (!no_alloc && offload && !get_mem_attn()->get_v_trans()) {
+        kvc_create(n_seq_max);
     }
 }
 
@@ -251,6 +254,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_update(llama_context * lc
 
 void llama_memory_hybrid_idx::clear(bool data) {
     kv_store_edit(-1, 0, false);
+    kvc_edit(-1, 0, 1);
     llama_memory_hybrid::clear(data);
 
     if (store) {
@@ -300,6 +304,8 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
     }
     // the KV store forgets the blocks from p0 on before their cells change
     kv_store_edit(seq_id, p0, false);
+    // a cut of the end keeps the earlier ranks' rows; one in the middle moves the later tokens to other ranks
+    kvc_edit(seq_id, p0, p1 >= 0 && p1 != std::numeric_limits<llama_pos>::max() ? -1 : (p0 <= 0 ? 1 : 0));
 
     return get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
@@ -310,6 +316,7 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
 
     if (seq_id_src != seq_id_dst) {
         kv_store_edit(seq_id_dst, 0, true);   // the destination's blocks come back all at once, from its new cells
+        kvc_edit(seq_id_dst, 0, -1);
     }
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
@@ -340,6 +347,11 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
             kv_store_edit(s, 0, false);
         }
     }
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (s != seq_id) {
+            kvc_edit(s, 0, 1);
+        }
+    }
     llama_memory_hybrid::seq_keep(seq_id);
 
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -354,6 +366,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
     const llama_pos stale = store ? mem_idx_stale_pos(seq_id, shift < 0 ? p0 + shift : p0) : 0;
 
     kv_store_edit(seq_id, stale, false);   // the shifted cells' K changes (rotated again)
+    kvc_edit(seq_id, stale, -1);
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (store) {
@@ -363,6 +376,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     kv_store_edit(seq_id, 0, false);
+    kvc_edit(seq_id, 0, -1);
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
 
     if (store) {
@@ -437,6 +451,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     // the KV store: a restore brings the sequence's cells from elsewhere (a partial state touches no attention cells)
     if (!(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
         kv_store_edit(seq_id, 0, true);
+        kvc_edit(seq_id, 0, -1);   // the restored cells' K / V are not in RAM (yet)
     }
     try {
         get_mem_attn()->state_read(io, seq_id, flags);
@@ -626,6 +641,25 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (!kvc.empty()) {
+        // the card cache's counters, summed over the layers (control words 3: a call had more misses than slots, 4-9: misses,
+        // lookups, calls)
+        uint64_t miss = 0, look = 0, calls = 0;
+        uint32_t bad = 0;   // MOE_STREAM_TEST_KVC_CHECK: rows of the pool that differ from the cells they stand for
+        bool over = false;
+        for (const auto & [il, x] : kvc) {
+            int32_t c[16];
+            ggml_backend_tensor_get(x.state, c, 0, sizeof(c));
+            uint64_t u[3];
+            memcpy(u, c + 4, sizeof(u));
+            miss += u[0]; look += u[1]; calls += u[2];
+            over = over || c[3] != 0;
+            bad += (uint32_t) c[14];
+        }
+        fprintf(stderr, "llama_kvc: %" PRIu64 " picked blocks looked up in %" PRIu64 " layer calls, %" PRIu64 " fetched from RAM "
+                "(%.2f %%)%s%s\n", look, calls, miss, look ? 100.0*miss/look : 0.0, over ? "; a call had more misses than slots (FAILED)" : "",
+                getenv("MOE_STREAM_TEST_KVC_CHECK") ? format("; check: %u rows differ from their cells (%s)", bad, bad ? "FAILED" : "passed").c_str() : "");
+    }
     if (!kv_store) {
         return;
     }
@@ -639,9 +673,9 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     kv_store->barrier();
     const auto s = kv_store->get_stats();
     fprintf(stderr, "llama_kv_store: %" PRIu64 " blocks copied (%.1f MiB, %.1f ms), %" PRIu64 " segments written (%.1f MiB, %.1f ms; "
-            "%.1f ms waiting for the expert reader), %" PRIu64 " read back; RAM slots %.1f MiB\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
+            "%.1f ms waiting for the expert reader), %" PRIu64 " read back\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
             s.t_copy_us/1000.0, s.segs_written, s.bytes_written/1024.0/1024.0, s.t_write_us/1000.0, s.t_wait_io_us/1000.0,
-            s.segs_read_back, kv_store->ram_bytes()/1024.0/1024.0);
+            s.segs_read_back);
     kv_store.reset();
 }
 
@@ -1269,7 +1303,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * tab_vals, ggml_tensor * tab_rows) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * tab_vals, ggml_tensor * tab_rows, bool tail_ring) const {
     GGML_ASSERT(mem != nullptr && mem->has_idx());
 
     const auto & st  = kpool_cur();
@@ -1489,10 +1523,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;
+    GGML_ASSERT(!tail_ring || by_order);
     for (uint32_t i = 0; i < n_tokens; ++i) {
         const llama_seq_id s = ubatch->seq_id[i][0];
         const llama_pos    p = ubatch->pos[i];
         const auto & sq = lay.seqs[s];
+        (void) p;
 
         const uint32_t n_tail = by_order ?
             (uint32_t) ((rank[i] + 1) % kpool) :
@@ -1503,8 +1539,10 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             bool    real = false;
             if (k < n_tail && by_order) {
                 const uint32_t c = sq.cells[rank[i] - k].second;
-                cell = (int32_t) c;
+                cell = tail_ring ? (int32_t) ((int64_t) s*R + (rank[i] - k) % R) : (int32_t) c;
                 real = true;
+            } else if (tail_ring) {
+                cell = INT32_MAX;
             } else if (k < n_tail) {
                 const llama_pos pt = p - (llama_pos) k;
                 auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
@@ -1521,3 +1559,191 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 }
+
+void llama_memory_hybrid_idx::kvc_create(uint32_t n_seq_max) {
+    static const bool test_off = getenv("MOE_STREAM_TEST_NO_KV_CACHE") && atoi(getenv("MOE_STREAM_TEST_NO_KV_CACHE")) != 0;
+    if (test_off) {
+        return;
+    }
+    const auto & st    = *store;
+    const uint32_t kpool = get_kpool();
+    const uint32_t R     = st.raw_rows;
+
+    // the layers' cache tensors, all on one GPU whose backend can make a device buffer over host memory
+    struct lay { int32_t il; ggml_tensor * k; ggml_tensor * v; };
+    std::vector<lay> ls;
+    ggml_backend_dev_t dev = nullptr;
+    for (const auto & [il, t] : st.layers) {
+        std::vector<ggml_tensor *> k, v;
+        if (!get_mem_attn()->get_layer_tensors(il, k, v) || k.size() != 1 || !k[0] || !v[0] || !k[0]->buffer) {
+            return;   // (several streams: not yet)
+        }
+        ggml_backend_dev_t d = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(k[0]->buffer));
+        if (!d || ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_CPU || (dev && d != dev)) {
+            return;
+        }
+        dev = d;
+        ls.push_back({ il, k[0], v[0] });
+    }
+    if (ls.empty()) {
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    auto from_ptr = reg ? (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, void *, size_t))
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_buffer_from_ptr") : nullptr;
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_type_t dev_buft  = ggml_backend_dev_buffer_type(dev);
+    if (!from_ptr || !host_buft) {
+        LLAMA_LOG_WARN("%s: no KV card cache: %s cannot read host memory directly\n", __func__, ggml_backend_dev_name(dev));
+        return;
+    }
+
+    const uint32_t n_ram = (uint32_t) ls[0].k->ne[1];                 // the cells of a stream: what one sequence can hold
+    const uint32_t n_blk = (n_ram + kpool - 1)/kpool;
+    uint32_t n_slots = std::min<uint32_t>(n_seq_max*n_blk, std::max<uint32_t>(1024, n_blk/4));
+    if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
+        n_slots = std::max(1, atoi(e));
+    }
+    const int64_t n_state = 16 + (int64_t) n_seq_max*n_blk + 7*(int64_t) n_slots;
+
+    // the RAM: one pinned buffer for every layer's K and V rows
+    size_t ram_bytes = 0;
+    for (const auto & l : ls) {
+        ram_bytes += GGML_PAD((size_t) n_seq_max*n_ram*l.k->nb[1], 256) + GGML_PAD((size_t) n_seq_max*n_ram*l.v->nb[1], 256);
+    }
+    ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(host_buft, ram_bytes));
+    if (!host || ggml_backend_buffer_get_type(host.get()) != host_buft) {
+        LLAMA_LOG_WARN("%s: no KV card cache: %.1f MiB of page-locked RAM could not be allocated\n", __func__, ram_bytes/1024.0/1024.0);
+        return;
+    }
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(host.get());
+    ggml_backend_buffer_ptr view(from_ptr(dev_buft, base, ram_bytes));
+    if (!view) {
+        return;
+    }
+
+    ggml_init_params ip = { 8*ls.size()*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_ram(ggml_init(ip));
+    ggml_context_ptr ctx_dev(ggml_init(ip));
+    size_t off = 0;
+    for (const auto & l : ls) {
+        kvc_layer x;
+        x.k_full = l.k;
+        x.v_full = l.v;
+        x.ram_k  = ggml_new_tensor_2d(ctx_ram.get(), l.k->type, l.k->ne[0], (int64_t) n_seq_max*n_ram);
+        x.ram_v  = ggml_new_tensor_2d(ctx_ram.get(), l.v->type, l.v->ne[0], (int64_t) n_seq_max*n_ram);
+        x.k_pool = ggml_new_tensor_2d(ctx_dev.get(), l.k->type, l.k->ne[0], (int64_t) n_seq_max*R + (int64_t) n_slots*kpool);
+        x.v_pool = ggml_new_tensor_2d(ctx_dev.get(), l.v->type, l.v->ne[0], (int64_t) n_seq_max*R + (int64_t) n_slots*kpool);
+        x.state  = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I32, n_state);
+        ggml_format_name(x.ram_k,  "kvc_ram_k_l%d", l.il);
+        ggml_format_name(x.ram_v,  "kvc_ram_v_l%d", l.il);
+        ggml_format_name(x.k_pool, "kvc_k_l%d", l.il);
+        ggml_format_name(x.v_pool, "kvc_v_l%d", l.il);
+        ggml_format_name(x.state,  "kvc_state_l%d", l.il);
+        ggml_backend_tensor_alloc(view.get(), x.ram_k, base + off);
+        off += GGML_PAD(ggml_nbytes(x.ram_k), 256);
+        ggml_backend_tensor_alloc(view.get(), x.ram_v, base + off);
+        off += GGML_PAD(ggml_nbytes(x.ram_v), 256);
+        kvc[l.il] = x;
+    }
+    ggml_backend_buffer_ptr pool(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev.get(), dev_buft));
+    if (!pool) {
+        LLAMA_LOG_WARN("%s: no KV card cache: no room on %s for its pool\n", __func__, ggml_backend_dev_name(dev));
+        kvc.clear();
+        return;
+    }
+    ggml_backend_buffer_clear(pool.get(), 0);
+    // page table, slot_block, slot_stamp: -1; slot_ref, slot_gen: 0 (no generation is 0); control words: 0
+    std::vector<int32_t> init(n_state, -1);
+    std::fill(init.begin(), init.begin() + 16, 0);
+    std::fill(init.begin() + 16 + (int64_t) n_seq_max*n_blk + 2*(int64_t) n_slots,   // slot_ref, slot_gen
+              init.begin() + 16 + (int64_t) n_seq_max*n_blk + 4*(int64_t) n_slots, 0);
+    for (auto & [il, x] : kvc) {
+        ggml_backend_tensor_set(x.state, init.data(), 0, init.size()*sizeof(int32_t));
+    }
+    kvc_slots    = n_slots;
+    kvc_blocks   = n_blk;
+    kvc_ram_rows = n_ram;
+    kvc_ok.fill(true);
+    kvc_ctxs.push_back(std::move(ctx_ram));
+    kvc_ctxs.push_back(std::move(ctx_dev));
+    kvc_bufs.push_back(std::move(view));
+    kvc_bufs.push_back(std::move(host));
+    kvc_bufs.push_back(std::move(pool));
+    LLAMA_LOG_INFO("%s: KV card cache: %u slots of %u tokens per layer (%.1f MiB on %s for %zu layers), the whole context in "
+            "RAM (%.1f MiB, page-locked)\n", __func__, n_slots, kpool, ggml_backend_buffer_get_size(kvc_bufs.back().get())/1024.0/1024.0,
+            ggml_backend_dev_name(dev), kvc.size(), ram_bytes/1024.0/1024.0);
+}
+
+const llama_memory_hybrid_idx::kvc_layer * llama_memory_hybrid_idx::get_kvc(int32_t il) const {
+    auto it = kvc.find(il);
+    return it == kvc.end() ? nullptr : &it->second;
+}
+
+void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok) {
+    if (kvc.empty()) {
+        return;
+    }
+    const uint32_t kpool = get_kpool();
+    bool held = false;   // the slots may hold a block the edit changes
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        if (seq_id >= 0 && s != seq_id) {
+            continue;
+        }
+        if (kpool_lay) {
+            const auto & cells = kpool_lay->seqs[s].cells;
+            const size_t rank = p0 > 0 ? std::lower_bound(cells.begin(), cells.end(), std::make_pair(p0, 0u)) - cells.begin() : 0;
+            held = held || rank/kpool < kpool_lay->seqs[s].pools.size();
+        }
+        if (ok != 0) {
+            kvc_ok[s] = ok > 0;
+        }
+    }
+    if (held || ok != 0) {
+        kvc_gen++;
+    }
+}
+
+bool llama_memory_hybrid_idx_context::kvc_reads(const llama_ubatch & ubatch, uint32_t n_top) const {
+    if (mem == nullptr || mem->get_kvc_slots() == 0 || !mem->get_kpool_by_order()) {
+        return false;
+    }
+    const llama_seq_id s = get_kpool_seq(ubatch);
+    if (s < 0 || !mem->kvc_seq_ok(s)) {
+        return false;
+    }
+    // shortcut: replies and short pieces only; prompts read the whole cache until they go through the picks too
+    if (ubatch.n_tokens > 32) {
+        return false;
+    }
+    return std::min<uint64_t>((uint64_t) ubatch.n_tokens*n_top, mem->get_kvc_blocks()) <= mem->get_kvc_slots();
+}
+
+void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * info, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(ggml_backend_buffer_is_host(ram_rows->buffer) && ggml_backend_buffer_is_host(info->buffer));
+    GGML_ASSERT(ram_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
+
+    const auto &   lay   = mem->kpool_layout_get();
+    const auto &   sinfo = sinfos_kpool[i_cur];
+    const uint32_t n_tps = (uint32_t) sinfo.size();
+    const uint32_t n_ram = mem->get_kvc_ram_rows();
+
+    int64_t * rows  = (int64_t *) ram_rows->data;
+    int64_t   r_end = 0;
+    uint32_t  n = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
+            const llama_seq_id s = ubatch->seq_id[i][k];
+            const int64_t r = kpool_rank(lay.seqs[s].cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
+            GGML_ASSERT(r >= 0 && r < (int64_t) n_ram);
+            rows[n++] = (int64_t) s*n_ram + r;
+            r_end = std::max(r_end, r + 1);
+        }
+    }
+    int32_t * x = (int32_t *) info->data;
+    x[0] = std::max<int32_t>(0, get_kpool_seq(*ubatch));
+    x[1] = (int32_t) (r_end - (int64_t) mem->get_idx_raw_rows());   // the ranks [r_end - raw_rows, r_end) are in the ring
+    x[2] = mem->get_kvc_gen();
+    x[3] = 0;
+}
+

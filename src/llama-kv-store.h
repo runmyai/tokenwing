@@ -40,10 +40,7 @@ public:
         uint32_t                   kpool       = 4;
         uint32_t                   seg_blocks  = 256;
         uint32_t                   n_seq       = 1;
-        uint32_t                   n_slots     = 0;  // RAM segment slots at the start (0: two per sequence + one)
-        uint32_t                   ram_tokens  = 0;  // the slots grow by chunks until they can hold this many tokens per
-                                                     // sequence (the whole chat: the context size); 0 = never grow
-        size_t                     ram_max     = 0;  // (set by create from ram_tokens: bytes)
+        uint32_t                   n_slots     = 0;  // RAM segment slots (0: two per sequence + one)
         ggml_backend_buffer_type * host_buft   = nullptr; // page-locked host memory when the backend has it, else plain RAM
         std::function<bool()>      io_busy;            // true while the expert reader has reads in flight
     };
@@ -86,8 +83,6 @@ public:
 
     size_t seg_bytes() const { return seg_bytes_; }
     size_t ram_bytes() const { return (size_t) n_slots_ * seg_bytes_; }
-    // the RAM slot of sequence seq's segment iseg (nullptr when it has none); a test / debug look, after barrier()
-    const uint8_t * segment_ram(llama_seq_id seq, uint32_t iseg) const;
 
 private:
     llama_kv_store() = default;
@@ -130,8 +125,7 @@ private:
     bool write_bytes(llama_seq_id seq, const uint8_t * src, size_t n, uint64_t off);   // (the pieces and the wait)
     bool read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst);
     bool open_file(seq_state & ss, llama_seq_id seq);
-    uint8_t * slot_ptr(int32_t slot) const { return chunk_base_[(size_t) slot / spc_] + (size_t) (slot % spc_)*seg_bytes_; }
-    bool grow();   // one more chunk of slots, inside ram_max
+    uint8_t * slot_ptr(int32_t slot) const { return base_ + (size_t) slot*seg_bytes_; }
     size_t k_off(size_t il) const { return lay_off_[il]; }
     size_t v_off(size_t il) const { return lay_off_[il] + strip_k_[il]; }
 
@@ -141,11 +135,9 @@ private:
     size_t             seg_bytes_ = 0;
     size_t             align_     = 4096;
     uint32_t           n_slots_   = 0;
-    // the slots: chunks of spc_ segments, each a backend host buffer (page-locked, device-mapped) or plain aligned RAM
-    uint32_t                            spc_ = 8;
-    std::vector<ggml_backend_buffer *>  chunk_bufs_;
-    std::vector<uint8_t *>              chunk_own_;
-    std::vector<uint8_t *>              chunk_base_;
+    ggml_backend_buffer * buf_    = nullptr;   // the slots (a backend host buffer), or
+    uint8_t *          own_       = nullptr;   // plain aligned RAM
+    uint8_t *          base_      = nullptr;
     std::vector<int32_t>   slot_seq_, slot_seg_;   // what each slot holds (-1 = free)
     std::vector<uint8_t>   staging_;               // one layer's strip of a whole segment on its way to the file
     uint8_t *              stage_ = nullptr;

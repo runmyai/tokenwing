@@ -67,6 +67,11 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
         const int32_t * __restrict__ pool_idxs,
         const int32_t * __restrict__ tail_idxs,
         int32_t *       __restrict__ dst_cells,
+        const int32_t * __restrict__ kvc_page,   // the card cache's page table (map mode), else null
+        const int32_t * __restrict__ kvc_info,   // [sequence, first rank of the ring, generation]
+        int32_t                      kvc_ring,   // ring rows per sequence
+        int32_t                      kvc_base,   // the first slot row
+        int32_t                      kvc_blk,    // page table entries per sequence
         int32_t                      n_top_pool,
         int32_t                      n_pool,
         int32_t                      kpool,
@@ -134,7 +139,17 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
             const int     pi = i / kpool;
             const int32_t p  = s_pools[pi];
             if (p != INT32_MAX && (pi == 0 || p != s_pools[pi - 1])) {
-                const int32_t c = pool_idxs[(int64_t) p * spi1 + (i - pi * kpool)];
+                const int     j = i - pi * kpool;
+                int32_t c;
+                if (kvc_page == nullptr) {
+                    c = pool_idxs[(int64_t) p * spi1 + j];
+                } else if ((int64_t) p * kpool >= kvc_info[1]) {
+                    // still in the ring: the newest ranks
+                    c = kvc_info[0] * kvc_ring + (int32_t) (((int64_t) p * kpool + j) % kvc_ring);
+                } else {
+                    const int32_t sl = kvc_page[(int64_t) kvc_info[0] * kvc_blk + p];
+                    c = sl >= 0 ? kvc_base + sl * kpool + j : -1;
+                }
                 if (c >= 0 && c < n_kv) {
                     cell = c;
                 }
@@ -184,6 +199,250 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
     }
 }
 
+// The card's cache of a layer's K / V (llama_memory_hybrid_idx::get_kvc): resolve makes every block the tokens picked
+// resident before the cells are built - a hit takes this call's stamp and its reference bit, a missing block is claimed
+// once (page -1 or a stale slot -> -2), the last block of the grid gives each miss a victim (a clock sweep from the hand:
+// never a slot this call uses; a referenced one loses its bit as the hand passes and goes on the next pass) and points the
+// table at it; the copy kernel then fills the slots from RAM, which the device reads directly. A slot holds its block for
+// the generation it was filled in: an edit raises the generation, and older slots count as empty. (After Basalt's
+// kv_stream.cu, MIT.)
+#define QSA_KVC_RT 1024
+
+struct qsa_kvc_state {
+    int32_t * ctl;   // 0 epoch, 1 hand, 2 placed, 3 overflow, 4-5 misses, 6-7 lookups, 8-9 calls (u64), 10 misses now, 12 arrived
+    int32_t * page;
+    int32_t * slot_block;
+    int32_t * slot_stamp;
+    int32_t * slot_ref;
+    int32_t * slot_gen;
+    int32_t * miss_block;
+    int32_t * miss_slot;
+    int32_t   n_slots;
+    int32_t   n_blk;
+};
+
+static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, int32_t n_slots, int32_t n_blk, int32_t n_seq) {
+    int32_t * b = (int32_t *) state->data;
+    qsa_kvc_state m;
+    m.ctl        = b;
+    m.page       = b + 16;
+    m.slot_block = m.page + (int64_t) n_seq * n_blk;
+    m.slot_stamp = m.slot_block + n_slots;
+    m.slot_ref   = m.slot_stamp + n_slots;
+    m.slot_gen   = m.slot_ref   + n_slots;
+    m.miss_block = m.slot_gen   + n_slots;
+    m.miss_slot  = m.miss_block + n_slots;
+    m.n_slots    = n_slots;
+    m.n_blk      = n_blk;
+    return m;
+}
+
+// block-wide exclusive prefix sum of one int per thread (QSA_KVC_RT threads); total = the block's sum
+static __device__ int qsa_kvc_scan(int v, int * warp_sums, int & total) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int x = v;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) {
+            x += y;
+        }
+    }
+    if (lane == 31) {
+        warp_sums[w] = x;
+    }
+    __syncthreads();
+    if (w == 0) {
+        int t = warp_sums[lane];
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            if (lane >= o) {
+                t += y;
+            }
+        }
+        warp_sums[lane] = t;
+    }
+    __syncthreads();
+    total = warp_sums[31];
+    const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+    __syncthreads();
+    return excl;
+}
+
+// grid (chunks of the picks, tokens)
+static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
+        qsa_kvc_state m, const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ info,
+        int32_t n_top_pool, int32_t n_pool, int32_t kpool, int64_t stk1, int64_t ssc1) {
+    __shared__ int s_lookups, s_cut, s_last;
+    __shared__ int warp_sums[32];
+    const int s = info[0], ring_lo = info[1], gen = info[2];
+    const int epoch = m.ctl[0] + 1;   // only the last block moves it
+    const int tok = blockIdx.y;
+    if (threadIdx.x == 0) {
+        s_lookups = 0;
+    }
+    __syncthreads();
+    int lookups = 0;
+    for (int i = blockIdx.x * QSA_KVC_RT + threadIdx.x; i < n_top_pool; i += gridDim.x * QSA_KVC_RT) {
+        const int32_t b = top_k[(int64_t) tok * stk1 + i];
+        if (b < 0 || b >= n_pool || !(score[(int64_t) tok * ssc1 + b] > -INFINITY) || (int64_t) b * kpool >= ring_lo) {
+            continue;
+        }
+        ++lookups;
+        const int32_t pb = s * m.n_blk + b;
+        const int32_t sl = m.page[pb];
+        if (sl >= 0 && m.slot_block[sl] == pb && m.slot_gen[sl] == gen) {
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl]   = 1;
+        } else if (sl != -2 && atomicCAS(&m.page[pb], sl, -2) == sl) {
+            const int idx = atomicAdd(&m.ctl[10], 1);
+            if (idx < m.n_slots) {
+                m.miss_block[idx] = pb;
+            } else {
+                m.page[pb] = -1;
+            }
+        }
+    }
+    if (lookups > 0) {
+        atomicAdd(&s_lookups, lookups);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (s_lookups > 0) {
+            atomicAdd((unsigned long long *) (m.ctl + 6), (unsigned long long) s_lookups);
+        }
+        s_last = atomicAdd(&m.ctl[12], 1) == (int) (gridDim.x * gridDim.y) - 1;
+    }
+    __syncthreads();
+    if (!s_last) {
+        return;
+    }
+    __threadfence();
+    const int n = m.n_slots, width = min(n, QSA_KVC_RT);
+    const int raw_need = __ldcg(&m.ctl[10]);
+    const int need = min(raw_need, n);
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += width) {
+        const int  j    = (int) (((int64_t) hand + threadIdx.x) % n);
+        const bool in   = (int) threadIdx.x < width;
+        const bool mine = in && __ldcg(&m.slot_stamp[j]) == epoch;
+        const bool cand = in && !mine && (m.slot_block[j] < 0 || m.slot_gen[j] != gen || __ldcg(&m.slot_ref[j]) == 0);
+        int total = 0;
+        const int rank = qsa_kvc_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) {
+            s_cut = width;
+        }
+        __syncthreads();
+        if (cand && rank == want - 1) {
+            s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
+        }
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;   // a sweep that wraps around must not take it twice
+        } else if (in && (int) threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += min(total, want);
+        hand = (int) (((int64_t) hand + cut) % n);
+        __syncthreads();
+    }
+    const int placed = min(got, need);
+    for (int k = threadIdx.x; k < need; k += QSA_KVC_RT) {
+        const int32_t pb = __ldcg(&m.miss_block[k]);
+        if (k >= placed) {
+            m.page[pb] = -1;   // (never with enough slots for the call's picks: the graph checks)
+            continue;
+        }
+        const int32_t sl  = m.miss_slot[k];
+        const int32_t old = m.slot_block[sl];
+        if (old >= 0 && m.page[old] == sl) {
+            m.page[old] = -1;
+        }
+        m.slot_block[sl] = pb;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl]   = 1;
+        m.slot_gen[sl]   = gen;
+        m.page[pb]       = sl;
+    }
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < raw_need) {
+            m.ctl[3] = 1;
+        }
+        unsigned long long * c = (unsigned long long *) (m.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[2] += 1ull;
+        m.ctl[10] = 0;
+        m.ctl[12] = 0;
+    }
+}
+
+// each missed block's K and V rows from RAM into its slot
+static __global__ void qsa_kvc_copy_kernel(
+        qsa_kvc_state m, const char * __restrict__ ram_k, const char * __restrict__ ram_v, char * __restrict__ pool_k,
+        char * __restrict__ pool_v, int64_t k_len, int64_t v_len, int32_t kpool, int32_t n_ram, int32_t base) {
+    const int need = m.ctl[2];
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const int64_t pb = m.miss_block[k], sl = m.miss_slot[k];
+        const int64_t s = pb / m.n_blk, b = pb % m.n_blk;
+        const int64_t src_row = s * n_ram + b * kpool, dst_row = base + sl * kpool;
+        for (int a = 0; a < 2; ++a) {
+            const int64_t len = a == 0 ? k_len : v_len;   // bytes of kpool rows
+            const char *  src = (a == 0 ? ram_k : ram_v) + src_row * (len / kpool);
+            char *        dst = (a == 0 ? pool_k : pool_v) + dst_row * (len / kpool);
+            if (len % 16 == 0) {
+                for (int64_t i = threadIdx.x; i < len / 16; i += blockDim.x) {
+                    ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+                }
+            } else {
+                for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
+                    dst[i] = src[i];
+                }
+            }
+        }
+    }
+}
+
+// test (MOE_STREAM_TEST_KVC_CHECK): every live pick's pool rows against the attention cache's own cells; the rows that
+// differ are counted in control word 14
+static __global__ void qsa_kvc_check_kernel(
+        qsa_kvc_state m, const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ pool_idxs,
+        const int32_t * __restrict__ info, const char * __restrict__ pool_k, const char * __restrict__ pool_v,
+        const char * __restrict__ full_k, const char * __restrict__ full_v, int64_t k_row, int64_t v_row,
+        int32_t n_top_pool, int32_t n_pool, int32_t kpool, int32_t ring, int32_t base, int64_t stk1, int64_t ssc1, int64_t spi1) {
+    const int tok = blockIdx.x, s = info[0];
+    for (int i = threadIdx.x; i < n_top_pool * kpool; i += blockDim.x) {
+        const int     pi = i / kpool, j = i % kpool;
+        const int32_t b  = top_k[(int64_t) tok * stk1 + pi];
+        if (b < 0 || b >= n_pool || !(score[(int64_t) tok * ssc1 + b] > -INFINITY)) {
+            continue;
+        }
+        int64_t row;
+        if ((int64_t) b * kpool >= info[1]) {
+            row = (int64_t) s * ring + ((int64_t) b * kpool + j) % ring;
+        } else {
+            const int32_t sl = m.page[(int64_t) s * m.n_blk + b];
+            row = sl >= 0 ? base + (int64_t) sl * kpool + j : -1;
+        }
+        const int64_t cell = pool_idxs[(int64_t) b * spi1 + j];
+        bool same = row >= 0;
+        for (int64_t x = 0; same && x < k_row; ++x) {
+            same = pool_k[row * k_row + x] == full_k[cell * k_row + x];
+        }
+        for (int64_t x = 0; same && x < v_row; ++x) {
+            same = pool_v[row * v_row + x] == full_v[cell * v_row + x];
+        }
+        if (!same) {
+            atomicAdd(&m.ctl[14], 1);
+        }
+    }
+}
+
 void ggml_cuda_qsa_build_cells(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor *         top_k,
@@ -206,12 +465,49 @@ void ggml_cuda_qsa_build_cells(
     // (the graph takes this path only for n_top_pool <= QSA_BUILD_MAX_POOLS, see qwen4exp.cpp)
     GGML_ASSERT(sort_n <= QSA_BUILD_MAX_POOLS);
 
+    // map mode (dst_cells->src[4] = the card cache's state): the picked blocks made resident, then the cells are pool rows
+    const ggml_tensor * state = dst_cells->src[4];
+    const ggml_tensor * info  = dst_cells->src[5];
+    const int32_t kvc_ring  = state ? ggml_get_op_params_i32(dst_cells, 2) : 0;
+    const int32_t kvc_slots = state ? ggml_get_op_params_i32(dst_cells, 3) : 0;
+    const int32_t kvc_blk   = state ? ggml_get_op_params_i32(dst_cells, 4) : 0;
+    const int32_t kvc_ram   = state ? ggml_get_op_params_i32(dst_cells, 5) : 0;
+    const int32_t kvc_base  = state ? ggml_get_op_params_i32(dst_cells, 6) : 0;
+    const int32_t kvc_nseq  = state ? ggml_get_op_params_i32(dst_cells, 7) : 0;
+    qsa_kvc_state m = {};
+    if (state) {
+        const ggml_tensor * ram_k = dst_cells->src[6], * ram_v = dst_cells->src[7], * pool_k = dst_cells->src[8], * pool_v = dst_cells->src[9];
+        m = qsa_kvc_state_of(state, kvc_slots, kvc_blk, kvc_nseq);
+        const dim3 grid((n_top_pool + QSA_KVC_RT - 1) / QSA_KVC_RT, nt);
+        qsa_kvc_resolve_kernel<<<grid, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) top_k->data,
+            (const float *) score->data, (const int32_t *) info->data, n_top_pool, n_pool, kpool,
+            (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)));
+        CUDA_CHECK(cudaGetLastError());
+        qsa_kvc_copy_kernel<<<96, 128, 0, ctx.stream()>>>(m, (const char *) ram_k->data, (const char *) ram_v->data,
+            (char *) pool_k->data, (char *) pool_v->data, (int64_t) kpool * ram_k->nb[1], (int64_t) kpool * ram_v->nb[1],
+            kpool, kvc_ram, kvc_base);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    const int64_t * chk = state ? (const int64_t *) &dst_cells->op_params[8] : nullptr;
+    if (state && chk[0] != 0) {
+        const ggml_tensor * pool_k = dst_cells->src[8], * pool_v = dst_cells->src[9];
+        qsa_kvc_check_kernel<<<nt, 128, 0, ctx.stream()>>>(m, (const int32_t *) top_k->data, (const float *) score->data,
+            (const int32_t *) pool_idxs->data, (const int32_t *) info->data, (const char *) pool_k->data, (const char *) pool_v->data,
+            (const char *) chk[0], (const char *) chk[1], (int64_t) pool_k->nb[1], (int64_t) pool_v->nb[1],
+            n_top_pool, n_pool, kpool, kvc_ring, kvc_base,
+            (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)), (int64_t)(pool_idxs->nb[1] / sizeof(int32_t)));
+        CUDA_CHECK(cudaGetLastError());
+    }
     qsa_build_sorted_cells_kernel<<<nt, QSA_BUILD_THREADS, sort_n * sizeof(int32_t), ctx.stream()>>>(
         (const int32_t *) top_k->data,
         (const float *)   score->data,
         (const int32_t *) pool_idxs->data,
         (const int32_t *) tail_idxs->data,
         (int32_t *)       dst_cells->data,
+        state ? m.page : nullptr,
+        state ? (const int32_t *) info->data : nullptr,
+        kvc_ring, kvc_base, kvc_blk,
         n_top_pool, n_pool, kpool, n_tail, n_sel, n_kv, sort_n,
         (int64_t)(top_k->nb[1]     / sizeof(int32_t)),
         (int64_t)(score->nb[1]     / sizeof(float)),

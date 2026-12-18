@@ -61,14 +61,25 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
         off += st->strip_k_.back() + st->strip_v_.back();
     }
     st->seg_bytes_ = off;
-    // equal chunks (slot -> chunk is a division); the first one holds the starting slots
-    if (p.ram_tokens > 0) {
-        const size_t segs = ((size_t) p.ram_tokens + toks - 1)/toks + 1;   // + the one a sequence's start may straddle
-        st->p_.ram_max = segs*p.n_seq*st->seg_bytes_;
+    st->n_slots_   = p.n_slots > 0 ? p.n_slots : 2*p.n_seq + 1;
+
+    const size_t bytes = (size_t) st->n_slots_*st->seg_bytes_;
+    if (p.host_buft) {
+        st->buf_ = ggml_backend_buft_alloc_buffer(p.host_buft, bytes + st->align_);
     }
-    st->n_slots_ = 0;
-    st->spc_     = p.n_slots > 0 ? p.n_slots : 2*p.n_seq + 1;
-    if (!st->grow()) {
+    if (st->buf_) {
+        const uintptr_t b = (uintptr_t) ggml_backend_buffer_get_base(st->buf_);
+        st->base_ = (uint8_t *) kvs_pad(b, st->align_);
+    } else {
+#ifdef _WIN32
+        st->own_ = (uint8_t *) _aligned_malloc(bytes, st->align_);
+#else
+        void * q = nullptr;
+        st->own_ = posix_memalign(&q, st->align_, bytes) == 0 ? (uint8_t *) q : nullptr;
+#endif
+        st->base_ = st->own_;
+    }
+    if (!st->base_) {
         why = "no RAM for its segment slots";
         return nullptr;
     }
@@ -78,6 +89,8 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
     }
     st->staging_.resize(strip_max + st->align_);
     st->stage_ = (uint8_t *) kvs_pad((uintptr_t) st->staging_.data(), st->align_);
+    st->slot_seq_.assign(st->n_slots_, -1);
+    st->slot_seg_.assign(st->n_slots_, -1);
     st->seqs_.resize(p.n_seq);
     st->committed_.resize(p.n_seq);
     if (st->layers_.size() > 64) {
@@ -108,19 +121,15 @@ llama_kv_store::~llama_kv_store() {
             llama_os_file_remove(ss.path.c_str());
         }
     }
-    for (auto * b : chunk_bufs_) {
-        if (b) {
-            ggml_backend_buffer_free(b);
-        }
+    if (buf_) {
+        ggml_backend_buffer_free(buf_);
     }
-    for (auto * o : chunk_own_) {
-        if (o) {
+    if (own_) {
 #ifdef _WIN32
-            _aligned_free(o);
+        _aligned_free(own_);
 #else
-            free(o);
+        free(own_);
 #endif
-        }
     }
 }
 
@@ -271,52 +280,13 @@ void llama_kv_store::worker() {
     }
 }
 
-bool llama_kv_store::grow() {
-    const size_t bytes = (size_t) spc_*seg_bytes_;
-    if (n_slots_ > 0 && (p_.ram_max == 0 || (size_t) n_slots_*seg_bytes_ + bytes > p_.ram_max)) {
-        return false;
-    }
-    ggml_backend_buffer * buf = p_.host_buft ? ggml_backend_buft_alloc_buffer(p_.host_buft, bytes + align_) : nullptr;
-    uint8_t * own  = nullptr;
-    uint8_t * base = nullptr;
-    if (buf) {
-        base = (uint8_t *) kvs_pad((uintptr_t) ggml_backend_buffer_get_base(buf), align_);
-    } else {
-#ifdef _WIN32
-        own = (uint8_t *) _aligned_malloc(bytes, align_);
-#else
-        void * q = nullptr;
-        own = posix_memalign(&q, align_, bytes) == 0 ? (uint8_t *) q : nullptr;
-#endif
-        base = own;
-    }
-    if (!base) {
-        return false;
-    }
-    chunk_bufs_.push_back(buf);
-    chunk_own_.push_back(own);
-    chunk_base_.push_back(base);
-    n_slots_ += spc_;
-    slot_seq_.resize(n_slots_, -1);
-    slot_seg_.resize(n_slots_, -1);
-    return true;
-}
-
-const uint8_t * llama_kv_store::segment_ram(llama_seq_id seq, uint32_t iseg) const {
-    if (seq < 0 || (uint32_t) seq >= p_.n_seq || iseg >= seqs_[seq].segs.size() || seqs_[seq].segs[iseg].slot < 0) {
-        return nullptr;
-    }
-    return slot_ptr(seqs_[seq].segs[iseg].slot);
-}
-
 int32_t llama_kv_store::slot_for(llama_seq_id seq, uint32_t iseg) {
     auto & sg = seqs_[seq].segs[iseg];
     if (sg.slot >= 0) {
         sg.last_use = ++use_clock_;
         return sg.slot;
     }
-    // a free slot, else a new chunk of them (up to ram_max: the whole chat stays in RAM), else the least recently used
-    // one whose segment the file holds
+    // a free slot, else the least recently used one whose segment the file holds
     int32_t pick = -1;
     uint64_t best = UINT64_MAX;
     for (uint32_t s = 0; s < n_slots_; ++s) {
@@ -324,20 +294,10 @@ int32_t llama_kv_store::slot_for(llama_seq_id seq, uint32_t iseg) {
             pick = (int32_t) s;
             break;
         }
-    }
-    if (pick < 0) {
-        const uint32_t n0 = n_slots_;
-        if (grow()) {
-            pick = (int32_t) n0;
-        }
-    }
-    if (pick < 0) {
-        for (uint32_t s = 0; s < n_slots_; ++s) {
-            const auto & o = seqs_[slot_seq_[s]].segs[slot_seg_[s]];
-            if (!o.dirty && o.on_file && o.last_use < best) {
-                best = o.last_use;
-                pick = (int32_t) s;
-            }
+        const auto & o = seqs_[slot_seq_[s]].segs[slot_seg_[s]];
+        if (!o.dirty && o.on_file && o.last_use < best) {
+            best = o.last_use;
+            pick = (int32_t) s;
         }
     }
     if (pick < 0) {
@@ -419,13 +379,8 @@ void llama_kv_store::process(batch & bt) {
         }
         // a whole segment not in RAM: each layer's strips straight to the file through the staging buffer (a long prompt's
         // segments arrive a layer group at a time, so none of them is complete in RAM before the last group)
-        const bool whole = n == B && a.block % B == 0 && contiguous(a) && open_file(ss, a.seq);
+        const bool whole = n == B && a.block % B == 0 && contiguous(a) && sg.slot < 0 && open_file(ss, a.seq);
         if (whole) {
-            // into the segment's RAM slot when it has one or can get one (the RAM tier keeps the chat), else through the
-            // staging buffer; each layer's strips go to the file at once either way
-            if (sg.slot < 0 && p_.ram_max > 0) {
-                slot_for(a.seq, iseg);
-            }
             bool ok = true;
             for (size_t il = 0; il < layers_.size() && ok; ++il) {
                 if (!(a.lmask & (1ull << il))) {
@@ -433,12 +388,10 @@ void llama_kv_store::process(batch & bt) {
                 }
                 const auto & L = layers_[il];
                 const size_t nk = (size_t) B*kp*L.k_row, nv = (size_t) B*kp*L.v_row;
-                uint8_t * dk = sg.slot >= 0 ? slot_ptr(sg.slot) + k_off(il) : stage_;
-                ggml_backend_tensor_get(L.k[a.strm], dk, (size_t) a.cells[0]*L.k_row, nk);
-                ok = write_bytes(a.seq, dk, strip_k_[il], (uint64_t) iseg*seg_bytes_ + k_off(il));
-                uint8_t * dv = sg.slot >= 0 ? slot_ptr(sg.slot) + v_off(il) : stage_;
-                ggml_backend_tensor_get(L.v[a.strm], dv, (size_t) a.cells[0]*L.v_row, nv);
-                ok = ok && write_bytes(a.seq, dv, strip_v_[il], (uint64_t) iseg*seg_bytes_ + v_off(il));
+                ggml_backend_tensor_get(L.k[a.strm], stage_, (size_t) a.cells[0]*L.k_row, nk);
+                ok = write_bytes(a.seq, stage_, strip_k_[il], (uint64_t) iseg*seg_bytes_ + k_off(il));
+                ggml_backend_tensor_get(L.v[a.strm], stage_, (size_t) a.cells[0]*L.v_row, nv);
+                ok = ok && write_bytes(a.seq, stage_, strip_v_[il], (uint64_t) iseg*seg_bytes_ + v_off(il));
                 bytes += nk + nv;
             }
             if (ok) {

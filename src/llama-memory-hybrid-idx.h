@@ -116,6 +116,34 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
+    // The card's cache of a sparse-attention layer's K / V (flash attention, the layer's cache on a GPU): the whole context's
+    // K / V in RAM, which the device writes and reads directly (pinned, mapped), and on the device a pool of rows - per
+    // sequence a ring of the newest raw_rows ranks (row s*raw_rows + rank % raw_rows), then n_slots slots of kpool rows
+    // that hold older blocks while attention picks them - with the slots' state:
+    //   state I32: [16 control words | page table: n_seq * kvc_blocks (block -> slot, -1) | slot_block (s*kvc_blocks + block,
+    //              -1) | slot_stamp | slot_ref | slot_gen | miss_block | miss_slot] (n_slots each), read and written by the
+    //              device only; a slot holds its block for the generation it was filled in (kvc_gen, raised by every edit)
+    //   ram_k / ram_v: [row, n_seq * kvc_ram_rows] - the token of rank r of sequence s in row s*kvc_ram_rows + r
+    struct kvc_layer {
+        ggml_tensor * k_pool = nullptr;
+        ggml_tensor * v_pool = nullptr;
+        ggml_tensor * state  = nullptr;
+        ggml_tensor * ram_k  = nullptr;
+        ggml_tensor * ram_v  = nullptr;
+        ggml_tensor * k_full = nullptr;   // the attention cache's own K / V (a test compares)
+        ggml_tensor * v_full = nullptr;
+    };
+    const kvc_layer * get_kvc(int32_t il) const;   // nullptr: no cache for this layer (and then for none)
+    uint32_t get_kvc_slots()    const { return kvc_slots; }
+    uint32_t get_kvc_blocks()   const { return kvc_blocks; }
+    uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }
+    // whether seq_id's K / V in RAM and in the ring are its cells' (false after a restore, a copy or a shift placed cells
+    // there that the device did not write, until the sequence is emptied)
+    bool kvc_seq_ok(llama_seq_id seq_id) const { return !kvc.empty() && kvc_ok[seq_id]; }
+    // the generation the slots' blocks must carry: raised when an edit changes a sequence's blocks, so the next reads fetch
+    // what they pick again (the device compares; nothing is cleared)
+    int32_t get_kvc_gen() const { return kvc_gen; }
+
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
 
@@ -159,6 +187,20 @@ private:
     std::unique_ptr<kpool_layout> kpool_lay;
 
     std::array<uint32_t, LLAMA_MAX_SEQ> kpool_tab_ok_n = {}; // see kpool_tab_ok
+
+    // the card's cache, see get_kvc
+    std::map<int32_t, kvc_layer>        kvc;
+    std::vector<ggml_context_ptr>       kvc_ctxs;
+    std::vector<ggml_backend_buffer_ptr> kvc_bufs;   // the device pools and states, the RAM (pinned) and its device views
+    uint32_t                            kvc_slots    = 0;
+    uint32_t                            kvc_blocks   = 0;
+    uint32_t                            kvc_ram_rows = 0;
+    std::array<bool, LLAMA_MAX_SEQ>     kvc_ok = {};
+    int32_t                             kvc_gen = 1;
+    void kvc_create(uint32_t n_seq_max);
+    // an edit of seq_id (every sequence: < 0) from position p0 on; ok: 1 the sequence is emptied, -1 its K / V in RAM no
+    // longer match its cells (a restore, a copy, a shift, a removal in the middle), 0 unchanged (a cut of its end)
+    void kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok);
 
     // the KV store, null without a directory or where it cannot run; declared after the caches' members so it is
     // destroyed (its thread joined) first
@@ -270,10 +312,22 @@ public:
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // pool_cells / pool_idxs are null for a one-sequence ubatch, tab_vals / tab_rows null for the others
+    // tail_ring: the tail as rows of the card cache's ring (s*raw_rows + rank % raw_rows), INT32_MAX for the missing ones
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         ggml_tensor * tab_vals = nullptr, ggml_tensor * tab_rows = nullptr) const;
+                         ggml_tensor * tab_vals = nullptr, ggml_tensor * tab_rows = nullptr, bool tail_ring = false) const;
+
+    // the card's cache of the sparse-attention layers' K / V (llama_memory_hybrid_idx::get_kvc)
+    const llama_memory_hybrid_idx::kvc_layer * get_kvc(int32_t il) const { return mem ? mem->get_kvc(il) : nullptr; }
+    const llama_memory_hybrid_idx * get_mem_idx() const { return mem; }
+    bool get_kvc_any() const { return mem != nullptr && mem->get_kvc_slots() > 0; }
+    // whether the ubatch reads the blocks its tokens pick through the cache: one sequence whose K / V in RAM are its cells',
+    // and slots for every block n_top picks per token can name
+    bool kvc_reads(const llama_ubatch & ubatch, uint32_t n_top) const;
+    // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; info (I32 [4]): the
+    // ubatch's one sequence, the first rank still in the ring, the generation
+    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * info, const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

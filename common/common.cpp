@@ -1323,7 +1323,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     mparams.moe_stream_ctx_type_k = (int32_t) cparams.type_k;
     mparams.moe_stream_ctx_type_v = (int32_t) cparams.type_v;
     mparams.moe_stream_ctx_rs_seq = cparams.n_rs_seq;
-    mparams.moe_stream_ctx_flags  = (cparams.kv_unified ? 1 : 0) | (cparams.swa_full ? 2 : 0) | (cparams.offload_kqv ? 4 : 0);
+    mparams.moe_stream_ctx_flags  = (cparams.kv_unified ? 1 : 0) | (cparams.swa_full ? 2 : 0) | (cparams.offload_kqv ? 4 : 0) |
+                                    (cparams.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED ? 8 : 0);
 
     if (params.fit_params && params.moe_stream.empty()) {
         // the fit pass loads the model with no_alloc, which the streamed expert pools need to

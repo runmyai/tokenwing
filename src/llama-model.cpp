@@ -2940,10 +2940,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.wl_devs              = std::move(wl_devs);
         p1.wl_dev_of            = std::move(wl_dev_of);
         p1.wl_ubatch            = params.moe_stream_ubatch > 0 ? params.moe_stream_ubatch : 512;
-        // The KV card cache's inputs (llama_kvc_prepare's conditions that the plan can see: qwen4exp, the K / V on one GPU, one sequence):
+        // The KV card cache's inputs (llama_kvc_prepare's conditions that the plan can see: qwen4exp, the K / V on one GPU, one sequence,
+        // flash attention not off):
         // a block's bytes, the blocks, and the card's room for them - the engine splits the blocks between the card and RAM with the pools
         if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0 && hparams.indexer_head_size > 0 && (params.moe_stream_ctx_flags & 4) &&
-                std::max(1u, params.moe_stream_ctx_seq) == 1) {
+                !(params.moe_stream_ctx_flags & 8) && std::max(1u, params.moe_stream_ctx_seq) == 1) {
             const uint32_t kp    = hparams.indexer_kpool;
             const uint32_t n_ctx = GGML_PAD(params.moe_stream_ctx > 0 ? params.moe_stream_ctx : hparams.n_ctx_train, 256);
             const uint32_t n_ub  = params.moe_stream_ubatch > 0 ? (uint32_t) params.moe_stream_ubatch : 512u;

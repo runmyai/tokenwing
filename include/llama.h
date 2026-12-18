@@ -400,7 +400,7 @@ extern "C" {
         // The context the model is loaded for, for the VRAM check of a whole-layer list / count (its KV cache, recurrent state and
         // attention mask are counted from it): the size (0 = the training context), sequences (0 = 1), the KV cache types (enum ggml_type),
         // the recurrent state's extra rows per sequence, and flags: 1 = one KV buffer for all sequences, 2 = a full-size SWA cache,
-        // 4 = the KV cache on the layers' devices (the default)
+        // 4 = the KV cache on the layers' devices (the default), 8 = flash attention off
         uint32_t     moe_stream_ctx;
         uint32_t     moe_stream_ctx_seq;
         int32_t      moe_stream_ctx_type_k;

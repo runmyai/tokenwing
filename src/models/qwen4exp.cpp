@@ -1310,7 +1310,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         if (inp_kpool->k_rot) {
             qg = ggml_reshape_3d(ctx0, llama_mul_mat_hadamard(ctx0, qg, inp_kpool->k_rot), idx_dim, n_idx_h, n_tokens);
         }
-        ggml_tensor * tg = ggml_top_k(ctx0, ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask), n_top_pool);
+        static const int64_t guess_w = getenv("MOE_STREAM_TEST_KVC_GUESS_W") ? atoll(getenv("MOE_STREAM_TEST_KVC_GUESS_W")) : 0;
+        ggml_tensor * tg = ggml_top_k(ctx0, ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask),
+                                      std::min<int64_t>(n_pool, guess_w > 0 ? guess_w : n_top_pool));   // (TEST ONLY: a wider guess)
         ggml_format_name(tg, "indexer_guess_k%d-%d", k, il);
         ggml_build_forward_expand(gf, tg);
     }

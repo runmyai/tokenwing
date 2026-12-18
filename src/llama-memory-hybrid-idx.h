@@ -39,7 +39,6 @@ struct llama_kvc_parts {
     uint32_t                             n_blocks = 0;   // blocks of the context
     uint32_t                             n_ram    = 0;   // the context's cells (ranks)
     uint32_t                             n_ram_slots = 0;   // RAM slots: the blocks the card does not hold
-    ggml_tensor *                        scratch  = nullptr;   // a call's evicted blocks on their way to RAM (shared by the layers)
     bool                                 keep_full = false;   // test (MOE_STREAM_TEST_KVC_KEEP_FULL): the attention cache keeps its K / V
     std::function<void()>                sync;   // the context's synchronize (llama_memory_params::device_sync)
 };
@@ -51,7 +50,7 @@ struct llama_kvc_layout {
     uint32_t n_blk, n_slots, n_ram_slots, n_miss;
     llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_ram_slots);
 };
-// the misses one call can move into the card (the scratch's blocks); more are read from RAM where they are
+// the misses one call can move into the card (the lists' length); more are read from RAM where they are
 constexpr uint32_t LLAMA_KVC_MISS_CAP = 4096;
 // the card's slots for n_blk blocks: its share of them (MOE_STREAM_TEST_KV_CARD_SHARE, 0.25), at least 1,024, at most all
 uint32_t llama_kvc_card_slots(uint32_t n_blk);
@@ -185,7 +184,6 @@ public:
     uint32_t get_kvc_blocks()   const { return kvc_blocks; }
     uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }    // the context's ranks
     uint32_t get_kvc_ram_slots() const { return kvc_ram_slots; }  // RAM block slots
-    ggml_tensor * get_kvc_scratch() const { return kvc_scratch; }
     // whether seq_id's K / V in RAM and in the ring are its cells' (false after a restore, a copy or a shift placed cells
     // there that the device did not write, until the sequence is emptied)
     bool kvc_seq_ok(llama_seq_id seq_id) const { return !kvc.empty() && kvc_ok[seq_id]; }
@@ -243,7 +241,6 @@ private:
     bool                                kvc_owns = false;   // the sparse-attention layers have no attention cache K / V
     ggml_tensor *                       kvc_stage_k  = nullptr;
     ggml_tensor *                       kvc_stage_v  = nullptr;
-    ggml_tensor *                       kvc_scratch  = nullptr;
     uint32_t                            kvc_ram_slots = 0;
     std::function<void()>               kvc_sync;   // waits for the device (the context's synchronize): edits change its tables
     uint32_t                            kvc_slots    = 0;

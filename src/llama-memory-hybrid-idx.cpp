@@ -194,7 +194,6 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         kvc_bufs     = std::move(kvc_parts->bufs);
         kvc_slots    = kvc_parts->n_slots;
         kvc_ram_slots = kvc_parts->n_ram_slots;
-        kvc_scratch  = kvc_parts->scratch;
         kvc_sync     = std::move(kvc_parts->sync);
         kvc_blocks   = kvc_parts->n_blocks;
         kvc_ram_rows = kvc_parts->n_ram;
@@ -1850,9 +1849,6 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     if (same) {
         p->stage_k = ggml_new_tensor_2d(ctx_dev.get(), type_k, hp.n_embd_k_gqa(ls[0]), n_ram);
         p->stage_v = ggml_new_tensor_2d(ctx_dev.get(), type_v, hp.n_embd_v_gqa(ls[0]), n_ram);
-        // a call's evicted blocks on their way to RAM (the layers run one after another: one scratch)
-        p->scratch = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I8, (int64_t) lay.n_miss*kpool*(row_k(ls[0]) + row_v(ls[0])));
-        ggml_set_name(p->scratch, "kvc_scratch");
         ggml_set_name(p->stage_k, "kvc_stage_k");
         ggml_set_name(p->stage_v, "kvc_stage_v");
     } else if (!p->keep_full) {

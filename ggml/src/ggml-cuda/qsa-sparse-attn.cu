@@ -426,29 +426,33 @@ static __device__ __forceinline__ void qsa_kvc_copy_rows(char * dst, const char 
     }
 }
 
-// the swaps of a call, in order: (a) each evicted block from its card slot into the scratch, (b) each miss from its RAM slot
-// into its card slot, (c) each evicted block from the scratch into the miss's RAM slot. kb / vb: a block's K / V bytes
-static __global__ void qsa_kvc_swap_kernel(int phase, qsa_kvc_state m, char * __restrict__ ram_k, char * __restrict__ ram_v,
-        char * __restrict__ pool_k, char * __restrict__ pool_v, char * __restrict__ scratch, int64_t kb, int64_t vb, int32_t base_row,
-        int64_t k_row, int64_t v_row) {
+// the swaps of a call, one per block of threads: the evicted block from its card slot into shared memory, the miss from its
+// RAM slot into that card slot, then the evicted block from shared memory into the miss's RAM slot (the barriers order a
+// slot's read before its write). kb / vb: a block's K / V bytes
+static __global__ void qsa_kvc_swap_kernel(qsa_kvc_state m, char * __restrict__ ram_k, char * __restrict__ ram_v,
+        char * __restrict__ pool_k, char * __restrict__ pool_v, int64_t kb, int64_t vb, int32_t base_row, int64_t k_row, int64_t v_row) {
+    extern __shared__ uint4 qsa_kvc_held[];
+    char * held_k = (char *) qsa_kvc_held;
+    char * held_v = held_k + kb;
     const int placed = m.ctl[2];
     for (int k = blockIdx.x; k < placed; k += gridDim.x) {
         const int64_t sl = m.miss_slot[k], r = m.miss_ram[k];
         const bool    victim = m.miss_victim[k] >= 0;
-        char * card_k = pool_k + (base_row * k_row) + sl * kb;
-        char * card_v = pool_v + (base_row * v_row) + sl * vb;
-        char * scr_k  = scratch + (int64_t) k * (kb + vb);
-        char * scr_v  = scr_k + kb;
-        if (phase == 0 && victim) {
-            qsa_kvc_copy_rows(scr_k, card_k, kb);
-            qsa_kvc_copy_rows(scr_v, card_v, vb);
-        } else if (phase == 1) {
-            qsa_kvc_copy_rows(card_k, ram_k + r * kb, kb);
-            qsa_kvc_copy_rows(card_v, ram_v + r * vb, vb);
-        } else if (phase == 2 && victim) {
-            qsa_kvc_copy_rows(ram_k + r * kb, scr_k, kb);
-            qsa_kvc_copy_rows(ram_v + r * vb, scr_v, vb);
+        char * card_k = pool_k + base_row * k_row + sl * kb;
+        char * card_v = pool_v + base_row * v_row + sl * vb;
+        if (victim) {
+            qsa_kvc_copy_rows(held_k, card_k, kb);
+            qsa_kvc_copy_rows(held_v, card_v, vb);
         }
+        __syncthreads();
+        qsa_kvc_copy_rows(card_k, ram_k + r * kb, kb);
+        qsa_kvc_copy_rows(card_v, ram_v + r * vb, vb);
+        __syncthreads();
+        if (victim) {
+            qsa_kvc_copy_rows(ram_k + r * kb, held_k, kb);
+            qsa_kvc_copy_rows(ram_v + r * vb, held_v, vb);
+        }
+        __syncthreads();
     }
 }
 
@@ -686,7 +690,7 @@ void ggml_cuda_qsa_build_cells(
 
     // map mode (dst_cells->src[4] = the card cache's state): the picked blocks made resident, then the cells are pool rows
     // (op_params: [2] ring rows, [3] card slots, [4] blocks, [5] RAM slots, [6] the first card slot's row, [12] the pool's rows:
-    // a cell from there on is a RAM row, [13-14] the swaps' scratch)
+    // a cell from there on is a RAM row)
     const ggml_tensor * state = dst_cells->src[4];
     const ggml_tensor * info  = dst_cells->src[5];
     const int32_t kvc_ring  = state ? ggml_get_op_params_i32(dst_cells, 2) : 0;
@@ -701,14 +705,11 @@ void ggml_cuda_qsa_build_cells(
             (const float *) score->data, (const int32_t *) info->data, n_top_pool, n_pool, kpool,
             (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)));
         CUDA_CHECK(cudaGetLastError());
-        char * scratch = nullptr;
-        memcpy(&scratch, &dst_cells->op_params[13], sizeof(scratch));
-        for (int phase = 0; phase < 3; ++phase) {   // (in order: a block's card slot is read before it is overwritten)
-            qsa_kvc_swap_kernel<<<96, 128, 0, ctx.stream()>>>(phase, m, (char *) ram_k->data, (char *) ram_v->data,
-                (char *) pool_k->data, (char *) pool_v->data, scratch, (int64_t) kpool * ram_k->nb[1], (int64_t) kpool * ram_v->nb[1],
-                kvc_base, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1]);
-            CUDA_CHECK(cudaGetLastError());
-        }
+        const int64_t kb = (int64_t) kpool * ram_k->nb[1], vb = (int64_t) kpool * ram_v->nb[1];
+        GGML_ASSERT(kb + vb <= 48 * 1024 && kb % 16 == 0);   // (one block's K and V in shared memory)
+        qsa_kvc_swap_kernel<<<96, 128, kb + vb, ctx.stream()>>>(m, (char *) ram_k->data, (char *) ram_v->data,
+            (char *) pool_k->data, (char *) pool_v->data, kb, vb, kvc_base, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1]);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     const int64_t * chk = state ? (const int64_t *) &dst_cells->op_params[8] : nullptr;

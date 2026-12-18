@@ -1035,7 +1035,7 @@ public:
 };
 
 // the KV card cache's ops (TOP_K_MASK I32 with op_params[1] = mode): [2] ring rows, [3] card slots, [4] blocks, [5] RAM slots,
-// [6] the first card slot's row, [7] kpool, [13-14] the swaps' scratch (see ggml-cuda/qsa-sparse-attn.cu)
+// [6] the first card slot's row, [7] kpool (see ggml-cuda/qsa-sparse-attn.cu)
 static void qwen4exp_kvc_params(ggml_tensor * t, const llama_memory_hybrid_idx * mem, int32_t mode) {
     const int32_t ring = (int32_t) mem->get_idx_raw_rows();
     t->op_params[1] = mode;
@@ -1045,8 +1045,6 @@ static void qwen4exp_kvc_params(ggml_tensor * t, const llama_memory_hybrid_idx *
     t->op_params[5] = (int32_t) mem->get_kvc_ram_slots();
     t->op_params[6] = ring;   // (one sequence: the card slots follow its ring)
     t->op_params[7] = (int32_t) mem->get_kpool();
-    const void * scratch = mem->get_kvc_scratch() ? mem->get_kvc_scratch()->data : nullptr;
-    memcpy(&t->op_params[13], &scratch, sizeof(scratch));
 }
 
 bool llama_model_qwen4exp::graph::qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const {

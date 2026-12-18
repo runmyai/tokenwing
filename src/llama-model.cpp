@@ -2979,14 +2979,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 // the cache's own parts on the card: the ring, one layer image, the tables
                 const int64_t parts = (int64_t) ring*row + (int64_t) n_ctx*row_max + n_lay*(16 + 2*(int64_t) n_blk + 7*(int64_t) n_blk)*4;
                 const int64_t weights = gpu_weight_dev.count(kdev) ? gpu_weight_dev.at(kdev) : 0;
+                // a layer-by-layer prompt call's own tensors (llama_context's lm_hid / lm_x / lm_moe / lm_inj / lm_ids / lm_w, F32 / I32)
+                // for the tokens one call takes: they live in the VRAM pool's places for the call
+                int64_t call = 0;
+                if (params.moe_stream_layer_major == 1) {
+                    const int64_t hc  = std::max<int64_t>(1, hparams.dsv4_hc_mult);
+                    const int64_t tok = 4*((int64_t) hparams.n_embd*hc + hparams.n_embd + (hc > 1 ? hparams.n_embd + hc : 0) +
+                                           2*(int64_t) hparams.n_expert_used());
+                    const int64_t n_call = params.moe_stream_layer_major_batch > 0 ? std::min<int64_t>(n_ctx, params.moe_stream_layer_major_batch)
+                                                                                   : (int64_t) n_ctx;
+                    call = tok*n_call;
+                }
                 p1.kvc_block_bytes = (int64_t) kp*row;
                 p1.kvc_n_blk       = n_blk;
-                p1.kvc_card_room   = (int64_t) f - weights - whole - wl_compute - wl_prewarm - vram_keep(kdev) - parts;
+                p1.kvc_card_room   = (int64_t) f - weights - whole - wl_compute - call - wl_prewarm - vram_keep(kdev) - parts;
                 fprintf(stderr, "%s: KV card cache: %.2f GiB of K / V at %u tokens; the card's room for it %.2f GiB (%.2f free - %.2f weights "
-                        "- %.2f whole MoE layers - %.2f a long prompt call's compute buffers - %.2f driver and scratch - %.2f kept free - "
-                        "%.2f its ring, layer image and tables)\n", __func__, (double) n_blk*p1.kvc_block_bytes/1073741824.0, n_ctx,
-                        p1.kvc_card_room/1073741824.0, f/1073741824.0, weights/1073741824.0, whole/1073741824.0, wl_compute/1073741824.0,
-                        wl_prewarm/1073741824.0, vram_keep(kdev)/1073741824.0, parts/1073741824.0);
+                        "- %.2f whole MoE layers - %.2f + %.2f a long prompt call's compute buffers and tensors - %.2f driver and scratch - "
+                        "%.2f kept free - %.2f its ring, layer image and tables)\n", __func__, (double) n_blk*p1.kvc_block_bytes/1073741824.0,
+                        n_ctx, p1.kvc_card_room/1073741824.0, f/1073741824.0, weights/1073741824.0, whole/1073741824.0,
+                        wl_compute/1073741824.0, call/1073741824.0, wl_prewarm/1073741824.0, vram_keep(kdev)/1073741824.0, parts/1073741824.0);
             }
         }
         p1.wl_by_device         = wl_spec || !auto_devs.empty();

@@ -170,8 +170,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 kl.push_back(std::move(l));
             }
         }
-        if (get_mem_attn()->get_v_trans() && !kvc_parts) {
-            why = "its V rows are transposed (flash attention off)";
+        if (!kvc_parts) {
+            // (without the card cache a saved state holds the rows itself and nothing reads the copies: the writes would be idle
+            // work on the drive)
+            why = "it serves the KV card cache, which is off here";
         } else {
             llama_kv_store::params kp;
             kp.dir     = kv_store_dir;
@@ -191,7 +193,11 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             LLAMA_LOG_INFO("%s: KV store in '%s': %.1f MiB segments, %.1f MiB of RAM slots\n", __func__, kv_store_dir.c_str(),
                     kv_store->seg_bytes()/1024.0/1024.0, kv_store->ram_bytes()/1024.0/1024.0);
         } else {
-            LLAMA_LOG_WARN("%s: no KV store: %s\n", __func__, why.c_str());
+            if (kvc_parts) {
+                LLAMA_LOG_WARN("%s: no KV store: %s\n", __func__, why.c_str());
+            } else {
+                LLAMA_LOG_INFO("%s: no KV store: %s\n", __func__, why.c_str());
+            }
         }
     }
 

@@ -124,6 +124,25 @@ int main() {
            (unsigned long long) st->get_stats().segs_read_back);
 
     st.reset();
+
+    // the RAM tier: slots grow until the whole chat is in RAM - every segment of 100 blocks stays in a slot
+    {
+        llama_kv_store::params p2 = p;
+        p2.ram_tokens = 100*4;
+        auto st2 = llama_kv_store::create(p2, layers, why);
+        CHECK(st2 != nullptr);
+        for (uint32_t b = 0; b < 100; ++b) {
+            const uint32_t c[4] = { 1000 + b*4, 1001 + b*4, 1002 + b*4, 1003 + b*4 };
+            st2->commit(0, 0, b, c);
+        }
+        st2->device_done();
+        CHECK(st2->check(why));
+        for (uint32_t iseg = 0; iseg < (100 + p.seg_blocks - 1)/p.seg_blocks; ++iseg) {
+            CHECK(st2->segment_ram(0, iseg) != nullptr);
+        }
+        CHECK(st2->get_stats().segs_read_back == 0);
+        printf("RAM tier: every segment in RAM (%.1f KiB of slots)\n", st2->ram_bytes()/1024.0);
+    }
     std::error_code ec;
     CHECK(std::filesystem::is_empty(dir, ec));     // the files are removed with the store
     std::filesystem::remove_all(dir, ec);

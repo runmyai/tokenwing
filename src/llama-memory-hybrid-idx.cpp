@@ -157,6 +157,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kp.dir     = kv_store_dir;
             kp.kpool   = kpool;
             kp.n_seq   = n_seq_max;
+            kp.ram_tokens = get_mem_attn()->get_size();   // RAM keeps the whole chat (the card's cache reads it there)
             kp.io_busy = std::move(kv_store_io_busy);
             if (!kl.empty() && kl[0].k[0]->buffer) {
                 ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kl[0].k[0]->buffer));
@@ -638,9 +639,9 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     kv_store->barrier();
     const auto s = kv_store->get_stats();
     fprintf(stderr, "llama_kv_store: %" PRIu64 " blocks copied (%.1f MiB, %.1f ms), %" PRIu64 " segments written (%.1f MiB, %.1f ms; "
-            "%.1f ms waiting for the expert reader), %" PRIu64 " read back\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
+            "%.1f ms waiting for the expert reader), %" PRIu64 " read back; RAM slots %.1f MiB\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
             s.t_copy_us/1000.0, s.segs_written, s.bytes_written/1024.0/1024.0, s.t_write_us/1000.0, s.t_wait_io_us/1000.0,
-            s.segs_read_back);
+            s.segs_read_back, kv_store->ram_bytes()/1024.0/1024.0);
     kv_store.reset();
 }
 

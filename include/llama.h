@@ -406,7 +406,7 @@ extern "C" {
         int32_t      moe_stream_ctx_type_k;
         int32_t      moe_stream_ctx_type_v;
         uint32_t     moe_stream_ctx_rs_seq;
-        int32_t      moe_stream_ctx_flags;
+        int32_t      moe_stream_ctx_flags;     // 1 unified KV, 2 full SWA, 4 KV on the devices, 8 the KV store (whole context in RAM)
         int64_t      moe_stream_ram;        // RAM budget for the pools in bytes, 0 = moe_stream_slots decides
         int32_t      moe_stream_plan_only;  // print the streaming plan and stop, load nothing
         const char * moe_stream_oracle;     // trace prefix to replay instead of predicting, NULL = off
@@ -652,6 +652,7 @@ extern "C" {
                                      //   (MOE_STREAM_OTHER_REST, Ling Flash 16k -np 1); --moe-stream-other-rest
         bool     call_checkpoints;   // the checkpoints are taken inside one call (--moe-stream-layer-major 1,
                                      //   -np 1): their staging, n_ctx_checkpoints + 1 snapshots, is held next to the snapshots
+        bool     kv_store;           // --kv-store-dir: the attention layers' KV of every slot's whole context is kept in RAM
     };
 
     // With --moe-stream-nonpool-measured 1: the memory outside the pools from the run's own needs, kept in a record next to the sidecar

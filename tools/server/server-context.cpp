@@ -2256,7 +2256,6 @@ private:
             /*.other_rest        =*/ params_base.moe_stream_other_rest,
             /*.call_checkpoints  =*/ params_base.moe_stream_layer_major == 1 && params_base.n_parallel <= 1 &&
                                      params_base.n_ctx_checkpoints > 0 && !has_spec && !params_base.speculative.has_synth(),
-            /*.kv_store          =*/ !params_base.kv_store_dir.empty(),
         };
         params_base.moe_stream_srv_set = true;
 

@@ -1583,6 +1583,25 @@ static int64_t llama_moe_stream_idx_fixed(const llama_hparams & hp, llm_arch arc
     return rows*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
 }
 
+// The card cache's RAM (llama_memory_hybrid_idx::get_kvc, qwen4exp with its cache on a GPU): every sequence's whole context
+// of the sparse-attention layers' K and V, page-locked
+static int64_t llama_moe_stream_kvc_ram_bytes(const llama_hparams & hp, llm_arch arch, uint32_t n_ctx, uint32_t n_seq, bool unified,
+        ggml_type tk, ggml_type tv) {
+    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_kpool == 0) {
+        return 0;
+    }
+    n_seq = std::max(1u, n_seq);
+    const int64_t rows = unified ? (int64_t) n_ctx*n_seq : (int64_t) n_ctx;   // a unified cache lets each sequence fill it
+    int64_t bytes = 0;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (hp.has_kv(il) && !hp.is_recr(il) && hp.dsv4_compress_ratios[il] > 0) {
+            bytes += GGML_PAD(rows*(int64_t) ggml_row_size(tk, hp.n_embd_k_gqa(il)), 256) +
+                     GGML_PAD(rows*(int64_t) ggml_row_size(tv, hp.n_embd_v_gqa(il)), 256);
+        }
+    }
+    return bytes;
+}
+
 static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hparams & hp, llm_arch arch, const llama_moe_stream_srv & srv) {
     llama_moe_stream_srv_terms t;
     const uint32_t n_seq     = srv.n_seq > 0 ? srv.n_seq : 1;
@@ -2545,6 +2564,19 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                                                       params.moe_stream_prompt_split == 1 && params.moe_stream_gpu_waves > 1
                                                           ? (int64_t) params.moe_stream_gpu_waves - 1 : 0);
                 other_bytes += ne_bytes;
+            }
+            // The card cache's copy of the whole context in RAM (its K / V on a GPU)
+            if (params.moe_stream_ctx_flags & 4) {
+                const int64_t kvc = llama_moe_stream_kvc_ram_bytes(hparams, arch,
+                        GGML_PAD(params.moe_stream_ctx > 0 ? params.moe_stream_ctx : hparams.n_ctx_train, 256),
+                        params.moe_stream_ctx_seq, (params.moe_stream_ctx_flags & 1) != 0,
+                        (ggml_type) params.moe_stream_ctx_type_k, (ggml_type) params.moe_stream_ctx_type_v);
+                if (kvc > 0) {
+                    other_bytes += kvc;
+                    ne_bytes    += kvc;   // (named apart from the weights below)
+                    fprintf(stderr, "%s: the KV card cache keeps the whole context in RAM: %.2f GiB, counted in the non-pool memory\n",
+                            __func__, kvc/1024.0/1024.0/1024.0);
+                }
             }
             // The wave plan's / slot check's shared tables, at the training context (the plan counts the same)
             const int64_t wp_bytes = llama_moe_stream_wp_bytes((int64_t) hparams.n_ctx_train, (int64_t) hparams.n_expert_used(),
@@ -4203,6 +4235,10 @@ bool llama_moe_stream_get_plan(
             mb->load_hparams(ml);
             plan_srv_bytes = llama_moe_stream_srv_extra(llama_moe_stream_srv_compute(mb->hparams, mb->arch, *srv), *srv, __func__);
             plan_srv_need  = llama_moe_stream_srv_compute(mb->hparams, mb->arch, *srv).need;
+            // the card cache's RAM (the plan cannot see whether the KV is on a GPU: counted)
+            plan_srv_bytes += llama_moe_stream_kvc_ram_bytes(mb->hparams, mb->arch,
+                    GGML_PAD(srv->n_ctx > 0 ? srv->n_ctx : mb->hparams.n_ctx_train, 256), srv->n_seq, srv->kv_unified,
+                    (ggml_type) srv->type_k, (ggml_type) srv->type_v);
         }
         const int64_t plan_np_bytes = nonpool ? llama_moe_stream_np_bytes(*nonpool, llama_moe_stream_sidecar_arg(sidecar_json, model_path).c_str(), plan_srv_need, plan_srv_bytes, __func__)
                                               : llama_moe_stream_other_reserve() + plan_srv_bytes;

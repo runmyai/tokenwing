@@ -1303,7 +1303,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * tab_vals, ggml_tensor * tab_rows, bool tail_ring) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * tab_vals, ggml_tensor * tab_rows, int tail_ring) const {
     GGML_ASSERT(mem != nullptr && mem->has_idx());
 
     const auto & st  = kpool_cur();
@@ -1539,7 +1539,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             bool    real = false;
             if (k < n_tail && by_order) {
                 const uint32_t c = sq.cells[rank[i] - k].second;
-                cell = tail_ring ? (int32_t) ((int64_t) s*R + (rank[i] - k) % R) : (int32_t) c;
+                cell = tail_ring == 1 ? (int32_t) ((int64_t) s*R + (rank[i] - k) % R) : tail_ring == 2 ? (int32_t) (rank[i] - k) : (int32_t) c;
                 real = true;
             } else if (tail_ring) {
                 cell = INT32_MAX;
@@ -1600,6 +1600,7 @@ void llama_memory_hybrid_idx::kvc_create(uint32_t n_seq_max) {
 
     const uint32_t n_ram = (uint32_t) ls[0].k->ne[1];                 // the cells of a stream: what one sequence can hold
     const uint32_t n_blk = (n_ram + kpool - 1)/kpool;
+    // the replies' cache: a quarter of a sequence's blocks (P3-0: ~92 % of the picks hit); long prompts read a layer image instead
     uint32_t n_slots = std::min<uint32_t>(n_seq_max*n_blk, std::max<uint32_t>(1024, n_blk/4));
     if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
         n_slots = std::max(1, atoi(e));
@@ -1646,10 +1647,21 @@ void llama_memory_hybrid_idx::kvc_create(uint32_t n_seq_max) {
         off += GGML_PAD(ggml_nbytes(x.ram_v), 256);
         kvc[l.il] = x;
     }
+    bool same = true;
+    for (const auto & l : ls) {
+        same = same && l.k->type == ls[0].k->type && l.v->type == ls[0].v->type && l.k->ne[0] == ls[0].k->ne[0] && l.v->ne[0] == ls[0].v->ne[0];
+    }
+    if (same) {
+        kvc_stage_k = ggml_new_tensor_2d(ctx_dev.get(), ls[0].k->type, ls[0].k->ne[0], n_ram);
+        kvc_stage_v = ggml_new_tensor_2d(ctx_dev.get(), ls[0].v->type, ls[0].v->ne[0], n_ram);
+        ggml_set_name(kvc_stage_k, "kvc_stage_k");
+        ggml_set_name(kvc_stage_v, "kvc_stage_v");
+    }
     ggml_backend_buffer_ptr pool(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev.get(), dev_buft));
     if (!pool) {
         LLAMA_LOG_WARN("%s: no KV card cache: no room on %s for its pool\n", __func__, ggml_backend_dev_name(dev));
         kvc.clear();
+        kvc_stage_k = kvc_stage_v = nullptr;
         return;
     }
     ggml_backend_buffer_clear(pool.get(), 0);
@@ -1704,22 +1716,18 @@ void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok
     }
 }
 
-bool llama_memory_hybrid_idx_context::kvc_reads(const llama_ubatch & ubatch, uint32_t n_top) const {
+int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool stage) const {
     if (mem == nullptr || mem->get_kvc_slots() == 0 || !mem->get_kpool_by_order()) {
-        return false;
+        return 0;
     }
     const llama_seq_id s = get_kpool_seq(ubatch);
     if (s < 0 || !mem->kvc_seq_ok(s)) {
-        return false;
+        return 0;
     }
-    // shortcut: replies and short pieces only; prompts read the whole cache until they go through the picks too
-    if (ubatch.n_tokens > 32) {
-        return false;
-    }
-    return std::min<uint64_t>((uint64_t) ubatch.n_tokens*n_top, mem->get_kvc_blocks()) <= mem->get_kvc_slots();
+    return stage && mem->get_kvc_stage_k() ? 2 : 1;
 }
 
-void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * info, const llama_ubatch * ubatch) const {
+void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(ram_rows->buffer) && ggml_backend_buffer_is_host(info->buffer));
     GGML_ASSERT(ram_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
 
@@ -1729,21 +1737,28 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml
     const uint32_t n_ram = mem->get_kvc_ram_rows();
 
     int64_t * rows  = (int64_t *) ram_rows->data;
+    int64_t * srows = stage_rows ? (int64_t *) stage_rows->data : nullptr;
     int64_t   r_end = 0;
+    int64_t   r_beg = INT64_MAX;
     uint32_t  n = 0;
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
         for (int32_t k = 0; k < ubatch->n_seq_id[i]; ++k) {
             const llama_seq_id s = ubatch->seq_id[i][k];
             const int64_t r = kpool_rank(lay.seqs[s].cells, ubatch->pos[i], sinfo.idxs[i / n_tps][i % n_tps]);
             GGML_ASSERT(r >= 0 && r < (int64_t) n_ram);
+            if (srows) {
+                srows[n] = r;
+            }
             rows[n++] = (int64_t) s*n_ram + r;
             r_end = std::max(r_end, r + 1);
+            r_beg = std::min(r_beg, r);
         }
     }
     int32_t * x = (int32_t *) info->data;
     x[0] = std::max<int32_t>(0, get_kpool_seq(*ubatch));
     x[1] = (int32_t) (r_end - (int64_t) mem->get_idx_raw_rows());   // the ranks [r_end - raw_rows, r_end) are in the ring
     x[2] = mem->get_kvc_gen();
-    x[3] = 0;
+    // a layer-by-layer call runs its ubatches again for each layer: the first one fills the layer's image with the ranks before it
+    x[3] = i_cur == 0 && r_beg != INT64_MAX ? (int32_t) r_beg : 0;
 }
 

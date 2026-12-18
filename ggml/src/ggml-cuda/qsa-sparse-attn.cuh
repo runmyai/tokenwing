@@ -17,6 +17,9 @@ void ggml_cuda_set_ple_fast(bool on);
 
 // Builds sorted compact cell indices [n_sel, n_tokens] (int32, -1 sentinel for inactive slots)
 // directly from (top_k, score, pool_idxs, tail_idxs) without allocating an [n_kv, n_tokens] mask.
+// a layer-by-layer call's image of a layer filled from the card cache's RAM (TOP_K_MASK I32, op_params[1] == 3)
+void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 void ggml_cuda_qsa_build_cells(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor *         top_k,

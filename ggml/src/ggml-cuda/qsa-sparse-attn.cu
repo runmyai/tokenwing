@@ -72,6 +72,8 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
         int32_t                      kvc_ring,   // ring rows per sequence
         int32_t                      kvc_base,   // the first slot row
         int32_t                      kvc_blk,    // page table entries per sequence
+        int32_t                      kvc_split,  // the pool's rows: RAM row r is cell kvc_split + r
+        int32_t                      kvc_ram,    // RAM rows per sequence
         int32_t                      n_top_pool,
         int32_t                      n_pool,
         int32_t                      kpool,
@@ -148,7 +150,8 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
                     c = kvc_info[0] * kvc_ring + (int32_t) (((int64_t) p * kpool + j) % kvc_ring);
                 } else {
                     const int32_t sl = kvc_page[(int64_t) kvc_info[0] * kvc_blk + p];
-                    c = sl >= 0 ? kvc_base + sl * kpool + j : -1;
+                    // no slot (the call picked more blocks than the cache holds): its rows straight from RAM
+                    c = sl >= 0 ? kvc_base + sl * kpool + j : kvc_split + kvc_info[0] * kvc_ram + p * kpool + j;
                 }
                 if (c >= 0 && c < n_kv) {
                     cell = c;
@@ -414,7 +417,8 @@ static __global__ void qsa_kvc_check_kernel(
         qsa_kvc_state m, const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ pool_idxs,
         const int32_t * __restrict__ info, const char * __restrict__ pool_k, const char * __restrict__ pool_v,
         const char * __restrict__ full_k, const char * __restrict__ full_v, int64_t k_row, int64_t v_row,
-        int32_t n_top_pool, int32_t n_pool, int32_t kpool, int32_t ring, int32_t base, int64_t stk1, int64_t ssc1, int64_t spi1) {
+        int32_t n_top_pool, int32_t n_pool, int32_t kpool, int32_t ring, int32_t base, int64_t stk1, int64_t ssc1, int64_t spi1,
+        const char * __restrict__ ram_k, const char * __restrict__ ram_v, int32_t n_ram) {
     const int tok = blockIdx.x, s = info[0];
     for (int i = threadIdx.x; i < n_top_pool * kpool; i += blockDim.x) {
         const int     pi = i / kpool, j = i % kpool;
@@ -422,25 +426,65 @@ static __global__ void qsa_kvc_check_kernel(
         if (b < 0 || b >= n_pool || !(score[(int64_t) tok * ssc1 + b] > -INFINITY)) {
             continue;
         }
-        int64_t row;
+        const char * rk;
+        const char * rv;
         if ((int64_t) b * kpool >= info[1]) {
-            row = (int64_t) s * ring + ((int64_t) b * kpool + j) % ring;
+            const int64_t row = (int64_t) s * ring + ((int64_t) b * kpool + j) % ring;
+            rk = pool_k + row * k_row;
+            rv = pool_v + row * v_row;
         } else {
             const int32_t sl = m.page[(int64_t) s * m.n_blk + b];
-            row = sl >= 0 ? base + (int64_t) sl * kpool + j : -1;
+            const int64_t row = sl >= 0 ? base + (int64_t) sl * kpool + j : (int64_t) s * n_ram + (int64_t) b * kpool + j;
+            rk = (sl >= 0 ? pool_k : ram_k) + row * k_row;
+            rv = (sl >= 0 ? pool_v : ram_v) + row * v_row;
         }
         const int64_t cell = pool_idxs[(int64_t) b * spi1 + j];
-        bool same = row >= 0;
+        bool same = true;
         for (int64_t x = 0; same && x < k_row; ++x) {
-            same = pool_k[row * k_row + x] == full_k[cell * k_row + x];
+            same = rk[x] == full_k[cell * k_row + x];
         }
         for (int64_t x = 0; same && x < v_row; ++x) {
-            same = pool_v[row * v_row + x] == full_v[cell * v_row + x];
+            same = rv[x] == full_v[cell * v_row + x];
         }
         if (!same) {
             atomicAdd(&m.ctl[14], 1);
         }
     }
+}
+
+// a layer-by-layer call's image of one layer: rows [0, info[3]) of sequence info[0] from RAM (the ranks before the call),
+// at the layer's first ubatch; the call's own rows are written by its ubatches
+static __global__ void qsa_kvc_stage_kernel(const int32_t * __restrict__ info, const char * __restrict__ ram_k,
+        const char * __restrict__ ram_v, char * __restrict__ stage_k, char * __restrict__ stage_v, int64_t k_row, int64_t v_row,
+        int32_t n_ram) {
+    const int64_t n = info[3];
+    if (n <= 0) {
+        return;
+    }
+    const int64_t s = info[0];
+    for (int a = 0; a < 2; ++a) {
+        const int64_t row = a == 0 ? k_row : v_row;
+        const char *  src = (a == 0 ? ram_k : ram_v) + s * n_ram * row;
+        char *        dst = a == 0 ? stage_k : stage_v;
+        const int64_t len = n * row;
+        if (len % 16 == 0) {
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < len / 16; i += (int64_t) gridDim.x * blockDim.x) {
+                ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+            }
+        } else {
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < len; i += (int64_t) gridDim.x * blockDim.x) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
+void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * stage_k = dst->src[8], * stage_v = dst->src[9];
+    qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
+        (const char *) ram_k->data, (const char *) ram_v->data, (char *) stage_k->data, (char *) stage_v->data,
+        (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 5));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_qsa_build_cells(
@@ -496,7 +540,8 @@ void ggml_cuda_qsa_build_cells(
             (const int32_t *) pool_idxs->data, (const int32_t *) info->data, (const char *) pool_k->data, (const char *) pool_v->data,
             (const char *) chk[0], (const char *) chk[1], (int64_t) pool_k->nb[1], (int64_t) pool_v->nb[1],
             n_top_pool, n_pool, kpool, kvc_ring, kvc_base,
-            (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)), (int64_t)(pool_idxs->nb[1] / sizeof(int32_t)));
+            (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)), (int64_t)(pool_idxs->nb[1] / sizeof(int32_t)),
+            (const char *) dst_cells->src[6]->data, (const char *) dst_cells->src[7]->data, kvc_ram);
         CUDA_CHECK(cudaGetLastError());
     }
     qsa_build_sorted_cells_kernel<<<nt, QSA_BUILD_THREADS, sort_n * sizeof(int32_t), ctx.stream()>>>(
@@ -507,7 +552,7 @@ void ggml_cuda_qsa_build_cells(
         (int32_t *)       dst_cells->data,
         state ? m.page : nullptr,
         state ? (const int32_t *) info->data : nullptr,
-        kvc_ring, kvc_base, kvc_blk,
+        kvc_ring, kvc_base, kvc_blk, state ? ggml_get_op_params_i32(dst_cells, 12) : 0, kvc_ram,
         n_top_pool, n_pool, kpool, n_tail, n_sel, n_kv, sort_n,
         (int64_t)(top_k->nb[1]     / sizeof(int32_t)),
         (int64_t)(score->nb[1]     / sizeof(float)),
@@ -598,7 +643,10 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
         size_t                       nbd2,
         size_t                       nbd3,
         int                          n_split,
-        float *         __restrict__ part) {
+        float *         __restrict__ part,
+        const char *    __restrict__ ram_k,    // cells >= ram_split are rows of these (the card cache's RAM), else null
+        const char *    __restrict__ ram_v,
+        int32_t                      ram_split) {
     constexpr int D_PAD   = HEAD_DIM + 8;
     constexpr int D_PER_T = HEAD_DIM / 8;
 
@@ -669,7 +717,9 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
         // Decode 8 selected K rows across 4 warps (2 rows per warp)
         for (int j = warp_id; j < 8; j += 4) {
             if (c_idx[j] >= 0) {
-                qsa_load_kv_row_to_half<k_type>(k_base + (size_t) c_idx[j] * nbk1, smem_kv[j], HEAD_DIM, lane);
+                const char * row = ram_k && c_idx[j] >= ram_split
+                    ? ram_k + (size_t) h_kv * nbk2 + (size_t) (c_idx[j] - ram_split) * nbk1 : k_base + (size_t) c_idx[j] * nbk1;
+                qsa_load_kv_row_to_half<k_type>(row, smem_kv[j], HEAD_DIM, lane);
             } else {
                 for (int d = lane; d < HEAD_DIM; d += 32) {
                     smem_kv[j][d] = __float2half(0.0f);
@@ -725,7 +775,9 @@ static __global__ void __launch_bounds__(128) qsa_gqa_transposed_attn_kernel(
         }
         for (int j = warp_id; j < 8; j += 4) {
             if (c_idx[j] >= 0) {
-                qsa_load_kv_row_to_half<v_type>(v_base + (size_t) c_idx[j] * nbv1, smem_kv[j], HEAD_DIM, lane);
+                const char * row = ram_v && c_idx[j] >= ram_split
+                    ? ram_v + (size_t) h_kv * nbv2 + (size_t) (c_idx[j] - ram_split) * nbv1 : v_base + (size_t) c_idx[j] * nbv1;
+                qsa_load_kv_row_to_half<v_type>(row, smem_kv[j], HEAD_DIM, lane);
             }
         }
         __syncthreads();
@@ -860,6 +912,7 @@ static void launch_qsa_dim(
 
     const dim3 grid(nt_total * n_split, n_head_kv, gqa_grps);
     const dim3 blk(32, 4, 1);
+    const bool ram = sel_cells->op == GGML_OP_TOP_K_MASK && ggml_get_op_params_i32(sel_cells, 1) == 1 && sel_cells->src[6] != nullptr;
     qsa_gqa_transposed_attn_kernel<kv_type, kv_type, HEAD_DIM><<<grid, blk, 0, stream>>>(
         (const float *) q->data, (const char *) k->data, (const char *) v->data,
         (const int32_t *) sel_cells->data, (float *) dst->data,
@@ -869,7 +922,10 @@ static void launch_qsa_dim(
         v->nb[1], v->nb[2], v->nb[3],
         (int64_t)(sel_cells->nb[1] / sizeof(int32_t)),
         dst->nb[1], dst->nb[2], dst->nb[3],
-        n_split, n_split > 1 ? part.get() : nullptr);
+        n_split, n_split > 1 ? part.get() : nullptr,
+        // the card cache's resolved list (op_params[1] == 1): its cells past op_params[12] are RAM rows
+        ram ? (const char *) sel_cells->src[6]->data : nullptr, ram ? (const char *) sel_cells->src[7]->data : nullptr,
+        ram ? ggml_get_op_params_i32(sel_cells, 12) : INT32_MAX);
     if (n_split > 1) {
         qsa_merge_splits_kernel<HEAD_DIM><<<dim3(nt_total, n_head_q, 1), dim3(std::min(HEAD_DIM, 128), 1, 1), 0, stream>>>(
             part.get(), (float *) dst->data, n_split, n_head_q, nt_local, dst->nb[1], dst->nb[2], dst->nb[3]);

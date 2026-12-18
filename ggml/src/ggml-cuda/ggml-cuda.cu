@@ -2838,7 +2838,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_lightning_indexer(ctx, dst);
             break;
         case GGML_OP_TOP_K_MASK:
-            if (dst->type == GGML_TYPE_I32) {
+            if (dst->type == GGML_TYPE_I32 && ggml_get_op_params_i32(dst, 1) == 3) {
+                ggml_cuda_kvc_stage_fill(ctx, dst);
+            } else if (dst->type == GGML_TYPE_I32) {
                 ggml_cuda_qsa_build_cells(ctx, dst->src[0], dst->src[1], dst->src[2], dst->src[3], ggml_get_op_params_i32(dst, 0), dst);
             } else {
                 ggml_cuda_op_top_k_mask(ctx, dst);

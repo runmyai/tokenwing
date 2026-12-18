@@ -134,6 +134,10 @@ public:
         ggml_tensor * v_full = nullptr;
     };
     const kvc_layer * get_kvc(int32_t il) const;   // nullptr: no cache for this layer (and then for none)
+    // a long prompt's layer-by-layer call reads one layer at a time from a full image of it in rank order: [row, kvc_ram_rows]
+    // on the device, filled from RAM at the layer's first chunk (nullptr: none - the layers' rows differ)
+    ggml_tensor * get_kvc_stage_k() const { return kvc_stage_k; }
+    ggml_tensor * get_kvc_stage_v() const { return kvc_stage_v; }
     uint32_t get_kvc_slots()    const { return kvc_slots; }
     uint32_t get_kvc_blocks()   const { return kvc_blocks; }
     uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }
@@ -192,6 +196,8 @@ private:
     std::map<int32_t, kvc_layer>        kvc;
     std::vector<ggml_context_ptr>       kvc_ctxs;
     std::vector<ggml_backend_buffer_ptr> kvc_bufs;   // the device pools and states, the RAM (pinned) and its device views
+    ggml_tensor *                       kvc_stage_k  = nullptr;
+    ggml_tensor *                       kvc_stage_v  = nullptr;
     uint32_t                            kvc_slots    = 0;
     uint32_t                            kvc_blocks   = 0;
     uint32_t                            kvc_ram_rows = 0;
@@ -312,22 +318,25 @@ public:
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     // pool_cells / pool_idxs are null for a one-sequence ubatch, tab_vals / tab_rows null for the others
-    // tail_ring: the tail as rows of the card cache's ring (s*raw_rows + rank % raw_rows), INT32_MAX for the missing ones
+    // tail_ring: the tail as rows of the card cache's ring (1: s*raw_rows + rank % raw_rows) or of a layer's image (2: rank),
+    // INT32_MAX for the missing ones
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
-                         ggml_tensor * tab_vals = nullptr, ggml_tensor * tab_rows = nullptr, bool tail_ring = false) const;
+                         ggml_tensor * tab_vals = nullptr, ggml_tensor * tab_rows = nullptr, int tail_ring = 0) const;
 
     // the card's cache of the sparse-attention layers' K / V (llama_memory_hybrid_idx::get_kvc)
     const llama_memory_hybrid_idx::kvc_layer * get_kvc(int32_t il) const { return mem ? mem->get_kvc(il) : nullptr; }
     const llama_memory_hybrid_idx * get_mem_idx() const { return mem; }
     bool get_kvc_any() const { return mem != nullptr && mem->get_kvc_slots() > 0; }
-    // whether the ubatch reads the blocks its tokens pick through the cache: one sequence whose K / V in RAM are its cells',
-    // and slots for every block n_top picks per token can name
-    bool kvc_reads(const llama_ubatch & ubatch, uint32_t n_top) const;
-    // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; info (I32 [4]): the
-    // ubatch's one sequence, the first rank still in the ring, the generation
-    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * info, const llama_ubatch * ubatch) const;
+    // how the ubatch's sparse attention reads K / V: 0 the attention cache's cells; 1 the blocks its tokens pick, made
+    // resident in the card cache (the ubatch's one sequence has its K / V in RAM); 2 a layer-by-layer call's image of the
+    // layer in rank order (stage: one sparse-attention layer in the graph)
+    int kvc_mode(const llama_ubatch & ubatch, bool stage) const;
+    // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; stage_rows (I64
+    // [n_raw], may be null): its row in the image (its rank); info (I32 [4]): the ubatch's one sequence, the first rank still
+    // in the ring, the generation, the rows to fill the image with from RAM (the ranks before the call, at its first ubatch)
+    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

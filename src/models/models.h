@@ -2475,7 +2475,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        // lm_il0 / lm_il1: the graph's layers (a layer-by-layer call), lm_il1 < 0 = to the last
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, int32_t lm_il0, int32_t lm_il1);
 
         // whether layer il's selection can be the fused cell list (the GPU sparse-attention kernel), apart from the
         // ubatch's size

@@ -592,7 +592,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (has_idx && hparams.indexer_kpool > 0 && has_qsa) {
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        inp_kpool = build_inp_kpool(mctx_hyb, params.lm_il0, params.lm_il1);
     }
 
     ggml_tensor * inp_pos     = has_qsa ? build_inp_pos() : nullptr;
@@ -862,7 +862,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     llm_graph_input_kpool * inp_kpool = nullptr;
     if (mctx_hyb->has_idx() && hparams.indexer_kpool > 0) {
-        inp_kpool = build_inp_kpool(mctx_hyb);
+        inp_kpool = build_inp_kpool(mctx_hyb, 0, -1);
     }
 
     ggml_tensor * inp_pos     = build_inp_pos();
@@ -967,9 +967,9 @@ public:
         }
         // a one-sequence ubatch's pool_idxs is the table on the device, not an input
         mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
-                              new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_read);
+                              new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
         if (kvc_ram_rows) {
-            mctx->set_input_kvc(kvc_ram_rows, kvc_info, ubatch);
+            mctx->set_input_kvc(kvc_ram_rows, kvc_stage_rows, kvc_info, ubatch);
         }
     }
 
@@ -993,7 +993,9 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= pool_seq          == mctx->get_kpool_seq(params.ubatch);
         res &= (kvc_ram_rows != nullptr) == (mctx->get_kvc_any());
-        res &= kvc_read          == (kvc_ram_rows != nullptr && kvc_fused && mctx->kvc_reads(params.ubatch, n_top));
+        // (a layer-by-layer call's graphs, the only ones that read a layer image, are never reused)
+        res &= kvc_mode != 2;
+        res &= kvc_mode          == (kvc_ram_rows != nullptr && kvc_fused && mctx->kvc_mode(params.ubatch, false) == 1 ? 1 : 0);
 
         return res;
     }
@@ -1014,8 +1016,10 @@ public:
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
     ggml_tensor * kvc_ram_rows  = nullptr; // I64 [n_raw]          the card cache: each written K / V's row in RAM
     ggml_tensor * kvc_info      = nullptr; // I32 [4]              its sequence, the ring's first rank, the generation
-    bool kvc_read  = false; // the selection resolves the picks into the card's pool and attention reads it
-    bool kvc_fused = false; // the sparse-attention layers take the fused selection when the ubatch is short
+    ggml_tensor * kvc_stage_rows = nullptr; // I64 [n_raw]       a layer image's row of each written K / V (its rank)
+    ggml_tensor * kvc_ident     = nullptr; // I32 [kpool, n_pool]  a layer image's cells of each block: b*kpool + j
+    int  kvc_mode  = 0;     // see llama_memory_hybrid_idx_context::kvc_mode
+    bool kvc_fused = false; // the sparse-attention layers can take the fused selection
     uint32_t n_top = 0;     // picked blocks per token
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -1040,7 +1044,8 @@ bool llama_model_qwen4exp::graph::qsa_fused_ok(const llama_memory_hybrid_idx_con
            ggml_backend_dev_type(model.dev_layer(il)) != GGML_BACKEND_DEVICE_TYPE_CPU;
 }
 
-llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb,
+        int32_t lm_il0, int32_t lm_il1) {
     GGML_ASSERT(mctx_hyb->has_idx());
 
     const uint32_t kpool  = hparams.indexer_kpool;
@@ -1132,12 +1137,26 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->kvc_ram_rows);
         ggml_build_forward_expand(gf, inp->kvc_info);
         inp->kvc_fused = true;
+        int n_qsa = 0;   // the sparse-attention layers this graph builds
         for (uint32_t il = 0; il < hparams.n_layer() && inp->kvc_fused; ++il) {
             if (hparams.dsv4_compress_ratios[il] == kpool) {
                 inp->kvc_fused = mctx_hyb->get_kvc((int32_t) il) != nullptr && qsa_fused_ok(mctx_hyb, (int) il, inp->n_top);
+                n_qsa += (int) il >= lm_il0 && (lm_il1 < 0 || (int) il < lm_il1);
             }
         }
-        inp->kvc_read = inp->kvc_fused && mctx_hyb->kvc_reads(ubatch, inp->n_top);
+        // a layer-by-layer call (one layer per graph, the call's ubatches in turn) reads the layer's image; other ubatches the
+        // blocks their tokens pick, through the cache (its fused selection)
+        inp->kvc_mode = mctx_hyb->kvc_mode(ubatch, lm_il1 >= 0 && n_qsa == 1);
+        if (inp->kvc_mode == 1 && !inp->kvc_fused) {
+            inp->kvc_mode = 0;
+        }
+        if (inp->kvc_mode == 2) {
+            inp->kvc_stage_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_raw);
+            ggml_set_input(inp->kvc_stage_rows);
+            ggml_build_forward_expand(gf, inp->kvc_stage_rows);
+            inp->kvc_ident = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_arange(ctx0, 0.0f, (float) (kpool*n_pool), 1.0f), GGML_TYPE_I32),
+                    kpool, n_pool);
+        }
     }
 
     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
@@ -1237,16 +1256,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
     static const bool qsa_force = std::getenv("GGML_CUDA_QSA_FUSED") && std::atoi(std::getenv("GGML_CUDA_QSA_FUSED")) > 1;
-    const bool qsa_regime_ok = qsa_force || n_tokens <= 32 || inp_kpool->n_kv >= 64 * inp_kpool->n_sel;
+    // (the card cache's resolved reads take the fused selection at any size: its blocks without a slot come from RAM)
+    const bool qsa_regime_ok = qsa_force || n_tokens <= 32 || inp_kpool->n_kv >= 64 * inp_kpool->n_sel || inp_kpool->kvc_mode == 1;
+    // a layer image's cells of each block are its ranks
+    ggml_tensor * blocks = inp_kpool->kvc_mode == 2 ? inp_kpool->kvc_ident : inp_kpool->pool_idxs;
     if (qsa_regime_ok && qsa_fused_ok(mctx_hyb, il, n_top_pool)) {
         ggml_tensor * sel_cells = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp_kpool->n_sel, n_tokens);
         sel_cells->op     = GGML_OP_TOP_K_MASK;
         sel_cells->src[0] = top_k;
         sel_cells->src[1] = score;
-        sel_cells->src[2] = inp_kpool->pool_idxs;
+        sel_cells->src[2] = blocks;
         sel_cells->src[3] = inp_kpool->tail_idxs;
         sel_cells->op_params[0] = (int32_t) inp_kpool->n_kv;
-        if (inp_kpool->kvc_read) {
+        if (inp_kpool->kvc_mode == 1) {
             // the picked blocks made resident in the card's pool first; the cells are then the pool's rows
             const auto * kvc = mctx_hyb->get_kvc(il);
             const auto * mem = mctx_hyb->get_mem_idx();
@@ -1259,7 +1281,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             sel_cells->src[9] = kvc->v_pool;
             const int32_t ring = (int32_t) mem->get_idx_raw_rows();
             const int32_t base = (int32_t) (kvc->k_pool->ne[1] - (int64_t) mem->get_kvc_slots()*kpool);
-            sel_cells->op_params[0] = (int32_t) kvc->k_pool->ne[1];
+            // cells past the pool's rows are RAM rows (split + row): the attention kernel reads them there
+            const int64_t split = kvc->k_pool->ne[1];
+            GGML_ASSERT(split + kvc->ram_k->ne[1] < INT32_MAX);
+            sel_cells->op_params[0]  = (int32_t) (split + kvc->ram_k->ne[1]);
+            sel_cells->op_params[12] = (int32_t) split;
             sel_cells->op_params[1] = 1;
             sel_cells->op_params[2] = ring;
             sel_cells->op_params[3] = (int32_t) mem->get_kvc_slots();
@@ -1278,13 +1304,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         cb(sel_cells, "indexer_sel_cells", il);
         return sel_cells;
     }
-    GGML_ASSERT(!inp_kpool->kvc_read && "a ubatch that reads through the card cache must take the fused selection");
+    GGML_ASSERT(inp_kpool->kvc_mode != 1 && "a ubatch that reads through the card cache must take the fused selection");
 
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, blocks, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
@@ -1292,7 +1318,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     }
 
     // the top blocks, then the incomplete tail with n_kv for missing cells
-    ggml_tensor * sel_idx = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+    ggml_tensor * sel_idx = ggml_get_rows(ctx0, blocks,
             ggml_reshape_1d(ctx0, top_k, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
     sel_idx = ggml_reshape_2d(ctx0, sel_idx, kpool*n_top_pool, n_tokens);
     sel_idx = ggml_concat(ctx0, sel_idx, inp_kpool->tail_idxs, 0);
@@ -1397,19 +1423,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? kvc->ram_k : kvc->ram_v, w, inp_kpool->kvc_ram_rows));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? kvc->k_pool : kvc->v_pool, w, inp_kpool->raw_rows));
+            if (inp_kpool->kvc_mode == 2) {
+                if (kv == 0) {
+                    // the layer's image: the ranks before the call from RAM at its first ubatch (none at the others)
+                    const auto * mem = inp_kpool->mctx->get_mem_idx();
+                    ggml_tensor * fill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+                    fill->op     = GGML_OP_TOP_K_MASK;
+                    fill->src[5] = inp_kpool->kvc_info;
+                    fill->src[6] = kvc->ram_k;
+                    fill->src[7] = kvc->ram_v;
+                    fill->src[8] = mem->get_kvc_stage_k();
+                    fill->src[9] = mem->get_kvc_stage_v();
+                    fill->op_params[1] = 3;
+                    fill->op_params[5] = (int32_t) mem->get_kvc_ram_rows();
+                    cb(fill, "kvc_stage_fill", il);
+                    ggml_build_forward_expand(gf, fill);
+                }
+                const auto * mem = inp_kpool->mctx->get_mem_idx();
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? mem->get_kvc_stage_k() : mem->get_kvc_stage_v(), w,
+                        inp_kpool->kvc_stage_rows));
+            }
         }
     }
 
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
-    if (kvc && inp_kpool->kvc_read) {
-        // the picked cells are rows of the card's pool (the selection resolved them): attention reads the pool
+    if (kvc && inp_kpool->kvc_mode != 0) {
+        // mode 1: the picked cells are rows of the card's pool (the selection resolved them; blocks it found no slot for are
+        // read from RAM); mode 2: rows of the layer's image, its ranks (n_kv of them cover the sequence)
+        const auto *  mem = inp_kpool->mctx->get_mem_idx();
+        ggml_tensor * tk  = inp_kpool->kvc_mode == 1 ? kvc->k_pool : mem->get_kvc_stage_k();
+        ggml_tensor * tv  = inp_kpool->kvc_mode == 1 ? kvc->v_pool : mem->get_kvc_stage_v();
+        const int64_t rows = inp_kpool->kvc_mode == 1 ? tk->ne[1] : (int64_t) inp_kpool->n_kv;
         const int64_t d = q_cur->ne[0], h = k_cur->ne[1];
-        k = ggml_view_4d(ctx0, kvc->k_pool, d, h, kvc->k_pool->ne[1], 1, ggml_row_size(kvc->k_pool->type, d),
-                kvc->k_pool->nb[1], ggml_nbytes(kvc->k_pool), 0);
-        v = ggml_view_4d(ctx0, kvc->v_pool, d, h, kvc->v_pool->ne[1], 1, ggml_row_size(kvc->v_pool->type, d),
-                kvc->v_pool->nb[1], ggml_nbytes(kvc->v_pool), 0);
+        k = ggml_view_4d(ctx0, tk, d, h, rows, 1, ggml_row_size(tk->type, d), tk->nb[1], tk->nb[1]*rows, 0);
+        v = ggml_view_4d(ctx0, tv, d, h, rows, 1, ggml_row_size(tv->type, d), tv->nb[1], tv->nb[1]*rows, 0);
     }
 
     // the selection replaces the kq_mask: split it into the streams of the K view

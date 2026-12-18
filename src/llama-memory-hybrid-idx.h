@@ -311,6 +311,8 @@ private:
     std::atomic<uint64_t>    kvc_job_ctr { 0 };    // (generation << 32) | the next index
     std::atomic<int>         kvc_job_left { 0 };
     std::vector<std::vector<uint8_t>> kvc_tmp;     // per worker (0 = the caller): two aligned buffers in one
+    uint64_t kvc_rd_lists = 0, kvc_rd_blocks = 0;  // the reader's lists with blocks to read, the blocks, the time answering them
+    int64_t  kvc_rd_us = 0, kvc_rd_max_us = 0;
     void kvc_par(int n, const std::function<void(int i, int w)> & fn);
     void kvc_worker(int w);
     void kvc_reader_loop();

@@ -976,6 +976,9 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
         for (auto & t : kvc_rd_pool) {
             t.join();
         }
+        fprintf(stderr, "llama_kvc: the KV on the SSD: the reader answered %" PRIu64 " lists of %" PRIu64 " blocks (%.1f per list) in %.1f ms "
+                "(%.3f ms per list, the longest %.3f ms)\n", kvc_rd_lists, kvc_rd_blocks, kvc_rd_lists ? (double) kvc_rd_blocks/kvc_rd_lists : 0.0,
+                kvc_rd_us/1000.0, kvc_rd_lists ? kvc_rd_us/1000.0/kvc_rd_lists : 0.0, kvc_rd_max_us/1000.0);
     }
     if (!kvc.empty()) {
         // the card cache's counters, summed over the layers (control words 3: a call had more misses than slots, 4-9: misses,
@@ -1175,6 +1178,7 @@ void llama_memory_hybrid_idx::kvc_reader_loop() {
                         todo.push_back(k);
                     }
                 }
+                const int64_t t_rd = ggml_time_us();
                 const kvc_layer & L = x;
                 const size_t lidx = li;
                 const int32_t ilc = il;   // (a structured binding is not captured by a lambda before C++20)
@@ -1193,6 +1197,13 @@ void llama_memory_hybrid_idx::kvc_reader_loop() {
                 vm[2] = seq;
                 seen[li] = seq;
                 any = true;
+                if (!todo.empty()) {
+                    const int64_t dt = ggml_time_us() - t_rd;
+                    kvc_rd_lists++;
+                    kvc_rd_blocks += todo.size();
+                    kvc_rd_us += dt;
+                    kvc_rd_max_us = std::max(kvc_rd_max_us, dt);
+                }
             }
             li++;
         }
@@ -1496,7 +1507,8 @@ bool llama_memory_hybrid_idx_context::apply() {
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
 
-        if (ns_ubatch.size() > 1) {
+        // (the KV on the SSD runs every call of several tokens layer by layer, one ubatch too: it must be able to go back)
+        if (ns_ubatch.size() > 1 || (mem->kv_ssd() && get_ubatch().n_tokens > 1)) {
             if (i_cur != kpool_snaps.size()) {
                 kpool_replay_ok = false;
             } else if (kpool_replay_ok) {

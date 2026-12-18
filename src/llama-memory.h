@@ -35,6 +35,9 @@ struct llama_memory_params {
     // reader has reads in flight (the store's file writes wait for it), may be empty
     std::string           kv_store_dir;
     std::function<bool()> io_busy;
+
+    // waits until the device has finished the context's work (the KV card cache's edits change its tables), may be empty
+    std::function<void()> device_sync;
 };
 
 // Whether the last failed allocation of a context's memory (KV cache, recurrent state, compute buffers) was in device memory, not host

@@ -73,7 +73,7 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
         int32_t                      kvc_base,   // the first slot row
         int32_t                      kvc_blk,    // page table entries per sequence
         int32_t                      kvc_split,  // the pool's rows: RAM row r is cell kvc_split + r
-        int32_t                      kvc_ram,    // RAM rows per sequence
+        const int32_t * __restrict__ kvc_ram_page,   // block -> RAM slot (map mode)
         int32_t                      n_top_pool,
         int32_t                      n_pool,
         int32_t                      kpool,
@@ -151,7 +151,8 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
                 } else {
                     const int32_t sl = kvc_page[(int64_t) kvc_info[0] * kvc_blk + p];
                     // no slot (the call picked more blocks than the cache holds): its rows straight from RAM
-                    c = sl >= 0 ? kvc_base + sl * kpool + j : kvc_split + kvc_info[0] * kvc_ram + p * kpool + j;
+                    const int32_t r  = sl >= 0 ? -1 : kvc_ram_page[p];
+                    c = sl >= 0 ? kvc_base + sl * kpool + j : r >= 0 ? kvc_split + r * kpool + j : -1;
                 }
                 if (c >= 0 && c < n_kv) {
                     cell = c;
@@ -212,31 +213,42 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
 #define QSA_KVC_RT 1024
 
 struct qsa_kvc_state {
-    int32_t * ctl;   // 0 epoch, 1 hand, 2 placed, 3 overflow, 4-5 misses, 6-7 lookups, 8-9 calls (u64), 10 misses now, 12 arrived
-    int32_t * page;
-    int32_t * slot_block;
+    int32_t * ctl;   // 0 epoch, 1 hand, 2 placed, 3 overflow, 4-5 misses, 6-7 lookups, 8-9 calls (u64), 10 misses now,
+                     // 11 picks found nowhere (a bug), 12 arrived, 13 free RAM slots, 14 checked rows that differ, 15 card scan hand
+    int32_t * page;          // block -> card slot (-1, -2 claimed)
+    int32_t * slot_block;    // card slot -> block (-1)
     int32_t * slot_stamp;
     int32_t * slot_ref;
-    int32_t * slot_gen;
+    int32_t * ram_page;      // block -> RAM slot (-1)
+    int32_t * ram_block;     // RAM slot -> block (-1)
+    int32_t * ram_free;      // the free RAM slots (a stack, its height in ctl[13])
     int32_t * miss_block;
     int32_t * miss_slot;
-    int32_t   n_slots;
-    int32_t   n_blk;
+    int32_t * miss_ram;      // the miss's RAM slot, which its card slot's evicted block takes
+    int32_t * miss_victim;   // that evicted block (-1: the card slot was empty)
+    int32_t   n_slots, n_blk, n_ram_slots, n_miss;
 };
 
-static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, int32_t n_slots, int32_t n_blk, int32_t n_seq) {
-    int32_t * b = (int32_t *) state->data;
+// the layout of llama_kvc_layout (src/llama-memory-hybrid-idx.h): op_params [3] card slots, [4] blocks, [5] RAM slots
+static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, const ggml_tensor * op) {
     qsa_kvc_state m;
-    m.ctl        = b;
-    m.page       = b + 16;
-    m.slot_block = m.page + (int64_t) n_seq * n_blk;
-    m.slot_stamp = m.slot_block + n_slots;
-    m.slot_ref   = m.slot_stamp + n_slots;
-    m.slot_gen   = m.slot_ref   + n_slots;
-    m.miss_block = m.slot_gen   + n_slots;
-    m.miss_slot  = m.miss_block + n_slots;
-    m.n_slots    = n_slots;
-    m.n_blk      = n_blk;
+    m.n_slots     = ggml_get_op_params_i32(op, 3);
+    m.n_blk       = ggml_get_op_params_i32(op, 4);
+    m.n_ram_slots = ggml_get_op_params_i32(op, 5);
+    m.n_miss      = min(m.n_slots, 4096);   // (LLAMA_KVC_MISS_CAP)
+    int32_t * b = (int32_t *) state->data;
+    m.ctl         = b;
+    m.page        = b + 16;
+    m.slot_block  = m.page       + m.n_blk;
+    m.slot_stamp  = m.slot_block + m.n_slots;
+    m.slot_ref    = m.slot_stamp + m.n_slots;
+    m.ram_page    = m.slot_ref   + m.n_slots;
+    m.ram_block   = m.ram_page   + m.n_blk;
+    m.ram_free    = m.ram_block  + m.n_ram_slots;
+    m.miss_block  = m.ram_free   + m.n_ram_slots;
+    m.miss_slot   = m.miss_block + m.n_miss;
+    m.miss_ram    = m.miss_slot  + m.n_miss;
+    m.miss_victim = m.miss_ram   + m.n_miss;
     return m;
 }
 
@@ -271,13 +283,17 @@ static __device__ int qsa_kvc_scan(int v, int * warp_sums, int & total) {
     return excl;
 }
 
-// grid (chunks of the picks, tokens)
+// grid (chunks of the picks, tokens). Every picked block before the ring is in a card slot or a RAM slot: a hit takes this
+// call's stamp and its reference bit; a block in RAM is claimed once (page -1 -> -2). The last block of the grid gives each
+// claimed block a card slot (a clock sweep from the hand: never a slot this call uses; a referenced one loses its bit as the
+// hand passes and goes on the next pass) and writes the swap: the block takes the card slot, the block it evicts takes its RAM
+// slot (an empty card slot: the RAM slot is freed). The copies follow in three launches (qsa_kvc_swap_*)
 static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
         qsa_kvc_state m, const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ info,
         int32_t n_top_pool, int32_t n_pool, int32_t kpool, int64_t stk1, int64_t ssc1) {
     __shared__ int s_lookups, s_cut, s_last;
     __shared__ int warp_sums[32];
-    const int s = info[0], ring_lo = info[1], gen = info[2];
+    const int ring_lo = info[1];
     const int epoch = m.ctl[0] + 1;   // only the last block moves it
     const int tok = blockIdx.y;
     if (threadIdx.x == 0) {
@@ -291,17 +307,20 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
             continue;
         }
         ++lookups;
-        const int32_t pb = s * m.n_blk + b;
-        const int32_t sl = m.page[pb];
-        if (sl >= 0 && m.slot_block[sl] == pb && m.slot_gen[sl] == gen) {
+        const int32_t sl = m.page[b];
+        if (sl >= 0 && m.slot_block[sl] == b) {
             m.slot_stamp[sl] = epoch;
             m.slot_ref[sl]   = 1;
-        } else if (sl != -2 && atomicCAS(&m.page[pb], sl, -2) == sl) {
+        } else if (m.ram_page[b] < 0) {
+            if (sl != -2) {
+                atomicAdd(&m.ctl[11], 1);   // in neither place: never with a complete history (counted, the cells drop it)
+            }
+        } else if (sl == -1 && atomicCAS(&m.page[b], -1, -2) == -1) {
             const int idx = atomicAdd(&m.ctl[10], 1);
-            if (idx < m.n_slots) {
-                m.miss_block[idx] = pb;
+            if (idx < m.n_miss) {
+                m.miss_block[idx] = b;
             } else {
-                m.page[pb] = -1;
+                m.page[b] = -1;   // more misses than the scratch: read from RAM where it is
             }
         }
     }
@@ -323,13 +342,13 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     __threadfence();
     const int n = m.n_slots, width = min(n, QSA_KVC_RT);
     const int raw_need = __ldcg(&m.ctl[10]);
-    const int need = min(raw_need, n);
+    const int need = min(raw_need, m.n_miss);
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += width) {
         const int  j    = (int) (((int64_t) hand + threadIdx.x) % n);
         const bool in   = (int) threadIdx.x < width;
         const bool mine = in && __ldcg(&m.slot_stamp[j]) == epoch;
-        const bool cand = in && !mine && (m.slot_block[j] < 0 || m.slot_gen[j] != gen || __ldcg(&m.slot_ref[j]) == 0);
+        const bool cand = in && !mine && (m.slot_block[j] < 0 || __ldcg(&m.slot_ref[j]) == 0);
         int total = 0;
         const int rank = qsa_kvc_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
@@ -354,21 +373,30 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
     const int placed = min(got, need);
     for (int k = threadIdx.x; k < need; k += QSA_KVC_RT) {
-        const int32_t pb = __ldcg(&m.miss_block[k]);
+        const int32_t b = __ldcg(&m.miss_block[k]);
         if (k >= placed) {
-            m.page[pb] = -1;   // (never with enough slots for the call's picks: the graph checks)
+            m.page[b] = -1;   // (never with enough card slots for the call's picks: read from RAM where it is)
             continue;
         }
         const int32_t sl  = m.miss_slot[k];
+        const int32_t r   = m.ram_page[b];
         const int32_t old = m.slot_block[sl];
+        m.miss_ram[k] = r;
         if (old >= 0 && m.page[old] == sl) {
-            m.page[old] = -1;
+            m.miss_victim[k] = old;   // the evicted block takes the miss's RAM slot
+            m.page[old]      = -1;
+            m.ram_page[old]  = r;
+            m.ram_block[r]   = old;
+        } else {
+            m.miss_victim[k] = -1;    // an empty card slot: the RAM slot is free now
+            m.ram_block[r]   = -1;
+            m.ram_free[atomicAdd(&m.ctl[13], 1)] = r;
         }
-        m.slot_block[sl] = pb;
+        m.ram_page[b]    = -1;
+        m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl]   = 1;
-        m.slot_gen[sl]   = gen;
-        m.page[pb]       = sl;
+        m.page[b]        = sl;
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
@@ -385,61 +413,77 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
 }
 
-// each missed block's K and V rows from RAM into its slot
-static __global__ void qsa_kvc_copy_kernel(
-        qsa_kvc_state m, const char * __restrict__ ram_k, const char * __restrict__ ram_v, char * __restrict__ pool_k,
-        char * __restrict__ pool_v, int64_t k_len, int64_t v_len, int32_t kpool, int32_t n_ram, int32_t base) {
-    const int need = m.ctl[2];
-    for (int k = blockIdx.x; k < need; k += gridDim.x) {
-        const int64_t pb = m.miss_block[k], sl = m.miss_slot[k];
-        const int64_t s = pb / m.n_blk, b = pb % m.n_blk;
-        const int64_t src_row = s * n_ram + b * kpool, dst_row = base + sl * kpool;
-        for (int a = 0; a < 2; ++a) {
-            const int64_t len = a == 0 ? k_len : v_len;   // bytes of kpool rows
-            const char *  src = (a == 0 ? ram_k : ram_v) + src_row * (len / kpool);
-            char *        dst = (a == 0 ? pool_k : pool_v) + dst_row * (len / kpool);
-            if (len % 16 == 0) {
-                for (int64_t i = threadIdx.x; i < len / 16; i += blockDim.x) {
-                    ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
-                }
-            } else {
-                for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
-                    dst[i] = src[i];
-                }
-            }
+// one block's kpool rows of K, then V: n16 16-byte words each (byte copies when a block is not a whole number of words)
+static __device__ __forceinline__ void qsa_kvc_copy_rows(char * dst, const char * src, int64_t len) {
+    if (len % 16 == 0 && ((uintptr_t) dst | (uintptr_t) src) % 16 == 0) {
+        for (int64_t i = threadIdx.x; i < len / 16; i += blockDim.x) {
+            ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
+            dst[i] = src[i];
         }
     }
 }
 
-// test (MOE_STREAM_TEST_KVC_CHECK): every live pick's pool rows against the attention cache's own cells; the rows that
-// differ are counted in control word 14
+// the swaps of a call, in order: (a) each evicted block from its card slot into the scratch, (b) each miss from its RAM slot
+// into its card slot, (c) each evicted block from the scratch into the miss's RAM slot. kb / vb: a block's K / V bytes
+static __global__ void qsa_kvc_swap_kernel(int phase, qsa_kvc_state m, char * __restrict__ ram_k, char * __restrict__ ram_v,
+        char * __restrict__ pool_k, char * __restrict__ pool_v, char * __restrict__ scratch, int64_t kb, int64_t vb, int32_t base_row,
+        int64_t k_row, int64_t v_row) {
+    const int placed = m.ctl[2];
+    for (int k = blockIdx.x; k < placed; k += gridDim.x) {
+        const int64_t sl = m.miss_slot[k], r = m.miss_ram[k];
+        const bool    victim = m.miss_victim[k] >= 0;
+        char * card_k = pool_k + (base_row * k_row) + sl * kb;
+        char * card_v = pool_v + (base_row * v_row) + sl * vb;
+        char * scr_k  = scratch + (int64_t) k * (kb + vb);
+        char * scr_v  = scr_k + kb;
+        if (phase == 0 && victim) {
+            qsa_kvc_copy_rows(scr_k, card_k, kb);
+            qsa_kvc_copy_rows(scr_v, card_v, vb);
+        } else if (phase == 1) {
+            qsa_kvc_copy_rows(card_k, ram_k + r * kb, kb);
+            qsa_kvc_copy_rows(card_v, ram_v + r * vb, vb);
+        } else if (phase == 2 && victim) {
+            qsa_kvc_copy_rows(ram_k + r * kb, scr_k, kb);
+            qsa_kvc_copy_rows(ram_v + r * vb, scr_v, vb);
+        }
+    }
+}
+
+// test (MOE_STREAM_TEST_KVC_CHECK): every live pick's rows (ring, card slot or RAM slot) against the attention cache's own
+// cells; the rows that differ are counted in control word 14
 static __global__ void qsa_kvc_check_kernel(
         qsa_kvc_state m, const int32_t * __restrict__ top_k, const float * __restrict__ score, const int32_t * __restrict__ pool_idxs,
         const int32_t * __restrict__ info, const char * __restrict__ pool_k, const char * __restrict__ pool_v,
         const char * __restrict__ full_k, const char * __restrict__ full_v, int64_t k_row, int64_t v_row,
         int32_t n_top_pool, int32_t n_pool, int32_t kpool, int32_t ring, int32_t base, int64_t stk1, int64_t ssc1, int64_t spi1,
-        const char * __restrict__ ram_k, const char * __restrict__ ram_v, int32_t n_ram) {
-    const int tok = blockIdx.x, s = info[0];
+        const char * __restrict__ ram_k, const char * __restrict__ ram_v) {
+    const int tok = blockIdx.x;
     for (int i = threadIdx.x; i < n_top_pool * kpool; i += blockDim.x) {
         const int     pi = i / kpool, j = i % kpool;
         const int32_t b  = top_k[(int64_t) tok * stk1 + pi];
         if (b < 0 || b >= n_pool || !(score[(int64_t) tok * ssc1 + b] > -INFINITY)) {
             continue;
         }
-        const char * rk;
-        const char * rv;
+        const char * rk = nullptr;
+        const char * rv = nullptr;
         if ((int64_t) b * kpool >= info[1]) {
-            const int64_t row = (int64_t) s * ring + ((int64_t) b * kpool + j) % ring;
+            const int64_t row = ((int64_t) b * kpool + j) % ring;
             rk = pool_k + row * k_row;
             rv = pool_v + row * v_row;
-        } else {
-            const int32_t sl = m.page[(int64_t) s * m.n_blk + b];
-            const int64_t row = sl >= 0 ? base + (int64_t) sl * kpool + j : (int64_t) s * n_ram + (int64_t) b * kpool + j;
-            rk = (sl >= 0 ? pool_k : ram_k) + row * k_row;
-            rv = (sl >= 0 ? pool_v : ram_v) + row * v_row;
+        } else if (m.page[b] >= 0 && m.slot_block[m.page[b]] == b) {
+            const int64_t row = base + (int64_t) m.page[b] * kpool + j;
+            rk = pool_k + row * k_row;
+            rv = pool_v + row * v_row;
+        } else if (m.ram_page[b] >= 0) {
+            const int64_t row = (int64_t) m.ram_page[b] * kpool + j;
+            rk = ram_k + row * k_row;
+            rv = ram_v + row * v_row;
         }
         const int64_t cell = pool_idxs[(int64_t) b * spi1 + j];
-        bool same = true;
+        bool same = rk != nullptr;
         for (int64_t x = 0; same && x < k_row; ++x) {
             same = rk[x] == full_k[cell * k_row + x];
         }
@@ -452,28 +496,42 @@ static __global__ void qsa_kvc_check_kernel(
     }
 }
 
-// a layer-by-layer call's image of one layer: rows [0, info[3]) of sequence info[0] from RAM (the ranks before the call),
-// at the layer's first ubatch; the call's own rows are written by its ubatches
-static __global__ void qsa_kvc_stage_kernel(const int32_t * __restrict__ info, const char * __restrict__ ram_k,
-        const char * __restrict__ ram_v, char * __restrict__ stage_k, char * __restrict__ stage_v, int64_t k_row, int64_t v_row,
-        int32_t n_ram) {
+// a layer-by-layer call's image of one layer: ranks [0, info[3]) - the complete blocks from their card or RAM slots, the
+// incomplete block's ranks from the ring - at the layer's first ubatch; the call's own rows are written by its ubatches
+static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __restrict__ info, const char * __restrict__ ram_k,
+        const char * __restrict__ ram_v, const char * __restrict__ pool_k, const char * __restrict__ pool_v, char * __restrict__ stage_k,
+        char * __restrict__ stage_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t base) {
     const int64_t n = info[3];
-    if (n <= 0) {
-        return;
-    }
-    const int64_t s = info[0];
+    const int64_t n_blk_done = n / kpool;
     for (int a = 0; a < 2; ++a) {
         const int64_t row = a == 0 ? k_row : v_row;
-        const char *  src = (a == 0 ? ram_k : ram_v) + s * n_ram * row;
+        const char *  ram = a == 0 ? ram_k : ram_v;
+        const char *  pool = a == 0 ? pool_k : pool_v;
         char *        dst = a == 0 ? stage_k : stage_v;
-        const int64_t len = n * row;
-        if (len % 16 == 0) {
-            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < len / 16; i += (int64_t) gridDim.x * blockDim.x) {
-                ((uint4 *) dst)[i] = ((const uint4 *) src)[i];
+        const int64_t w = row % 16 == 0 ? row / 16 : 0;   // 16-byte words per row (0: bytes)
+        const int64_t per = w > 0 ? w : row;
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n * per; i += (int64_t) gridDim.x * blockDim.x) {
+            const int64_t rk = i / per, x = i % per, b = rk / kpool, j = rk % kpool;
+            const char * src;
+            if (b < n_blk_done) {
+                const int32_t c = m.page[b], r = m.ram_page[b];
+                if (c >= 0 && m.slot_block[c] == b) {
+                    src = pool + (base + (int64_t) c * kpool + j) * row;
+                } else if (r >= 0) {
+                    src = ram + ((int64_t) r * kpool + j) * row;
+                } else {
+                    if (x == 0 && j == 0 && a == 0) {
+                        atomicAdd(&m.ctl[11], 1);   // a complete block in neither place (never): counted, not read
+                    }
+                    continue;
+                }
+            } else {
+                src = pool + (rk % ring) * row;
             }
-        } else {
-            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < len; i += (int64_t) gridDim.x * blockDim.x) {
-                dst[i] = src[i];
+            if (w > 0) {
+                ((uint4 *) (dst + rk * row))[x] = ((const uint4 *) src)[x];
+            } else {
+                dst[rk * row + x] = src[x];
             }
         }
     }
@@ -512,43 +570,95 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     CUDA_CHECK(cudaGetLastError());
 }
 
-// a ubatch's K / V rows (ranks [info[4], info[5]) of sequence info[0]) from the ring into RAM: consecutive rows, one wide copy
-static __global__ void qsa_kvc_spill_kernel(const int32_t * __restrict__ info, const char * __restrict__ pool_k,
-        const char * __restrict__ pool_v, char * __restrict__ ram_k, char * __restrict__ ram_v, int64_t k_row, int64_t v_row,
-        int32_t ring, int32_t n_ram) {
-    const int64_t s = info[0], r0 = info[4], r1 = info[5];
+// the blocks a ubatch completed (ranks [info[4], info[5]) were written: blocks [info[4] / kpool, info[5] / kpool)) get a home:
+// a free RAM slot, else (RAM full: the card holds the rest of the context) a free card slot; their rows from the ring. One block
+// of threads
+static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc_state m, const int32_t * __restrict__ info,
+        char * __restrict__ ram_k, char * __restrict__ ram_v, char * __restrict__ pool_k, char * __restrict__ pool_v, int64_t k_row,
+        int64_t v_row, int32_t kpool, int32_t ring, int32_t base) {
+    __shared__ int s_free;
+    const int32_t b0 = info[4] / kpool, b1 = info[5] / kpool;
+    const int     nb = b1 - b0;
+    if (nb <= 0) {
+        return;
+    }
+    if (threadIdx.x == 0) {
+        s_free = m.ctl[13];
+    }
+    __syncthreads();
+    const int n_ram = min(nb, s_free);
+    for (int i = threadIdx.x; i < n_ram; i += blockDim.x) {
+        const int32_t b = b0 + i, r = m.ram_free[s_free - 1 - i];
+        m.ram_page[b]  = r;
+        m.ram_block[r] = b;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        m.ctl[13] = s_free - n_ram;
+        // the rest into free card slots (RAM holds only what the card does not: rare, one thread scans)
+        int hand = m.ctl[15];
+        for (int i = n_ram; i < nb; ++i) {
+            int scanned = 0;
+            while (scanned < m.n_slots && m.slot_block[hand] >= 0) {
+                hand = (hand + 1) % m.n_slots;
+                ++scanned;
+            }
+            if (scanned == m.n_slots) {
+                atomicAdd(&m.ctl[11], 1);   // nowhere to put it (never: the card and RAM hold the whole context)
+                break;
+            }
+            const int32_t b = b0 + i;
+            m.slot_block[hand] = b;
+            m.slot_ref[hand]   = 1;
+            m.slot_stamp[hand] = -1;
+            m.page[b]          = hand;
+            hand = (hand + 1) % m.n_slots;
+        }
+        m.ctl[15] = hand;
+    }
+    __syncthreads();
+    // the rows: K and V of each block from the ring to its home
     for (int a = 0; a < 2; ++a) {
         const int64_t row = a == 0 ? k_row : v_row;
-        const char *  src = a == 0 ? pool_k : pool_v;
-        char *        dst = a == 0 ? ram_k : ram_v;
-        if (row % 16 == 0) {
-            const int64_t w = row / 16;   // 16-byte words per row
-            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (r1 - r0) * w; i += (int64_t) gridDim.x * blockDim.x) {
-                const int64_t r = r0 + i / w, x = i % w;
-                ((uint4 *) (dst + (s * n_ram + r) * row))[x] = ((const uint4 *) (src + (s * ring + r % ring) * row))[x];
+        const char *  ringp = a == 0 ? pool_k : pool_v;
+        char *        ramp  = a == 0 ? ram_k : ram_v;
+        char *        cardp = a == 0 ? pool_k : pool_v;
+        for (int64_t i = threadIdx.x; i < (int64_t) nb * kpool * row; i += blockDim.x) {
+            const int64_t rr = i / row, x = i % row;               // rr: the row among the blocks' rows
+            const int32_t b = b0 + (int32_t) (rr / kpool), j = (int32_t) (rr % kpool);
+            const int64_t rk = (int64_t) b * kpool + j;
+            const char *  src = ringp + (rk % ring) * row;
+            char * dst;
+            if (m.ram_page[b] >= 0) {
+                dst = ramp + ((int64_t) m.ram_page[b] * kpool + j) * row;
+            } else if (m.page[b] >= 0) {
+                dst = cardp + (base + (int64_t) m.page[b] * kpool + j) * row;
+            } else {
+                continue;
             }
-        } else {
-            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (r1 - r0) * row; i += (int64_t) gridDim.x * blockDim.x) {
-                const int64_t r = r0 + i / row, x = i % row;
-                dst[(s * n_ram + r) * row + x] = src[(s * ring + r % ring) * row + x];
-            }
+            dst[x] = src[x];
         }
     }
 }
 
 void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * pool_k = dst->src[8], * pool_v = dst->src[9];
-    qsa_kvc_spill_kernel<<<2 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
-        (const char *) pool_k->data, (const char *) pool_v->data, (char *) ram_k->data, (char *) ram_v->data,
-        (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 5));
+    const ggml_tensor * state = dst->src[4], * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7];
+    const ggml_tensor * pool_k = dst->src[8], * pool_v = dst->src[9];
+    const qsa_kvc_state m = qsa_kvc_state_of(state, dst);
+    qsa_kvc_home_kernel<<<1, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) info->data, (char *) ram_k->data, (char *) ram_v->data,
+        (char *) pool_k->data, (char *) pool_v->data, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 7),
+        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6));
     CUDA_CHECK(cudaGetLastError());
 }
 
 void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * stage_k = dst->src[8], * stage_v = dst->src[9];
-    qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
-        (const char *) ram_k->data, (const char *) ram_v->data, (char *) stage_k->data, (char *) stage_v->data,
-        (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 5));
+    const ggml_tensor * state = dst->src[4], * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7];
+    const ggml_tensor * stage_k = dst->src[8], * stage_v = dst->src[9], * pool_k = dst->src[0], * pool_v = dst->src[1];
+    const qsa_kvc_state m = qsa_kvc_state_of(state, dst);
+    qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>(m, (const int32_t *) info->data,
+        (const char *) ram_k->data, (const char *) ram_v->data, (const char *) pool_k->data, (const char *) pool_v->data,
+        (char *) stage_k->data, (char *) stage_v->data, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1],
+        ggml_get_op_params_i32(dst, 7), ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -575,27 +685,30 @@ void ggml_cuda_qsa_build_cells(
     GGML_ASSERT(sort_n <= QSA_BUILD_MAX_POOLS);
 
     // map mode (dst_cells->src[4] = the card cache's state): the picked blocks made resident, then the cells are pool rows
+    // (op_params: [2] ring rows, [3] card slots, [4] blocks, [5] RAM slots, [6] the first card slot's row, [12] the pool's rows:
+    // a cell from there on is a RAM row, [13-14] the swaps' scratch)
     const ggml_tensor * state = dst_cells->src[4];
     const ggml_tensor * info  = dst_cells->src[5];
     const int32_t kvc_ring  = state ? ggml_get_op_params_i32(dst_cells, 2) : 0;
-    const int32_t kvc_slots = state ? ggml_get_op_params_i32(dst_cells, 3) : 0;
     const int32_t kvc_blk   = state ? ggml_get_op_params_i32(dst_cells, 4) : 0;
-    const int32_t kvc_ram   = state ? ggml_get_op_params_i32(dst_cells, 5) : 0;
     const int32_t kvc_base  = state ? ggml_get_op_params_i32(dst_cells, 6) : 0;
-    const int32_t kvc_nseq  = state ? ggml_get_op_params_i32(dst_cells, 7) : 0;
     qsa_kvc_state m = {};
     if (state) {
         const ggml_tensor * ram_k = dst_cells->src[6], * ram_v = dst_cells->src[7], * pool_k = dst_cells->src[8], * pool_v = dst_cells->src[9];
-        m = qsa_kvc_state_of(state, kvc_slots, kvc_blk, kvc_nseq);
+        m = qsa_kvc_state_of(state, dst_cells);
         const dim3 grid((n_top_pool + QSA_KVC_RT - 1) / QSA_KVC_RT, nt);
         qsa_kvc_resolve_kernel<<<grid, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) top_k->data,
             (const float *) score->data, (const int32_t *) info->data, n_top_pool, n_pool, kpool,
             (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)));
         CUDA_CHECK(cudaGetLastError());
-        qsa_kvc_copy_kernel<<<96, 128, 0, ctx.stream()>>>(m, (const char *) ram_k->data, (const char *) ram_v->data,
-            (char *) pool_k->data, (char *) pool_v->data, (int64_t) kpool * ram_k->nb[1], (int64_t) kpool * ram_v->nb[1],
-            kpool, kvc_ram, kvc_base);
-        CUDA_CHECK(cudaGetLastError());
+        char * scratch = nullptr;
+        memcpy(&scratch, &dst_cells->op_params[13], sizeof(scratch));
+        for (int phase = 0; phase < 3; ++phase) {   // (in order: a block's card slot is read before it is overwritten)
+            qsa_kvc_swap_kernel<<<96, 128, 0, ctx.stream()>>>(phase, m, (char *) ram_k->data, (char *) ram_v->data,
+                (char *) pool_k->data, (char *) pool_v->data, scratch, (int64_t) kpool * ram_k->nb[1], (int64_t) kpool * ram_v->nb[1],
+                kvc_base, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1]);
+            CUDA_CHECK(cudaGetLastError());
+        }
     }
 
     const int64_t * chk = state ? (const int64_t *) &dst_cells->op_params[8] : nullptr;
@@ -606,7 +719,7 @@ void ggml_cuda_qsa_build_cells(
             (const char *) chk[0], (const char *) chk[1], (int64_t) pool_k->nb[1], (int64_t) pool_v->nb[1],
             n_top_pool, n_pool, kpool, kvc_ring, kvc_base,
             (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)), (int64_t)(pool_idxs->nb[1] / sizeof(int32_t)),
-            (const char *) dst_cells->src[6]->data, (const char *) dst_cells->src[7]->data, kvc_ram);
+            (const char *) dst_cells->src[6]->data, (const char *) dst_cells->src[7]->data);
         CUDA_CHECK(cudaGetLastError());
     }
     qsa_build_sorted_cells_kernel<<<nt, QSA_BUILD_THREADS, sort_n * sizeof(int32_t), ctx.stream()>>>(
@@ -617,7 +730,7 @@ void ggml_cuda_qsa_build_cells(
         (int32_t *)       dst_cells->data,
         state ? m.page : nullptr,
         state ? (const int32_t *) info->data : nullptr,
-        kvc_ring, kvc_base, kvc_blk, state ? ggml_get_op_params_i32(dst_cells, 12) : 0, kvc_ram,
+        kvc_ring, kvc_base, kvc_blk, state ? ggml_get_op_params_i32(dst_cells, 12) : 0, state ? m.ram_page : nullptr,
         n_top_pool, n_pool, kpool, n_tail, n_sel, n_kv, sort_n,
         (int64_t)(top_k->nb[1]     / sizeof(int32_t)),
         (int64_t)(score->nb[1]     / sizeof(float)),

@@ -35,16 +35,32 @@ struct llama_kvc_parts {
     ggml_tensor *                        stage_v = nullptr;
     std::vector<ggml_context_ptr>        ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
-    uint32_t                             n_slots  = 0;
-    uint32_t                             n_blocks = 0;
-    uint32_t                             n_ram    = 0;
+    uint32_t                             n_slots  = 0;   // card slots
+    uint32_t                             n_blocks = 0;   // blocks of the context
+    uint32_t                             n_ram    = 0;   // the context's cells (ranks)
+    uint32_t                             n_ram_slots = 0;   // RAM slots: the blocks the card does not hold
+    ggml_tensor *                        scratch  = nullptr;   // a call's evicted blocks on their way to RAM (shared by the layers)
     bool                                 keep_full = false;   // test (MOE_STREAM_TEST_KVC_KEEP_FULL): the attention cache keeps its K / V
+    std::function<void()>                sync;   // the context's synchronize (llama_memory_params::device_sync)
 };
+
+// The card cache's state per layer (I32, on the device): where each block of the context is - a card slot or a RAM slot,
+// never both (the newest ranks are also in the ring) - and the per-call lists of the swaps. Offsets in int32 words
+struct llama_kvc_layout {
+    int64_t page, slot_block, slot_stamp, slot_ref, ram_page, ram_block, ram_free, miss_block, miss_slot, miss_ram, miss_victim, n;
+    uint32_t n_blk, n_slots, n_ram_slots, n_miss;
+    llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_ram_slots);
+};
+// the misses one call can move into the card (the scratch's blocks); more are read from RAM where they are
+constexpr uint32_t LLAMA_KVC_MISS_CAP = 4096;
+// the card's slots for n_blk blocks: its share of them (MOE_STREAM_TEST_KV_CARD_SHARE, 0.25), at least 1,024, at most all
+uint32_t llama_kvc_card_slots(uint32_t n_blk);
 
 // nullptr where it cannot run: not qwen4exp, the cache not on one GPU that reads host memory directly, flash attention off,
 // several sequences, page-locked RAM or device memory not to be had (the layers then keep their attention cache)
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
-        uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc);
+        uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
+        std::function<void()> sync);
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
@@ -151,14 +167,12 @@ public:
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
-    // The card's cache of a sparse-attention layer's K / V (flash attention, the layer's cache on a GPU): the whole context's
-    // K / V in RAM, which the device writes and reads directly (pinned, mapped), and on the device a pool of rows - per
-    // sequence a ring of the newest raw_rows ranks (row s*raw_rows + rank % raw_rows), then n_slots slots of kpool rows
-    // that hold older blocks while attention picks them - with the slots' state:
-    //   state I32: [16 control words | page table: n_seq * kvc_blocks (block -> slot, -1) | slot_block (s*kvc_blocks + block,
-    //              -1) | slot_stamp | slot_ref | slot_gen | miss_block | miss_slot] (n_slots each), read and written by the
-    //              device only; a slot holds its block for the generation it was filled in (kvc_gen, raised by every edit)
-    //   ram_k / ram_v: [row, n_seq * kvc_ram_rows] - the token of rank r of sequence s in row s*kvc_ram_rows + r
+    // The card's cache of a sparse-attention layer's K / V (flash attention, the layer's cache on a GPU, one sequence): every
+    // complete block of 4 tokens lives in one place - a card slot (kvc_slots of them, rows after the ring) or a page-locked
+    // RAM slot the device reads and writes directly (kvc_ram_slots) - and the newest raw_rows ranks are also in the ring on the
+    // card (row rank % raw_rows). Replies make the blocks their tokens pick card-resident (a miss and an evicted block trade
+    // places); prompts read a layer image. Where each block is: the layer's state (llama_kvc_layout), changed by the device
+    // during calls and by the host only between them (edits after a device sync, restores)
     using kvc_layer = llama_kvc_layer;
     const kvc_layer * get_kvc(int32_t il) const;   // nullptr: no cache for this layer (and then for none)
     // a long prompt's layer-by-layer call reads one layer at a time from a full image of it in rank order: [row, kvc_ram_rows]
@@ -169,13 +183,12 @@ public:
     // the card cache holds the sparse-attention layers' only K / V (their attention cache has none)
     bool get_kvc_owns() const { return kvc_owns; }
     uint32_t get_kvc_blocks()   const { return kvc_blocks; }
-    uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }
+    uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }    // the context's ranks
+    uint32_t get_kvc_ram_slots() const { return kvc_ram_slots; }  // RAM block slots
+    ggml_tensor * get_kvc_scratch() const { return kvc_scratch; }
     // whether seq_id's K / V in RAM and in the ring are its cells' (false after a restore, a copy or a shift placed cells
     // there that the device did not write, until the sequence is emptied)
     bool kvc_seq_ok(llama_seq_id seq_id) const { return !kvc.empty() && kvc_ok[seq_id]; }
-    // the generation the slots' blocks must carry: raised when an edit changes a sequence's blocks, so the next reads fetch
-    // what they pick again (the device compares; nothing is cleared)
-    int32_t get_kvc_gen() const { return kvc_gen; }
     // graphs built per reading mode (cells, cache, layer image), for the end-of-run line
     mutable std::array<uint64_t, 3> kvc_graphs = {};
 
@@ -230,15 +243,21 @@ private:
     bool                                kvc_owns = false;   // the sparse-attention layers have no attention cache K / V
     ggml_tensor *                       kvc_stage_k  = nullptr;
     ggml_tensor *                       kvc_stage_v  = nullptr;
+    ggml_tensor *                       kvc_scratch  = nullptr;
+    uint32_t                            kvc_ram_slots = 0;
+    std::function<void()>               kvc_sync;   // waits for the device (the context's synchronize): edits change its tables
     uint32_t                            kvc_slots    = 0;
     uint32_t                            kvc_blocks   = 0;
     uint32_t                            kvc_ram_rows = 0;
     std::array<bool, LLAMA_MAX_SEQ>     kvc_ok = {};
-    int32_t                             kvc_gen = 1;
     // an edit of seq_id (every sequence: < 0) from position p0 on; ok: 1 the sequence is emptied, -1 its K / V in RAM no
     // longer match its cells (a restore, a copy, a shift, a removal in the middle), 0 unchanged (a cut of its end)
     void kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok);
-    void kvc_ring_fill(llama_seq_id s, uint32_t n);
+    void kvc_free_from(uint32_t cut);
+    // a sequence's n K / V rows of one layer in rank order (K, then V), from the card, RAM and the ring: emit(ptr, bytes) in
+    // pieces; and the other way (a restore: the first blocks into RAM slots, the rest into card slots, the ring refilled)
+    void kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n, const std::function<void(const void *, size_t)> & emit) const;
+    void kvc_put(const kvc_layer & x, llama_seq_id s, uint32_t n, llama_io_read_i & io);
 
     // the KV store, null without a directory or where it cannot run; declared after the caches' members so it is
     // destroyed (its thread joined) first
@@ -368,14 +387,13 @@ public:
     // layers - its layers fill the image in turn); replies and short pieces (32 tokens or fewer) outside a layer-by-layer call
     // read the cache
     int kvc_mode(const llama_ubatch & ubatch, bool stage, bool layer_major) const;
-    // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; stage_rows (I64
-    // [n_raw], may be null): its row in the image (its rank); info (I32 [4]): the ubatch's one sequence, the first rank still
+    // stage_rows (I64 [n_raw], one per raw key as in set_input_raw, may be null): each written K / V's row in the layer image
+    // (its rank); info (I32 [8]): the ubatch's one sequence, the first rank still
     // in the ring, the generation, the rows to fill the image with from RAM (the ranks before the call, at its first ubatch),
     // the first rank the ubatch writes and one past its last (info is I32 [8])
     // (fill_each: every ubatch fills the image - a graph of all layers, whose layers share it - not only a layer-by-layer
     // call's first one)
-    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
-                       bool fill_each) const;
+    void set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch, bool fill_each) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

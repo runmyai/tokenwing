@@ -968,8 +968,8 @@ public:
         // a one-sequence ubatch's pool_idxs is the table on the device, not an input
         mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
                               new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
-        if (kvc_ram_rows) {
-            mctx->set_input_kvc(kvc_ram_rows, kvc_stage_rows, kvc_info, ubatch, !kvc_lm);
+        if (kvc_info) {
+            mctx->set_input_kvc(kvc_stage_rows, kvc_info, ubatch, !kvc_lm);
         }
     }
 
@@ -992,10 +992,10 @@ public:
         res &= n_kv              == mctx->get_attn()->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= pool_seq          == mctx->get_kpool_seq(params.ubatch);
-        res &= (kvc_ram_rows != nullptr) == (mctx->get_kvc_any());
+        res &= (kvc_info != nullptr) == (mctx->get_kvc_any());
         // (a layer-by-layer call's graphs, the only ones that read a layer image, are never reused)
         res &= kvc_mode != 2;
-        res &= kvc_mode          == (kvc_ram_rows != nullptr && kvc_fused && mctx->kvc_mode(params.ubatch, false, false) == 1 ? 1 : 0);
+        res &= kvc_mode          == (kvc_info != nullptr && kvc_fused && mctx->kvc_mode(params.ubatch, false, false) == 1 ? 1 : 0);
 
         return res;
     }
@@ -1014,7 +1014,6 @@ public:
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]    view of new_pool_idxs, shared by the QSA layers
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          store row to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
-    ggml_tensor * kvc_ram_rows  = nullptr; // I64 [n_raw]          the card cache: each written K / V's row in RAM
     ggml_tensor * kvc_info      = nullptr; // I32 [8]              its sequence, the ring's first rank, the generation, ...
     ggml_tensor * kvc_stage_rows = nullptr; // I64 [n_raw]       a layer image's row of each written K / V (its rank)
     ggml_tensor * kvc_ident     = nullptr; // I32 [kpool, n_pool]  a layer image's cells of each block: b*kpool + j
@@ -1034,6 +1033,21 @@ public:
     uint32_t n_pool = 0;
     uint32_t n_tab  = 0; // table rows written per ubatch, padded to a stable bound (one sequence only)
 };
+
+// the KV card cache's ops (TOP_K_MASK I32 with op_params[1] = mode): [2] ring rows, [3] card slots, [4] blocks, [5] RAM slots,
+// [6] the first card slot's row, [7] kpool, [13-14] the swaps' scratch (see ggml-cuda/qsa-sparse-attn.cu)
+static void qwen4exp_kvc_params(ggml_tensor * t, const llama_memory_hybrid_idx * mem, int32_t mode) {
+    const int32_t ring = (int32_t) mem->get_idx_raw_rows();
+    t->op_params[1] = mode;
+    t->op_params[2] = ring;
+    t->op_params[3] = (int32_t) mem->get_kvc_slots();
+    t->op_params[4] = (int32_t) mem->get_kvc_blocks();
+    t->op_params[5] = (int32_t) mem->get_kvc_ram_slots();
+    t->op_params[6] = ring;   // (one sequence: the card slots follow its ring)
+    t->op_params[7] = (int32_t) mem->get_kpool();
+    const void * scratch = mem->get_kvc_scratch() ? mem->get_kvc_scratch()->data : nullptr;
+    memcpy(&t->op_params[13], &scratch, sizeof(scratch));
+}
 
 bool llama_model_qwen4exp::graph::qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const {
     const int64_t   hd = hparams.n_embd_head_k();
@@ -1134,11 +1148,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the card cache: written by every ubatch, read through by the short ones of one sequence
     inp->n_top = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
     if (mctx_hyb->get_kvc_any()) {
-        inp->kvc_ram_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_raw);
         inp->kvc_info     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 8);
-        ggml_set_input(inp->kvc_ram_rows);
         ggml_set_input(inp->kvc_info);
-        ggml_build_forward_expand(gf, inp->kvc_ram_rows);
         ggml_build_forward_expand(gf, inp->kvc_info);
         inp->kvc_fused = true;
         int n_qsa = 0;   // the sparse-attention layers this graph builds
@@ -1289,20 +1300,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             sel_cells->src[7] = kvc->ram_v;
             sel_cells->src[8] = kvc->k_pool;
             sel_cells->src[9] = kvc->v_pool;
-            const int32_t ring = (int32_t) mem->get_idx_raw_rows();
-            const int32_t base = (int32_t) (kvc->k_pool->ne[1] - (int64_t) mem->get_kvc_slots()*kpool);
+            qwen4exp_kvc_params(sel_cells, mem, 1);
             // cells past the pool's rows are RAM rows (split + row): the attention kernel reads them there
             const int64_t split = kvc->k_pool->ne[1];
             GGML_ASSERT(split + kvc->ram_k->ne[1] < INT32_MAX);
             sel_cells->op_params[0]  = (int32_t) (split + kvc->ram_k->ne[1]);
             sel_cells->op_params[12] = (int32_t) split;
-            sel_cells->op_params[1] = 1;
-            sel_cells->op_params[2] = ring;
-            sel_cells->op_params[3] = (int32_t) mem->get_kvc_slots();
-            sel_cells->op_params[4] = (int32_t) mem->get_kvc_blocks();
-            sel_cells->op_params[5] = (int32_t) mem->get_kvc_ram_rows();
-            sel_cells->op_params[6] = base;
-            sel_cells->op_params[7] = base/ring;   // the sequences
             static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
             if (check && kvc->k_full) {
                 // test: the attention cache's own K / V, which every resolved row must equal byte for byte
@@ -1426,7 +1429,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // the card cache (llama_memory_hybrid_idx::get_kvc): every token's K / V also into RAM, where an older block is read
     // back when attention picks it, and into the ring of the newest ranks on the device - one row per (token, sequence),
     // the rows of the indexer's raw ring
-    const auto * kvc = inp_kpool && inp_kpool->kvc_ram_rows ? inp_kpool->mctx->get_kvc(il) : nullptr;
+    const auto * kvc = inp_kpool && inp_kpool->kvc_info ? inp_kpool->mctx->get_kvc(il) : nullptr;
     if (kvc) {
         for (int kv = 0; kv < 2; ++kv) {
             ggml_tensor * cur_x = kv == 0 ? k_cur : v_cur;
@@ -1441,13 +1444,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     const auto * mem = inp_kpool->mctx->get_mem_idx();
                     ggml_tensor * fill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
                     fill->op     = GGML_OP_TOP_K_MASK;
+                    fill->src[0] = kvc->k_pool;   // (the blocks in card slots, the incomplete block in the ring)
+                    fill->src[1] = kvc->v_pool;
+                    fill->src[4] = kvc->state;
                     fill->src[5] = inp_kpool->kvc_info;
                     fill->src[6] = kvc->ram_k;
                     fill->src[7] = kvc->ram_v;
                     fill->src[8] = mem->get_kvc_stage_k();
                     fill->src[9] = mem->get_kvc_stage_v();
-                    fill->op_params[1] = 3;
-                    fill->op_params[5] = (int32_t) mem->get_kvc_ram_rows();
+                    qwen4exp_kvc_params(fill, mem, 3);
                     cb(fill, "kvc_stage_fill", il);
                     ggml_build_forward_expand(gf, fill);
                 }
@@ -1457,19 +1462,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
         }
         {
-            // the ubatch's rows into RAM: one wide copy from the ring (its ranks are consecutive there) - a device writing rows
-            // into host memory one by one crosses the bus in small pieces (an 8k prompt: ~55 ms a layer)
+            // the blocks this ubatch completed get a home - a RAM slot, else a card slot - their rows copied from the ring
+            // (whole blocks in one kernel: a device writing rows into host memory one by one crosses the bus in small pieces)
             ggml_tensor * spill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
             spill->op     = GGML_OP_TOP_K_MASK;
+            spill->src[4] = kvc->state;
             spill->src[5] = inp_kpool->kvc_info;
             spill->src[6] = kvc->ram_k;
             spill->src[7] = kvc->ram_v;
             spill->src[8] = kvc->k_pool;
             spill->src[9] = kvc->v_pool;
-            spill->op_params[1] = 5;
-            spill->op_params[2] = (int32_t) inp_kpool->mctx->get_mem_idx()->get_idx_raw_rows();
-            spill->op_params[5] = (int32_t) inp_kpool->mctx->get_mem_idx()->get_kvc_ram_rows();
-            cb(spill, "kvc_spill", il);
+            qwen4exp_kvc_params(spill, inp_kpool->mctx->get_mem_idx(), 5);
+            cb(spill, "kvc_home", il);
             ggml_build_forward_expand(gf, spill);
         }
         static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;

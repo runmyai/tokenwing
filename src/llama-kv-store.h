@@ -33,9 +33,6 @@ public:
         std::vector<ggml_tensor *> v;
         size_t                     k_row = 0; // bytes per cell
         size_t                     v_row = 0;
-        // or host memory (the KV card cache's RAM rows, one stream): read directly, the cells are its row numbers
-        const uint8_t *            k_host = nullptr;
-        const uint8_t *            v_host = nullptr;
     };
 
     struct params {

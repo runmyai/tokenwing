@@ -144,21 +144,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         for (const auto & [il, t] : st.layers) {
             llama_kv_store::layer l;
             l.il = il;
-            if (kvc_parts && !kvc_parts->keep_full && kvc_parts->layers.count(il)) {
-                // the card cache holds the layer's only K / V: the store reads its RAM rows (a cell is a rank there)
-                const auto & x = kvc_parts->layers.at(il);
-                l.k      = { x.ram_k };
-                l.v      = { x.ram_v };
-                l.k_host = (const uint8_t *) x.ram_k->data;
-                l.v_host = (const uint8_t *) x.ram_v->data;
-            } else if (!get_mem_attn()->get_layer_tensors(il, l.k, l.v) || l.k.empty() || !l.k[0] || !l.v[0]) {
+            if (!get_mem_attn()->get_layer_tensors(il, l.k, l.v) || l.k.empty() || !l.k[0] || !l.v[0]) {
                 continue;
             }
             l.k_row = l.k[0]->nb[1];
             l.v_row = l.v[0]->nb[1];
             kl.push_back(std::move(l));
         }
-        if (get_mem_attn()->get_v_trans()) {
+        if (kvc_parts) {
+            // (its copy after the hand-off would race the card cache moving blocks between the card and RAM)
+            why = "the KV card cache is on (its blocks move between the card and RAM)";
+        } else if (get_mem_attn()->get_v_trans()) {
             why = "its V rows are transposed (flash attention off)";
         } else {
             llama_kv_store::params kp;
@@ -197,6 +193,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         kvc_ctxs     = std::move(kvc_parts->ctxs);
         kvc_bufs     = std::move(kvc_parts->bufs);
         kvc_slots    = kvc_parts->n_slots;
+        kvc_ram_slots = kvc_parts->n_ram_slots;
+        kvc_scratch  = kvc_parts->scratch;
+        kvc_sync     = std::move(kvc_parts->sync);
         kvc_blocks   = kvc_parts->n_blocks;
         kvc_ram_rows = kvc_parts->n_ram;
         kvc_owns     = !kvc_parts->keep_full;
@@ -428,6 +427,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 // saved by an older build) is refused before the rest of the section is read.
 static constexpr uint32_t LLAMA_IDX_STATE_TAG = 0x31425049; // "IPB1"
 static constexpr uint32_t LLAMA_KVC_STATE_TAG = 0x3143564b; // "KVC1"
+static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay);
 
 // complete pools of sequence s in the attention cache: its cells in sequence order, kpool at a time
 static uint32_t llama_idx_n_pools(const llama_kv_cache * attn, llama_seq_id s, uint32_t kpool) {
@@ -474,7 +474,8 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
         }
     }
 
-    // the card cache: each sequence's K / V rows in RAM, in rank order (a restore puts them back, and the ring on the device)
+    // the card cache: each sequence's K / V rows in rank order, gathered from the card, RAM and the ring (a restore puts them
+    // back); the state call has waited for the device
     if (!kvc.empty() && !partial) {
         const uint32_t kh[3] = { LLAMA_KVC_STATE_TAG, (uint32_t) kvc.size(), kvc_ram_rows };
         io.write(kh, sizeof(kh));
@@ -482,8 +483,7 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
             const uint32_t n = (uint32_t) attn->get_cells(s).seq_pos_get(s).size();
             io.write(&n, sizeof(n));
             for (const auto & [il, x] : kvc) {
-                io.write((const uint8_t *) x.ram_k->data + (size_t) s*kvc_ram_rows*x.ram_k->nb[1], (size_t) n*x.ram_k->nb[1]);
-                io.write((const uint8_t *) x.ram_v->data + (size_t) s*kvc_ram_rows*x.ram_v->nb[1], (size_t) n*x.ram_v->nb[1]);
+                kvc_rows(x, s, n, [&](const void * p, size_t sz) { io.write(p, sz); });
             }
         }
     }
@@ -552,10 +552,8 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                         throw std::runtime_error("the card cache rows do not match the restored cells");
                     }
                     for (auto & [il, x] : kvc) {
-                        io.read((uint8_t *) x.ram_k->data + (size_t) s*kvc_ram_rows*x.ram_k->nb[1], (size_t) n*x.ram_k->nb[1]);
-                        io.read((uint8_t *) x.ram_v->data + (size_t) s*kvc_ram_rows*x.ram_v->nb[1], (size_t) n*x.ram_v->nb[1]);
+                        kvc_put(x, s, n, io);
                     }
-                    kvc_ring_fill(s, n);
                     kvc_ok[s] = true;
                 }
             }
@@ -579,21 +577,91 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     }
 }
 
-// the ring rows of sequence s on the device from its RAM rows: the newest raw_rows of its n ranks (after a restore)
-void llama_memory_hybrid_idx::kvc_ring_fill(llama_seq_id s, uint32_t n) {
-    const uint32_t R = store->raw_rows;
-    for (uint32_t r = n > R ? n - R : 0; r < n; ) {
-        const uint32_t ring = r % R, run = std::min(n - r, R - ring);   // up to the ring's end
-        for (auto & [il, x] : kvc) {
-            for (int kv = 0; kv < 2; ++kv) {
-                ggml_tensor * ram  = kv == 0 ? x.ram_k : x.ram_v;
-                ggml_tensor * pool = kv == 0 ? x.k_pool : x.v_pool;
-                ggml_backend_tensor_set(pool, (const uint8_t *) ram->data + ((size_t) s*kvc_ram_rows + r)*ram->nb[1],
-                        ((size_t) s*R + ring)*pool->nb[1], (size_t) run*pool->nb[1]);
+void llama_memory_hybrid_idx::kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n,
+        const std::function<void(const void *, size_t)> & emit) const {
+    GGML_ASSERT(s == 0);   // (one sequence)
+    const uint32_t kp = get_kpool(), R = store->raw_rows, nb = n/kp;
+    const llama_kvc_layout lay(kvc_blocks, kvc_slots, kvc_ram_slots);
+    std::vector<int32_t> st(lay.n);
+    ggml_backend_tensor_get(x.state, st.data(), 0, st.size()*sizeof(int32_t));
+    for (int kv = 0; kv < 2; ++kv) {
+        const ggml_tensor * ram  = kv == 0 ? x.ram_k  : x.ram_v;
+        const ggml_tensor * pool = kv == 0 ? x.k_pool : x.v_pool;
+        const size_t row = ram->nb[1], blk = kp*row;
+        // the card's slots and the ring in two reads (a block at a time would be one device copy each)
+        std::vector<uint8_t> card((size_t) lay.n_slots*blk), ring((size_t) R*row);
+        ggml_backend_tensor_get(pool, card.data(), (size_t) R*row, card.size());
+        ggml_backend_tensor_get(pool, ring.data(), 0, ring.size());
+        std::vector<uint8_t> out;
+        out.reserve(4u << 20);
+        for (uint32_t b = 0; b < nb; ++b) {
+            const int32_t c = st[lay.page + b], r = st[lay.ram_page + b];
+            const uint8_t * src = c >= 0 && st[lay.slot_block + c] == (int32_t) b ? card.data() + (size_t) c*blk :
+                                  r >= 0 ? (const uint8_t *) ram->data + (size_t) r*blk : nullptr;
+            GGML_ASSERT(src != nullptr && "the card cache lost a block");
+            out.insert(out.end(), src, src + blk);
+            if (out.size() >= (4u << 20)) {
+                emit(out.data(), out.size());
+                out.clear();
             }
         }
-        r += run;
+        for (uint32_t rk = nb*kp; rk < n; ++rk) {   // the incomplete block: the ring
+            const uint8_t * src = ring.data() + (size_t) (rk % R)*row;
+            out.insert(out.end(), src, src + row);
+        }
+        if (!out.empty()) {
+            emit(out.data(), out.size());
+        }
     }
+}
+
+void llama_memory_hybrid_idx::kvc_put(const kvc_layer & x, llama_seq_id s, uint32_t n, llama_io_read_i & io) {
+    GGML_ASSERT(s == 0);   // (one sequence)
+    const uint32_t kp = get_kpool(), R = store->raw_rows, nb = n/kp;
+    const llama_kvc_layout lay(kvc_blocks, kvc_slots, kvc_ram_slots);
+    const uint32_t n_in_ram = std::min(nb, lay.n_ram_slots), n_in_card = nb - n_in_ram;
+    if (n_in_card > lay.n_slots) {
+        throw std::runtime_error("the card cache cannot hold the restored blocks");
+    }
+    for (int kv = 0; kv < 2; ++kv) {
+        ggml_tensor * ram  = kv == 0 ? x.ram_k  : x.ram_v;
+        ggml_tensor * pool = kv == 0 ? x.k_pool : x.v_pool;
+        const size_t row = ram->nb[1];
+        // ranks [0, n_in_ram*kp): RAM slots 0..; then card slots 0..; the incomplete block's ranks: the ring
+        io.read(ram->data, (size_t) n_in_ram*kp*row);
+        std::vector<uint8_t> card((size_t) n_in_card*kp*row), tail((size_t) (n - nb*kp)*row);
+        io.read(card.data(), card.size());
+        io.read(tail.data(), tail.size());
+        ggml_backend_tensor_set(pool, card.data(), (size_t) R*row, card.size());
+        // the ring: the newest R ranks, from wherever they were put
+        std::vector<uint8_t> ring((size_t) R*row);
+        for (uint32_t rk = n > R ? n - R : 0; rk < n; ++rk) {
+            const uint8_t * src = rk < n_in_ram*kp ? (const uint8_t *) ram->data + (size_t) rk*row :
+                                  rk < nb*kp      ? card.data() + (size_t) (rk - n_in_ram*kp)*row : tail.data() + (size_t) (rk - nb*kp)*row;
+            memcpy(ring.data() + (size_t) (rk % R)*row, src, row);
+        }
+        ggml_backend_tensor_set(pool, ring.data(), 0, ring.size());
+    }
+    // the tables: blocks [0, n_in_ram) in RAM slots 0.., the rest in card slots 0..; the other RAM slots free (the counters kept)
+    std::vector<int32_t> st = llama_kvc_state_empty(lay);
+    int32_t ctl[16];
+    ggml_backend_tensor_get(x.state, ctl, 0, sizeof(ctl));
+    memcpy(st.data() + 4, ctl + 4, 6*sizeof(int32_t));
+    st[0] = ctl[0];
+    for (uint32_t b = 0; b < n_in_ram; ++b) {
+        st[lay.ram_page + b]  = (int32_t) b;
+        st[lay.ram_block + b] = (int32_t) b;
+    }
+    for (uint32_t i = 0; i < lay.n_ram_slots - n_in_ram; ++i) {
+        st[lay.ram_free + i] = (int32_t) (n_in_ram + i);
+    }
+    st[13] = (int32_t) (lay.n_ram_slots - n_in_ram);
+    for (uint32_t c = 0; c < n_in_card; ++c) {
+        st[lay.page + n_in_ram + c] = (int32_t) c;
+        st[lay.slot_block + c]      = (int32_t) (n_in_ram + c);
+    }
+    st[1] = n_in_card < lay.n_slots ? (int32_t) n_in_card : 0;
+    ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
 }
 
 void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
@@ -728,6 +796,7 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
         // lookups, calls)
         uint64_t miss = 0, look = 0, calls = 0;
         uint32_t bad = 0;   // MOE_STREAM_TEST_KVC_CHECK: rows of the pool that differ from the cells they stand for
+        uint32_t lost = 0;  // picks found neither on the card nor in RAM, blocks that found no home (never)
         bool over = false;
         for (const auto & [il, x] : kvc) {
             int32_t c[16];
@@ -737,10 +806,12 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
             miss += u[0]; look += u[1]; calls += u[2];
             over = over || c[3] != 0;
             bad += (uint32_t) c[14];
+            lost += (uint32_t) c[11];
         }
         fprintf(stderr, "llama_kvc: %" PRIu64 " picked blocks looked up in %" PRIu64 " layer calls, %" PRIu64 " fetched from RAM "
-                "(%.2f %%); graphs reading the cells / the cache / a layer image: %" PRIu64 " / %" PRIu64 " / %" PRIu64 "%s%s\n",
-                look, calls, miss, look ? 100.0*miss/look : 0.0, kvc_graphs[0], kvc_graphs[1], kvc_graphs[2], over ? "; a call had more misses than slots (FAILED)" : "",
+                "(%.2f %%); graphs reading the cells / the cache / a layer image: %" PRIu64 " / %" PRIu64 " / %" PRIu64 "%s%s%s\n",
+                look, calls, miss, look ? 100.0*miss/look : 0.0, kvc_graphs[0], kvc_graphs[1], kvc_graphs[2],
+                lost ? format("; %u blocks found nowhere (FAILED)", lost).c_str() : "", over ? "; a call had more misses than slots (FAILED)" : "",
                 getenv("MOE_STREAM_TEST_KVC_CHECK") ? format("; check: %u rows differ from their cells (%s)", bad, bad ? "FAILED" : "passed").c_str() : "");
     }
     if (!kv_store) {
@@ -815,7 +886,7 @@ void llama_memory_hybrid_idx::kv_store_commit(const std::vector<std::pair<llama_
         }
         const uint32_t j = sq.pools[pi];
         for (uint32_t k = 0; k < kpool; ++k) {
-            cells[k] = kvc_owns ? j + k : sq.cells[j + k].second;   // (the card cache's RAM rows are in rank order)
+            cells[k] = sq.cells[j + k].second;
         }
         kv_store->commit(s, sq.strm, pi, cells);
     };
@@ -1643,11 +1714,45 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 }
 
+llama_kvc_layout::llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_ram_slots) :
+        n_blk(n_blk), n_slots(n_slots), n_ram_slots(n_ram_slots), n_miss(std::min(n_slots, LLAMA_KVC_MISS_CAP)) {
+    page        = 16;
+    slot_block  = page       + n_blk;
+    slot_stamp  = slot_block + n_slots;
+    slot_ref    = slot_stamp + n_slots;
+    ram_page    = slot_ref   + n_slots;
+    ram_block   = ram_page   + n_blk;
+    ram_free    = ram_block  + n_ram_slots;
+    miss_block  = ram_free   + n_ram_slots;
+    miss_slot   = miss_block + n_miss;
+    miss_ram    = miss_slot  + n_miss;
+    miss_victim = miss_ram   + n_miss;
+    n           = miss_victim + n_miss;
+}
+
+uint32_t llama_kvc_card_slots(uint32_t n_blk) {
+    static const double share = getenv("MOE_STREAM_TEST_KV_CARD_SHARE") ? atof(getenv("MOE_STREAM_TEST_KV_CARD_SHARE")) : 0.25;
+    return std::min<uint32_t>(n_blk, std::max<uint32_t>(1024, (uint32_t) (share*n_blk)));
+}
+
+// an empty context: no block anywhere, every RAM slot free (the stack holds them, top in control word 13)
+static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay) {
+    std::vector<int32_t> s(lay.n, -1);
+    std::fill(s.begin(), s.begin() + 16, 0);
+    std::fill(s.begin() + lay.slot_ref, s.begin() + lay.slot_ref + lay.n_slots, 0);
+    for (uint32_t i = 0; i < lay.n_ram_slots; ++i) {
+        s[lay.ram_free + i] = (int32_t) i;
+    }
+    s[13] = (int32_t) lay.n_ram_slots;
+    return s;
+}
+
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
-        uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc) {
+        uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
+        std::function<void()> sync) {
     static const bool test_off = getenv("MOE_STREAM_TEST_NO_KV_CACHE") && atoi(getenv("MOE_STREAM_TEST_NO_KV_CACHE")) != 0;
     const auto & hp = model.hparams;
-    if (test_off || no_alloc || !offload || !flash_attn || n_seq_max != 1 || model.arch != LLM_ARCH_QWEN4EXP ||
+    if (test_off || no_alloc || !offload || !flash_attn || n_seq_max != 1 || !sync || model.arch != LLM_ARCH_QWEN4EXP ||
         hp.indexer_head_size == 0 || hp.indexer_kpool == 0 || !hp.indexer_kpool_by_order) {
         return nullptr;
     }
@@ -1684,21 +1789,24 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
 
     auto p = std::make_unique<llama_kvc_parts>();
     p->keep_full = getenv("MOE_STREAM_TEST_KVC_KEEP_FULL") && atoi(getenv("MOE_STREAM_TEST_KVC_KEEP_FULL")) != 0;
+    p->sync      = std::move(sync);
     const uint32_t n_ram = kv_size;                                   // the cells of the one sequence's stream
     const uint32_t n_blk = (n_ram + kpool - 1)/kpool;
-    // the replies' cache: a quarter of the blocks (P3-0: ~92 % of the picks hit); long prompts read a layer image instead
-    uint32_t n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(1024, n_blk/4));
+    uint32_t n_slots = llama_kvc_card_slots(n_blk);
     if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
-        n_slots = std::max(1, atoi(e));
+        n_slots = std::min<uint32_t>(n_blk, std::max(1, atoi(e)));
     }
-    const int64_t n_state = 16 + (int64_t) n_blk + 7*(int64_t) n_slots;
+    // every block lives in one place: the card holds n_slots of them, RAM the rest
+    const uint32_t n_ram_slots = n_blk - n_slots;
+    const llama_kvc_layout lay(n_blk, n_slots, n_ram_slots);
 
-    // the RAM: one page-locked buffer for every layer's K and V rows
+    // the RAM: one page-locked buffer for every layer's K and V block slots
     const auto row_k = [&](int32_t il) { return ggml_row_size(type_k, hp.n_embd_k_gqa(il)); };
     const auto row_v = [&](int32_t il) { return ggml_row_size(type_v, hp.n_embd_v_gqa(il)); };
     size_t ram_bytes = 0;
     for (int32_t il : ls) {
-        ram_bytes += GGML_PAD((size_t) n_ram*row_k(il), 256) + GGML_PAD((size_t) n_ram*row_v(il), 256);
+        const size_t rows = std::max<size_t>(1, (size_t) n_ram_slots*kpool);
+        ram_bytes += GGML_PAD(rows*row_k(il), 256) + GGML_PAD(rows*row_v(il), 256);
     }
     ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(host_buft, ram_bytes));
     if (!host || ggml_backend_buffer_get_type(host.get()) != host_buft) {
@@ -1718,11 +1826,11 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     for (int32_t il : ls) {
         llama_kvc_layer x;
         const int64_t ek = hp.n_embd_k_gqa(il), ev = hp.n_embd_v_gqa(il);
-        x.ram_k  = ggml_new_tensor_2d(ctx_ram.get(), type_k, ek, n_ram);
-        x.ram_v  = ggml_new_tensor_2d(ctx_ram.get(), type_v, ev, n_ram);
+        x.ram_k  = ggml_new_tensor_2d(ctx_ram.get(), type_k, ek, std::max<int64_t>(1, (int64_t) n_ram_slots*kpool));
+        x.ram_v  = ggml_new_tensor_2d(ctx_ram.get(), type_v, ev, std::max<int64_t>(1, (int64_t) n_ram_slots*kpool));
         x.k_pool = ggml_new_tensor_2d(ctx_dev.get(), type_k, ek, (int64_t) R + (int64_t) n_slots*kpool);
         x.v_pool = ggml_new_tensor_2d(ctx_dev.get(), type_v, ev, (int64_t) R + (int64_t) n_slots*kpool);
-        x.state  = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I32, n_state);
+        x.state  = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I32, lay.n);
         ggml_format_name(x.ram_k,  "kvc_ram_k_l%d", il);
         ggml_format_name(x.ram_v,  "kvc_ram_v_l%d", il);
         ggml_format_name(x.k_pool, "kvc_k_l%d", il);
@@ -1742,6 +1850,9 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     if (same) {
         p->stage_k = ggml_new_tensor_2d(ctx_dev.get(), type_k, hp.n_embd_k_gqa(ls[0]), n_ram);
         p->stage_v = ggml_new_tensor_2d(ctx_dev.get(), type_v, hp.n_embd_v_gqa(ls[0]), n_ram);
+        // a call's evicted blocks on their way to RAM (the layers run one after another: one scratch)
+        p->scratch = ggml_new_tensor_1d(ctx_dev.get(), GGML_TYPE_I8, (int64_t) lay.n_miss*kpool*(row_k(ls[0]) + row_v(ls[0])));
+        ggml_set_name(p->scratch, "kvc_scratch");
         ggml_set_name(p->stage_k, "kvc_stage_k");
         ggml_set_name(p->stage_v, "kvc_stage_v");
     } else if (!p->keep_full) {
@@ -1753,20 +1864,17 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
         return nullptr;
     }
     ggml_backend_buffer_clear(pool.get(), 0);
-    // page table, slot_block, slot_stamp: -1; slot_ref, slot_gen: 0 (no generation is 0); control words: 0
-    std::vector<int32_t> init(n_state, -1);
-    std::fill(init.begin(), init.begin() + 16, 0);
-    std::fill(init.begin() + 16 + (int64_t) n_blk + 2*(int64_t) n_slots,   // slot_ref, slot_gen
-              init.begin() + 16 + (int64_t) n_blk + 4*(int64_t) n_slots, 0);
+    const std::vector<int32_t> init = llama_kvc_state_empty(lay);
     for (auto & [il, x] : p->layers) {
         ggml_backend_tensor_set(x.state, init.data(), 0, init.size()*sizeof(int32_t));
     }
-    p->n_slots  = n_slots;
-    p->n_blocks = n_blk;
-    p->n_ram    = n_ram;
-    LLAMA_LOG_INFO("%s: KV card cache: %u slots of %u tokens per layer + %s (%.1f MiB on %s for %zu layers), the whole context in "
-            "RAM (%.1f MiB, page-locked)%s\n", __func__, n_slots, kpool, p->stage_k ? "one layer image" : "no layer image",
-            ggml_backend_buffer_get_size(pool.get())/1024.0/1024.0, ggml_backend_dev_name(dev), p->layers.size(), ram_bytes/1024.0/1024.0,
+    p->n_slots     = n_slots;
+    p->n_blocks    = n_blk;
+    p->n_ram       = n_ram;
+    p->n_ram_slots = n_ram_slots;
+    LLAMA_LOG_INFO("%s: KV card cache: %u of %u blocks per layer on %s, the other %u in page-locked RAM (%.1f MiB), %s (%.1f MiB on "
+            "the card for %zu layers)%s\n", __func__, n_slots, n_blk, ggml_backend_dev_name(dev), n_ram_slots, ram_bytes/1024.0/1024.0,
+            p->stage_k ? "one layer image" : "no layer image", ggml_backend_buffer_get_size(pool.get())/1024.0/1024.0, p->layers.size(),
             p->keep_full ? "; the attention cache keeps its own K / V too (test)" : "");
     p->ctxs.push_back(std::move(ctx_ram));
     p->ctxs.push_back(std::move(ctx_dev));
@@ -1786,7 +1894,7 @@ void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok
         return;
     }
     const uint32_t kpool = get_kpool();
-    bool held = false;   // the slots may hold a block the edit changes
+    uint32_t cut = UINT32_MAX;   // the first block the edit changes (blocks the sequence has: its complete pools)
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
         if (seq_id >= 0 && s != seq_id) {
             continue;
@@ -1794,14 +1902,47 @@ void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok
         if (kpool_lay) {
             const auto & cells = kpool_lay->seqs[s].cells;
             const size_t rank = p0 > 0 ? std::lower_bound(cells.begin(), cells.end(), std::make_pair(p0, 0u)) - cells.begin() : 0;
-            held = held || rank/kpool < kpool_lay->seqs[s].pools.size();
+            if (rank/kpool < kpool_lay->seqs[s].pools.size()) {
+                cut = std::min<uint32_t>(cut, (uint32_t) (rank/kpool));
+            }
         }
         if (ok != 0) {
             kvc_ok[s] = ok > 0;
         }
     }
-    if (held || ok != 0) {
-        kvc_gen++;
+    if (ok != 0) {
+        cut = 0;   // emptied, or its rows are no longer its own: every block goes
+    }
+    if (cut != UINT32_MAX) {
+        kvc_free_from(cut);
+    }
+}
+
+// every block at or after block cut leaves the card and RAM (the card cache runs with one sequence); the device first finishes
+void llama_memory_hybrid_idx::kvc_free_from(uint32_t cut) {
+    if (kvc_sync) {
+        kvc_sync();
+    }
+    const llama_kvc_layout lay(kvc_blocks, kvc_slots, kvc_ram_slots);
+    std::vector<int32_t> st(lay.n);
+    for (auto & [il, x] : kvc) {
+        ggml_backend_tensor_get(x.state, st.data(), 0, st.size()*sizeof(int32_t));
+        for (uint32_t b = cut; b < lay.n_blk; ++b) {
+            const int32_t c = st[lay.page + b];
+            if (c >= 0 && st[lay.slot_block + c] == (int32_t) b) {
+                st[lay.slot_block + c] = -1;
+                st[lay.slot_stamp + c] = -1;
+                st[lay.slot_ref   + c] = 0;
+            }
+            st[lay.page + b] = -1;
+            const int32_t r = st[lay.ram_page + b];
+            if (r >= 0) {
+                st[lay.ram_block + r] = -1;
+                st[lay.ram_free + st[13]++] = r;
+                st[lay.ram_page + b] = -1;
+            }
+        }
+        ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
     }
 }
 
@@ -1821,17 +1962,16 @@ int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool 
     return stage && mem->get_kvc_stage_k() ? 2 : 1;
 }
 
-void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
+void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
         bool fill_each) const {
-    GGML_ASSERT(ggml_backend_buffer_is_host(ram_rows->buffer) && ggml_backend_buffer_is_host(info->buffer));
-    GGML_ASSERT(ram_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
+    GGML_ASSERT(ggml_backend_buffer_is_host(info->buffer) && (!stage_rows || ggml_backend_buffer_is_host(stage_rows->buffer)));
+    GGML_ASSERT(!stage_rows || stage_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
 
     const auto &   lay   = mem->kpool_layout_get();
     const auto &   sinfo = sinfos_kpool[i_cur];
     const uint32_t n_tps = (uint32_t) sinfo.size();
     const uint32_t n_ram = mem->get_kvc_ram_rows();
 
-    int64_t * rows  = (int64_t *) ram_rows->data;
     int64_t * srows = stage_rows ? (int64_t *) stage_rows->data : nullptr;
     int64_t   r_end = 0;
     int64_t   r_beg = INT64_MAX;
@@ -1844,7 +1984,7 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml
             if (srows) {
                 srows[n] = r;
             }
-            rows[n++] = (int64_t) s*n_ram + r;
+            ++n;
             r_end = std::max(r_end, r + 1);
             r_beg = std::min(r_beg, r);
         }
@@ -1852,10 +1992,10 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml
     int32_t * x = (int32_t *) info->data;
     x[0] = std::max<int32_t>(0, get_kpool_seq(*ubatch));
     x[1] = (int32_t) (r_end - (int64_t) mem->get_idx_raw_rows());   // the ranks [r_end - raw_rows, r_end) are in the ring
-    x[2] = mem->get_kvc_gen();
+    x[2] = 0;   // (unused)
     // a layer-by-layer call runs its ubatches again for each layer: the first one fills the layer's image with the ranks before it
     x[3] = (fill_each || i_cur == 0) && r_beg != INT64_MAX ? (int32_t) r_beg : 0;
-    // the ranks this ubatch writes: [x[4], x[5]) (one sequence: consecutive), copied from the ring into RAM after the writes
+    // the ranks this ubatch writes: [x[4], x[5]) (one sequence: consecutive); the blocks they complete get a home after the writes
     x[4] = r_beg != INT64_MAX ? (int32_t) r_beg : 0;
     x[5] = (int32_t) r_end;
 }

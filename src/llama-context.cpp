@@ -496,6 +496,7 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
             /*.kv_store_dir =*/ params.kv_store_dir ? std::string(params.kv_store_dir) : std::string(),
             /*.io_busy      =*/ nullptr,
+            /*.device_sync  =*/ [this]() { synchronize(); },
         };
         if (auto * ms = ctx_moe_stream()) {
             params_mem.io_busy = [ms]() {

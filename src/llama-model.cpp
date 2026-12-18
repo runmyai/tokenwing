@@ -1583,15 +1583,20 @@ static int64_t llama_moe_stream_idx_fixed(const llama_hparams & hp, llm_arch arc
     return rows*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
 }
 
-// The card cache's RAM (llama_memory_hybrid_idx::get_kvc, qwen4exp with its cache on a GPU): every sequence's whole context
-// of the sparse-attention layers' K and V, page-locked
+// The card cache's RAM (llama_memory_hybrid_idx::get_kvc, qwen4exp with its cache on a GPU, one sequence): the sparse-attention
+// layers' K and V blocks the card does not hold, page-locked
 static int64_t llama_moe_stream_kvc_ram_bytes(const llama_hparams & hp, llm_arch arch, uint32_t n_ctx, uint32_t n_seq, bool unified,
         ggml_type tk, ggml_type tv) {
     if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_kpool == 0) {
         return 0;
     }
-    n_seq = std::max(1u, n_seq);
-    const int64_t rows = unified ? (int64_t) n_ctx*n_seq : (int64_t) n_ctx;   // a unified cache lets each sequence fill it
+    if (std::max(1u, n_seq) != 1) {
+        return 0;   // (it runs with one sequence)
+    }
+    GGML_UNUSED(unified);
+    // the blocks the card does not hold, in RAM slots (llama_kvc_prepare)
+    const uint32_t n_blk = (n_ctx + hp.indexer_kpool - 1)/hp.indexer_kpool;
+    const int64_t  rows  = std::max<int64_t>(1, (int64_t) (n_blk - llama_kvc_card_slots(n_blk))*hp.indexer_kpool);
     int64_t bytes = 0;
     for (uint32_t il = 0; il < hp.n_layer(); ++il) {
         if (hp.has_kv(il) && !hp.is_recr(il) && hp.dsv4_compress_ratios[il] > 0) {
@@ -2574,7 +2579,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 if (kvc > 0) {
                     other_bytes += kvc;
                     ne_bytes    += kvc;   // (named apart from the weights below)
-                    fprintf(stderr, "%s: the KV card cache keeps the whole context in RAM: %.2f GiB, counted in the non-pool memory\n",
+                    fprintf(stderr, "%s: the KV card cache keeps the blocks the card does not hold in RAM: %.2f GiB, counted in the non-pool memory\n",
                             __func__, kvc/1024.0/1024.0/1024.0);
                 }
             }
@@ -4780,7 +4785,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         // leave the attention cache (a cache that could not be made leaves them as they were)
                         std::unique_ptr<llama_kvc_parts> kvc_parts = filter_idx && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP ?
                             llama_kvc_prepare(*this, params.type_k, params.type_v, cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
-                                    cparams.n_rs_seq, cparams.offload_kqv, cparams.flash_attn, params.no_alloc) : nullptr;
+                                    cparams.n_rs_seq, cparams.offload_kqv, cparams.flash_attn, params.no_alloc, params.device_sync) : nullptr;
                         if (kvc_parts && !kvc_parts->keep_full) {
                             std::set<int32_t> qsa;
                             for (const auto & [il, x] : kvc_parts->layers) {

@@ -7,6 +7,7 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -128,13 +129,15 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
         return nullptr;
     }
     st->full_mask_ = st->layers_.size() == 64 ? ~0ull : ((1ull << st->layers_.size()) - 1);
-    // the directory's own names and unfinished files from an earlier run are no one's now (a saved chat keeps its segments by
-    // links of its own)
-    for (const auto & e : std::filesystem::directory_iterator(p.dir, ec)) {
-        const std::string fn = e.path().filename().string();
-        if (fn.rfind("seg-", 0) == 0 && (e.path().extension() == ".kvs" || e.path().extension() == ".part")) {
-            std::filesystem::remove(e.path(), ec);
-        }
+    // the store's own folder in the directory (<pid>-<n>: another store, a crashed one's left-overs, are never touched here; the
+    // folder goes with the store, a saved chat keeps its segments by links of its own)
+    static std::atomic<int> n_store { 0 };
+    st->pool_ = (std::filesystem::path(p.dir) / (std::to_string((long long) getpid()) + "-" + std::to_string(n_store++))).string();
+    std::filesystem::remove_all(st->pool_, ec);
+    std::filesystem::create_directories(st->pool_, ec);
+    if (!std::filesystem::is_directory(st->pool_, ec)) {
+        why = "the folder '" + st->pool_ + "' cannot be made";
+        return nullptr;
     }
     st->thr_ = std::thread([s = st.get()] { s->worker(); });
     return st;
@@ -158,6 +161,10 @@ llama_kv_store::~llama_kv_store() {
         if (refs_.find(nm) == refs_.end()) {
             llama_os_file_remove(pool_path(nm).c_str());
         }
+    }
+    if (!pool_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(pool_, ec);
     }
     if (buf_) {
         ggml_backend_buffer_free(buf_);
@@ -572,12 +579,11 @@ void llama_kv_store::copy_rows(size_t il, const job & a, size_t n, bool run, uin
 std::string llama_kv_store::pool_path(const name_t & n) const {
     char buf[48];
     snprintf(buf, sizeof(buf), "seg-%016llx%016llx.kvs", (unsigned long long) n[0], (unsigned long long) n[1]);
-    return (std::filesystem::path(p_.dir) / buf).string();
+    return (std::filesystem::path(pool_) / buf).string();
 }
 
 std::string llama_kv_store::part_path(llama_seq_id seq, uint32_t iseg) const {
-    return (std::filesystem::path(p_.dir) / ("seg-" + std::to_string((long long) getpid()) + "-" +
-            std::to_string((unsigned long long) (uintptr_t) this) + "-" + std::to_string(seq) + "-" + std::to_string(iseg) + ".part")).string();
+    return (std::filesystem::path(pool_) / ("seg-" + std::to_string(seq) + "-" + std::to_string(iseg) + ".part")).string();
 }
 
 bool llama_kv_store::open_part(llama_seq_id seq, uint32_t iseg) {

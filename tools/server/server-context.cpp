@@ -2259,6 +2259,10 @@ private:
         };
         params_base.moe_stream_srv_set = true;
 
+        // the engine's KV pieces (a full saved state names them) next to the saved chats, unless a store directory is given
+        if (!params_base.cache_disk_dir.empty() && params_base.kv_store_dir.empty()) {
+            params_base.kv_store_dir = (std::filesystem::path(params_base.cache_disk_dir) / "kv").string();
+        }
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();

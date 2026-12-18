@@ -1243,6 +1243,10 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// A context with a KV store (--kv-store-dir): the state names the store's files for the finished parts of the KV instead of
+// holding their rows (see llama_state_seq_kv_link); only for a caller that keeps those files with the state
+#define LLAMA_STATE_SEQ_FLAGS_KV_FILES 4
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(

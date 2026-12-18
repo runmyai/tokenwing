@@ -744,6 +744,7 @@ struct server_cache_disk {
         uint64_t    chat_check = 0; // a second, independent hash of the chat id (cd_mix), checked at the lookup and restore
         uint64_t    lora_hash = 0;  // the slot's LoRA set (adapter + scale) when it was saved
         uint64_t    file_size = 0;
+        uint64_t    kv_bytes  = 0;  // its folder of the engine's KV pieces (<name>.kvs): each piece's size / its link count
         int64_t     t_write   = 0;  // the header's write time (us since the epoch); the file's mtime when the header is unreadable
         bool        usable    = false;
         std::string why;            // why it is not usable
@@ -853,6 +854,7 @@ struct server_cache_disk {
 
 private:
     uint64_t total_bytes(const std::string & except) const;
+    uint64_t kv_pool_bytes() const;   // the engine's own KV pieces (DIR/kv), each piece's size / its link count
     size_t   remove_snaps_of(uint64_t chat_hash, int64_t newer_than, const char * reason, uint64_t * bytes = nullptr);
     bool     remove_entry(size_t i, const char * reason);   // false = the file is still there (the entry stays); a file without
                                                              // this tier's magic is never deleted, only dropped from the index

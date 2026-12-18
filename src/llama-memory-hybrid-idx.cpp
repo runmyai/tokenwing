@@ -495,7 +495,7 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
     // the card cache: each sequence's K / V rows in rank order, gathered from the card, RAM and the ring (a restore puts them
     // back); the state call has waited for the device
     if (!kvc.empty() && !partial) {
-        const bool named = kv_store && kv_store->card();
+        const bool named = kv_store && kv_store->card() && (flags & LLAMA_STATE_SEQ_FLAGS_KV_FILES);
         if (named) {
             kv_store->barrier();   // (every block handed over is in its segment; complete segments are in their files)
         }
@@ -606,10 +606,14 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     std::vector<std::array<std::vector<uint8_t>, 2>> rings(kvc.size());
                     std::vector<uint8_t> seg(kv_store->seg_bytes() + 4096);
                     uint8_t * sp = (uint8_t *) GGML_PAD((uintptr_t) seg.data(), 4096);
+                    const int64_t t_r0 = ggml_time_us();
+                    int64_t t_read = 0;
                     for (uint32_t g = 0; g < n_names; ++g) {
+                        const int64_t t_g = ggml_time_us();
                         if (!kv_store->read_named(names[g], sp)) {
                             throw std::runtime_error("a saved KV segment is missing or damaged");
                         }
+                        t_read += ggml_time_us() - t_g;
                         size_t li = 0;
                         for (auto & [il, x] : kvc) {
                             for (int kv = 0; kv < 2; ++kv) {
@@ -637,6 +641,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     }
                     kv_store->set_named(s, names);
                     kv_store_from[s] = n_names*kv_store->seg_blocks();
+                    LLAMA_LOG_INFO("%s: KV restored from %u named segments (%.1f MiB: %.1f ms reading and checking them, %.1f ms in all) + "
+                            "%u rows\n", __func__, n_names, n_names*kv_store->seg_bytes()/1048576.0, t_read/1000.0,
+                            (ggml_time_us() - t_r0)/1000.0, n - r0);
                     kvc_ok[s] = true;
                 }
             }
@@ -992,10 +999,17 @@ void llama_memory_hybrid_idx::kv_store_edit(llama_seq_id seq, llama_pos p0, bool
             continue;
         }
         uint32_t block = 0;
-        if (p0 > 0 && kpool_lay) {
-            // the first block holding a cell at or after p0: the blocks before it keep their cells
-            const auto & cells = kpool_lay->seqs[s].cells;
-            const size_t rank = std::lower_bound(cells.begin(), cells.end(), std::make_pair(p0, 0u)) - cells.begin();
+        if (p0 > 0) {
+            // the first block holding a cell at or after p0: the blocks before it keep their cells. The ranks are the cells in
+            // position order - the layout's, or (a layout a restore has just forgotten) the attention cache's own
+            size_t rank = 0;
+            if (kpool_lay && !kpool_lay->seqs[s].cells.empty()) {
+                const auto & cells = kpool_lay->seqs[s].cells;
+                rank = std::lower_bound(cells.begin(), cells.end(), std::make_pair(p0, 0u)) - cells.begin();
+            } else if ((uint32_t) s < get_mem_attn()->get_n_seq_max()) {
+                const auto & sp = get_mem_attn()->get_cells(s).seq_pos_get(s);
+                rank = (size_t) std::distance(sp.begin(), sp.lower_bound(std::make_pair(p0, 0u)));
+            }
             block = (uint32_t) (rank / kpool);
         }
         kv_store->seq_drop_from(s, block);

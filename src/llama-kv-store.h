@@ -31,7 +31,8 @@ struct ggml_backend_event;
 // Files: a complete segment is one file in the directory, named by a hash of its contents (seg-<name>.kvs), written once and
 // never changed; segments alike (chats that share a start) are one file. A saved chat names its segments and keeps them by
 // hard links in a folder of its own (link_named); the store's own names go when no sequence of it uses them, so a file lives as
-// long as a saved chat or a sequence holds it. A segment still being written by a long prompt is a .part file.
+// long as a saved chat or a sequence holds it. A segment still being written by a long prompt is a .part file. The store's files
+// are in a folder of its own in the directory (<pid>-<n>), removed with the store.
 class llama_kv_store {
 public:
     struct layer {
@@ -192,6 +193,7 @@ private:
     uint64_t           use_clock_ = 0;
 
     std::vector<seq_state> seqs_;
+    std::string            pool_;      // the store's own folder in the directory (its named files and .part files)
     std::map<name_t, int>  refs_;      // the store's own named files: how many of its segments use each (0 = removed)
     std::vector<name_t>    adopted_;   // names adopt() linked in that no segment took (removed at the end)
 

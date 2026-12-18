@@ -2576,6 +2576,62 @@ bool server_cache_disk::read_header(const std::string & path, entry & e, bool wi
     return ok;
 }
 
+// The engine's KV pieces (llama_state_seq_kv_link): a full state names them instead of holding their rows. An entry keeps its
+// pieces by hard links (copies where there are none) in the folder <entry>.kvs next to it; the engine keeps its own in
+// DIR/kv/<pid>-<n>. A piece with k names counts size / k at each, so the sum over the folders is the disk they take; a copy
+// (a folder moved across drives) has one name and counts whole
+static std::string cd_kvs_dir(const std::string & entry_path) {
+    return entry_path + ".kvs";
+}
+
+static uint64_t cd_kvs_share(const std::string & folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    uint64_t s = 0;
+    if (!fs::is_directory(folder, ec)) {
+        return 0;
+    }
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) {
+            continue;
+        }
+        const uint64_t size = it->file_size(ec2);
+        if (ec2) {
+            continue;
+        }
+        const uint64_t links = fs::hard_link_count(it->path(), ec2);
+        s += size / (ec2 || links == 0 ? 1 : links);
+    }
+    return s;
+}
+
+// every file of the folder `from` into `to` (made), by a hard link, else a copy; false when one could not be
+static bool cd_kvs_link_all(const std::string & from, const std::string & to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(to, ec);
+    bool ok = fs::is_directory(to, ec);
+    for (fs::directory_iterator it(from, ec), end; ok && !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) {
+            continue;
+        }
+        const fs::path dst = fs::path(to) / it->path().filename();
+        fs::create_hard_link(it->path(), dst, ec2);
+        if (ec2) {
+            ec2.clear();
+            fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec2);
+        }
+        ok = !ec2;
+    }
+    return ok && !ec;
+}
+
+uint64_t server_cache_disk::kv_pool_bytes() const {
+    return cd_kvs_share((std::filesystem::path(dir) / "kv").string());
+}
+
 bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const config & cfg_in) {
     namespace fs = std::filesystem;
     dir         = dir_in;
@@ -2661,6 +2717,7 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
             e.file_size = 0;
         }
         e.t_write   = mtime_us;
+        e.kv_bytes  = cd_kvs_share(cd_kvs_dir(de.path().string()));
         e.usable    = !ec2 && read_header(de.path().string(), e, true);
         if (e.usable && e.is_snap && mtime_us > e.t_write) {
             e.t_write = mtime_us;   // a snapshot used again has its file time refreshed, not its header
@@ -2676,6 +2733,28 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
     if (ec) {
         SRV_WRN("cache-disk: listing '%s' stopped early: %s\n", dir.c_str(), ec.message().c_str());
     }
+    // the engine's KV pieces: a folder whose entry is gone (deleted while no server ran: the app does that) goes, and so do the
+    // pieces of an engine that is gone (DIR/kv/<pid>-<n>; a piece a saved chat links stays in that chat's folder)
+    {
+        std::error_code ec2;
+        for (fs::directory_iterator d(dir, ec2), end; !ec2 && d != end; d.increment(ec2)) {
+            std::error_code ec3;
+            const std::string fn = d->path().filename().string();
+            if (d->is_directory(ec3) && fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".kvs") == 0 &&
+                    !fs::exists(fs::path(dir) / fn.substr(0, fn.size() - 4), ec3)) {
+                const auto n = fs::remove_all(d->path(), ec3);
+                SRV_INF("cache-disk: removed %s: its entry is gone (%llu files)\n", fn.c_str(), (unsigned long long) n);
+            }
+        }
+        for (fs::directory_iterator d(fs::path(dir) / "kv", ec2), end; !ec2 && d != end; d.increment(ec2)) {
+            std::error_code ec3;
+            long long pid = 0;
+            if (d->is_directory(ec3) && sscanf(d->path().filename().string().c_str(), "%lld-", &pid) == 1 && pid > 0 &&
+                    !cd_pid_alive(pid)) {
+                fs::remove_all(d->path(), ec3);
+            }
+        }
+    }
 
     SRV_INF("cache-disk: %s, limit %.3f GB, %zu entries (%zu usable), %.3f GB on disk\n", dir.c_str(), limit_bytes/1e9,
             index.size(), (size_t) std::count_if(index.begin(), index.end(), [](const entry & e) { return e.usable; }),
@@ -2684,10 +2763,10 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
 }
 
 uint64_t server_cache_disk::total_bytes(const std::string & except) const {
-    uint64_t s = 0;
+    uint64_t s = kv_pool_bytes();
     for (const auto & e : index) {
         if (e.name != except) {
-            s += e.file_size;
+            s += e.file_size + e.kv_bytes;
         }
     }
     return s;
@@ -2743,6 +2822,7 @@ bool server_cache_disk::remove_entry(size_t i, const char * reason) {
         SRV_WRN("cache-disk: could not delete %s (%s): %s - it stays in the index\n", index[i].name.c_str(), reason, ec.message().c_str());
         return false;
     }
+    std::filesystem::remove_all(cd_kvs_dir(path.string()), ec);   // (its KV pieces' links; a piece another name holds stays)
     SRV_INF("cache-disk: deleted %s (%.1f MB, %s)\n", index[i].name.c_str(), index[i].file_size/1e6, reason);
     index.erase(index.begin() + i);
     return true;
@@ -2790,7 +2870,8 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
         }
     }
 
-    const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
+    // (the main state names the engine's KV pieces instead of holding them: linked into the entry's folder below)
+    const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_KV_FILES);
     const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
     // 0 is llama.cpp's answer to an internal error: an empty state would restore "successfully" over the slot's old KV
     if (size_tgt == 0 || (ctx_dft && size_dft == 0)) {
@@ -2833,8 +2914,11 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     total += 8 + size_tgt + 8 + size_dft + 8 + sizeof(CD_END);
     h.total = total;
 
-    if (total > limit_bytes) {
-        SRV_WRN("cache-disk: not saved: the state is %.1f MB, over the %.3f GB limit\n", total/1e6, limit_bytes/1e9);
+    // (the engine's live KV pieces are on the disk already, and a saved state names them: they count, and are never deleted here)
+    const uint64_t kv_live = kv_pool_bytes();
+    if (total + kv_live > limit_bytes) {
+        SRV_WRN("cache-disk: not saved: the state is %.1f MB (+%.1f MB of the chat's KV pieces), over the %.3f GB limit\n", total/1e6,
+                kv_live/1e6, limit_bytes/1e9);
         return false;
     }
 
@@ -2908,7 +2992,8 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
                 return;
             }
             w.stream_begin(size);
-            const size_t got = llama_state_seq_get_data_cb(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE, put_piece, &sink, CD_STATE_PIECE);
+            const size_t got = llama_state_seq_get_data_cb(ctx, id_slot, ctx == ctx_tgt ? LLAMA_STATE_SEQ_FLAGS_KV_FILES :
+                                                           LLAMA_STATE_SEQ_FLAGS_NONE, put_piece, &sink, CD_STATE_PIECE);
             w.stream_end();
             if (w.ok && got != size) {
                 SRV_ERR("cache-disk: the %s state could not be read from the context (%zu of %zu B)\n", what, got, size);
@@ -2948,6 +3033,13 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
         t_close = ggml_time_us() - tp;
     }
     std::error_code ec;
+    // the KV pieces the state names, kept by links in the entry's folder (made under the temp name, renamed with the entry; no
+    // folder when the engine has no KV store)
+    const std::string kvs_tmp = cd_kvs_dir(tmp), kvs_path = cd_kvs_dir(path);
+    const bool has_kvs = w.ok && llama_state_seq_kv_link(ctx_tgt, id_slot, kvs_tmp.c_str());
+    if (!has_kvs) {
+        fs::remove_all(kvs_tmp, ec);
+    }
     if (!w.ok) {
         if (f) {
             fs::remove(tmp, ec);   // only a temp file this save created (one found at that name is another writer's)
@@ -2962,10 +3054,10 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     //    longest ago first in each group, whatever its kind (not the file this save replaces, not the prefix entries it
     //    contains - they go after the rename); an entry that cannot be deleted stays
     const auto counted = [&]() {
-        uint64_t s = 0;
+        uint64_t s = kv_live;
         for (const auto & e : index) {
             if (e.name != name && std::find(contained.begin(), contained.end(), e.name) == contained.end()) {
-                s += e.file_size;
+                s += e.file_size + e.kv_bytes;
             }
         }
         return s;
@@ -3000,6 +3092,7 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     }
     if (counted() + total > limit_bytes) {
         fs::remove(tmp, ec);
+        fs::remove_all(kvs_tmp, ec);
         log_parts("no room");
         SRV_WRN("cache-disk: not saved: %.1f MB do not fit under the %.3f GB limit (entries that cannot be deleted)\n", total/1e6, limit_bytes/1e9);
         return false;
@@ -3014,9 +3107,19 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     if (ec) {
         const std::string msg = ec.message();
         fs::remove(tmp, ec);
+        fs::remove_all(kvs_tmp, ec);
         log_parts("rename failed");
         SRV_ERR("cache-disk: the rename of %s failed (%s); the temp file is deleted, the reply is unchanged\n", name.c_str(), msg.c_str());
         return false;
+    }
+    fs::remove_all(kvs_path, ec);   // (the entry's earlier pieces: a piece the new state names again keeps its link from kvs_tmp)
+    if (has_kvs) {
+        fs::rename(kvs_tmp, kvs_path, ec);
+        if (ec) {
+            SRV_WRN("cache-disk: %s's KV pieces could not be put in place (%s): a restore of it reads the chat again\n", name.c_str(),
+                    ec.message().c_str());
+            fs::remove_all(kvs_tmp, ec);
+        }
     }
     tp = ggml_time_us();
     cd_fsync_dir(dir);
@@ -3039,6 +3142,7 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
     e.chat_check = h.chat_check;
     e.lora_hash  = lora_hash;
     e.file_size = total;
+    e.kv_bytes  = has_kvs ? cd_kvs_share(kvs_path) : 0;
     e.t_write   = h.t_write;
     e.usable    = true;
     e.tokens    = std::move(toks);
@@ -3250,6 +3354,11 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                     return loaded;
                 };
                 if (r.ok && main_len > 0) {
+                    // the KV pieces the state names, from the entry's folder (links or copies) into the engine's own
+                    std::error_code ec_kv;
+                    if (std::filesystem::is_directory(cd_kvs_dir(path), ec_kv)) {
+                        llama_state_kv_adopt(ctx_tgt, cd_kvs_dir(path).c_str());
+                    }
                     main_loaded = load_state(ctx_tgt, main_len);
                 }
                 r.get(drft_len);
@@ -3378,6 +3487,7 @@ int64_t server_cache_disk::erase_chat(const std::string & conv_id, const char * 
             SRV_WRN("cache-disk: could not delete %s: %s\n", cname.c_str(), ec.message().c_str());
             return -1;
         }
+        fs::remove_all(cd_kvs_dir(path), ec);
         SRV_INF("cache-disk: deleted %s (%.1f MB, %s; not in this server's index)\n", cname.c_str(), size/1e6, why);
         return (int64_t) size;
     }
@@ -3416,6 +3526,7 @@ std::pair<size_t, uint64_t> server_cache_disk::clear() {
             SRV_WRN("cache-disk: clear: could not delete %s: %s\n", name.c_str(), ec2.message().c_str());
             continue;
         }
+        fs::remove_all(cd_kvs_dir(it->path().string()), ec2);
         n_files++;
         n_bytes += size;
         index.erase(std::remove_if(index.begin(), index.end(), [&](const entry & e) { return e.name == name; }), index.end());
@@ -3540,7 +3651,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         uint64_t s = 0;
         for (const auto & e : index) {
             if (!is_to(e)) {
-                s += e.file_size;
+                s += e.file_size + e.kv_bytes;
             }
         }
         return s;
@@ -3574,6 +3685,12 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
             res.skipped++;
             continue;
         }
+        // its KV pieces by links in the copy's folder (no copy of their bytes where links work)
+        const std::string kvs_src = cd_kvs_dir((fs::path(dir) / s.name).string());
+        if (fs::is_directory(kvs_src, ec) && !cd_kvs_link_all(kvs_src, cd_kvs_dir(tmp))) {
+            SRV_WRN("cache-disk: fork %s -> %s: %s's KV pieces not all linked: a restore of the copy reads the chat again\n",
+                    lf.c_str(), lt.c_str(), s.name.c_str());
+        }
         while (counted() + staged_bytes + s.file_size > limit_bytes) {
             size_t oldest = SIZE_MAX;
             for (size_t i = 0; i < index.size(); i++) {
@@ -3600,6 +3717,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         }
         if (counted() + staged_bytes + s.file_size > limit_bytes) {
             fs::remove(tmp, ec);
+            fs::remove_all(cd_kvs_dir(tmp), ec);
             SRV_WRN("cache-disk: fork %s -> %s: %s (%.1f MB) not copied: no room under the %.3f GB limit (the rest cannot be deleted)\n",
                     lf.c_str(), lt.c_str(), s.name.c_str(), s.file_size/1e6, limit_bytes/1e9);
             res.skipped++;
@@ -3622,6 +3740,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
     if (n_old < 0) {
         for (const auto & s : st) {
             fs::remove(s.tmp, ec);
+            fs::remove_all(cd_kvs_dir(s.tmp), ec);
         }
         res.failed = true;
         res.replace_failed = true;
@@ -3633,8 +3752,16 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         if (ec) {
             SRV_ERR("cache-disk: fork %s -> %s: the rename of %s failed (%s); not copied\n", lf.c_str(), lt.c_str(), s.e.name.c_str(), ec.message().c_str());
             fs::remove(s.tmp, ec);
+            fs::remove_all(cd_kvs_dir(s.tmp), ec);
             res.skipped++;
             continue;
+        }
+        if (fs::is_directory(cd_kvs_dir(s.tmp), ec)) {
+            fs::remove_all(cd_kvs_dir(s.path), ec);
+            fs::rename(cd_kvs_dir(s.tmp), cd_kvs_dir(s.path), ec);
+            s.e.kv_bytes = ec ? 0 : cd_kvs_share(cd_kvs_dir(s.path));
+        } else {
+            s.e.kv_bytes = 0;
         }
         index.erase(std::remove_if(index.begin(), index.end(), [&](const entry & x) { return x.name == s.e.name; }), index.end());
         res.bytes += s.e.file_size;

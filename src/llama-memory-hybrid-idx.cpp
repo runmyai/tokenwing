@@ -657,7 +657,8 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
             bad += (uint32_t) c[14];
         }
         fprintf(stderr, "llama_kvc: %" PRIu64 " picked blocks looked up in %" PRIu64 " layer calls, %" PRIu64 " fetched from RAM "
-                "(%.2f %%)%s%s\n", look, calls, miss, look ? 100.0*miss/look : 0.0, over ? "; a call had more misses than slots (FAILED)" : "",
+                "(%.2f %%); graphs reading the cells / the cache / a layer image: %" PRIu64 " / %" PRIu64 " / %" PRIu64 "%s%s\n",
+                look, calls, miss, look ? 100.0*miss/look : 0.0, kvc_graphs[0], kvc_graphs[1], kvc_graphs[2], over ? "; a call had more misses than slots (FAILED)" : "",
                 getenv("MOE_STREAM_TEST_KVC_CHECK") ? format("; check: %u rows differ from their cells (%s)", bad, bad ? "FAILED" : "passed").c_str() : "");
     }
     if (!kv_store) {
@@ -1716,7 +1717,7 @@ void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok
     }
 }
 
-int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool stage) const {
+int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool stage, bool layer_major) const {
     if (mem == nullptr || mem->get_kvc_slots() == 0 || !mem->get_kpool_by_order()) {
         return 0;
     }
@@ -1724,10 +1725,14 @@ int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool 
     if (s < 0 || !mem->kvc_seq_ok(s)) {
         return 0;
     }
+    if (!layer_major && ubatch.n_tokens <= 32) {
+        return 1;
+    }
     return stage && mem->get_kvc_stage_k() ? 2 : 1;
 }
 
-void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch) const {
+void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
+        bool fill_each) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(ram_rows->buffer) && ggml_backend_buffer_is_host(info->buffer));
     GGML_ASSERT(ram_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
 
@@ -1759,6 +1764,6 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml
     x[1] = (int32_t) (r_end - (int64_t) mem->get_idx_raw_rows());   // the ranks [r_end - raw_rows, r_end) are in the ring
     x[2] = mem->get_kvc_gen();
     // a layer-by-layer call runs its ubatches again for each layer: the first one fills the layer's image with the ranks before it
-    x[3] = i_cur == 0 && r_beg != INT64_MAX ? (int32_t) r_beg : 0;
+    x[3] = (fill_each || i_cur == 0) && r_beg != INT64_MAX ? (int32_t) r_beg : 0;
 }
 

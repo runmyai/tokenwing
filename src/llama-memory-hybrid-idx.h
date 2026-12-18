@@ -147,6 +147,8 @@ public:
     // the generation the slots' blocks must carry: raised when an edit changes a sequence's blocks, so the next reads fetch
     // what they pick again (the device compares; nothing is cleared)
     int32_t get_kvc_gen() const { return kvc_gen; }
+    // graphs built per reading mode (cells, cache, layer image), for the end-of-run line
+    mutable std::array<uint64_t, 3> kvc_graphs = {};
 
     // Whether pools are kpool consecutive cells in sequence order (qwen4exp) instead of kpool consecutive positions.
     bool get_kpool_by_order() const { return hparams_idx.indexer_kpool_by_order; }
@@ -332,11 +334,17 @@ public:
     // how the ubatch's sparse attention reads K / V: 0 the attention cache's cells; 1 the blocks its tokens pick, made
     // resident in the card cache (the ubatch's one sequence has its K / V in RAM); 2 a layer-by-layer call's image of the
     // layer in rank order (stage: one sparse-attention layer in the graph)
-    int kvc_mode(const llama_ubatch & ubatch, bool stage) const;
+    // stage: the graph can read a layer image (a layer-by-layer call's graph of one sparse-attention layer, or a graph of all
+    // layers - its layers fill the image in turn); replies and short pieces (32 tokens or fewer) outside a layer-by-layer call
+    // read the cache
+    int kvc_mode(const llama_ubatch & ubatch, bool stage, bool layer_major) const;
     // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; stage_rows (I64
     // [n_raw], may be null): its row in the image (its rank); info (I32 [4]): the ubatch's one sequence, the first rank still
     // in the ring, the generation, the rows to fill the image with from RAM (the ranks before the call, at its first ubatch)
-    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch) const;
+    // (fill_each: every ubatch fills the image - a graph of all layers, whose layers share it - not only a layer-by-layer
+    // call's first one)
+    void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
+                       bool fill_each) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

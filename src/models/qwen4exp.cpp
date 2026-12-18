@@ -969,7 +969,7 @@ public:
         mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
                               new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
         if (kvc_ram_rows) {
-            mctx->set_input_kvc(kvc_ram_rows, kvc_stage_rows, kvc_info, ubatch);
+            mctx->set_input_kvc(kvc_ram_rows, kvc_stage_rows, kvc_info, ubatch, !kvc_lm);
         }
     }
 
@@ -995,7 +995,7 @@ public:
         res &= (kvc_ram_rows != nullptr) == (mctx->get_kvc_any());
         // (a layer-by-layer call's graphs, the only ones that read a layer image, are never reused)
         res &= kvc_mode != 2;
-        res &= kvc_mode          == (kvc_ram_rows != nullptr && kvc_fused && mctx->kvc_mode(params.ubatch, false) == 1 ? 1 : 0);
+        res &= kvc_mode          == (kvc_ram_rows != nullptr && kvc_fused && mctx->kvc_mode(params.ubatch, false, false) == 1 ? 1 : 0);
 
         return res;
     }
@@ -1020,6 +1020,7 @@ public:
     ggml_tensor * kvc_ident     = nullptr; // I32 [kpool, n_pool]  a layer image's cells of each block: b*kpool + j
     int  kvc_mode  = 0;     // see llama_memory_hybrid_idx_context::kvc_mode
     bool kvc_fused = false; // the sparse-attention layers can take the fused selection
+    bool kvc_lm    = false; // a layer-by-layer call's graph (its first ubatch alone fills the layer image)
     uint32_t n_top = 0;     // picked blocks per token
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -1144,12 +1145,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
                 n_qsa += (int) il >= lm_il0 && (lm_il1 < 0 || (int) il < lm_il1);
             }
         }
-        // a layer-by-layer call (one layer per graph, the call's ubatches in turn) reads the layer's image; other ubatches the
-        // blocks their tokens pick, through the cache (its fused selection)
-        inp->kvc_mode = mctx_hyb->kvc_mode(ubatch, lm_il1 >= 0 && n_qsa == 1);
+        // prompts read a layer image in rank order with today's kernels: a layer-by-layer call fills it once per layer (one
+        // layer per graph, the call's ubatches in turn), a graph of all layers once per layer and ubatch (its layers take turns,
+        // the stream keeps the order); replies and short pieces read the blocks their tokens pick, through the cache
+        inp->kvc_lm   = lm_il1 >= 0;
+        inp->kvc_mode = mctx_hyb->kvc_mode(ubatch, !inp->kvc_lm || n_qsa == 1, inp->kvc_lm);
         if (inp->kvc_mode == 1 && !inp->kvc_fused) {
             inp->kvc_mode = 0;
         }
+        mctx_hyb->get_mem_idx()->kvc_graphs[inp->kvc_mode]++;
         if (inp->kvc_mode == 2) {
             inp->kvc_stage_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_raw);
             ggml_set_input(inp->kvc_stage_rows);
@@ -1443,6 +1447,25 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? mem->get_kvc_stage_k() : mem->get_kvc_stage_v(), w,
                         inp_kpool->kvc_stage_rows));
             }
+        }
+        static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
+        if (check && inp_kpool->kvc_mode == 2 && inp_kpool->pool_seq >= 0) {
+            // test: the layer image's complete blocks against the attention cache's own cells (the block table), counted in
+            // the cache state's control word 14
+            const auto * mem = inp_kpool->mctx->get_mem_idx();
+            ggml_tensor * chk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+            chk->op     = GGML_OP_TOP_K_MASK;
+            chk->src[2] = inp_kpool->pool_idxs;
+            chk->src[4] = kvc->state;
+            chk->src[5] = inp_kpool->kvc_info;
+            chk->src[8] = mem->get_kvc_stage_k();
+            chk->src[9] = mem->get_kvc_stage_v();
+            chk->op_params[1] = 4;
+            chk->op_params[2] = (int32_t) mem->get_idx_raw_rows();
+            const void * pk = kvc->k_full->data, * pv = kvc->v_full->data;
+            memcpy(&chk->op_params[8],  &pk, sizeof(pk));
+            memcpy(&chk->op_params[10], &pv, sizeof(pv));
+            ggml_build_forward_expand(gf, chk);
         }
     }
 

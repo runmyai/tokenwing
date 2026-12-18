@@ -479,6 +479,39 @@ static __global__ void qsa_kvc_stage_kernel(const int32_t * __restrict__ info, c
     }
 }
 
+// test (MOE_STREAM_TEST_KVC_CHECK): a layer image's complete blocks (ranks below the ubatch's end) against the attention
+// cache's cells of the block table; the rows that differ are counted in the cache state's control word 14
+static __global__ void qsa_kvc_stage_check_kernel(const int32_t * __restrict__ info, const int32_t * __restrict__ tab, int64_t stab,
+        int64_t n_tab, const char * __restrict__ stage_k, const char * __restrict__ stage_v, const char * __restrict__ full_k,
+        const char * __restrict__ full_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t * __restrict__ ctl) {
+    const int64_t r_end = (int64_t) info[1] + ring;
+    const int64_t n_blk = min(n_tab, r_end / kpool);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_blk * kpool; i += (int64_t) gridDim.x * blockDim.x) {
+        const int64_t b = i / kpool, j = i % kpool;
+        const int64_t cell = tab[b * stab + j];
+        bool same = true;
+        for (int64_t x = 0; same && x < k_row; ++x) {
+            same = stage_k[i * k_row + x] == full_k[cell * k_row + x];
+        }
+        for (int64_t x = 0; same && x < v_row; ++x) {
+            same = stage_v[i * v_row + x] == full_v[cell * v_row + x];
+        }
+        if (!same) {
+            atomicAdd(&ctl[14], 1);
+        }
+    }
+}
+
+void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * tab = dst->src[2], * state = dst->src[4], * info = dst->src[5], * sk = dst->src[8], * sv = dst->src[9];
+    const int64_t * full = (const int64_t *) &dst->op_params[8];
+    qsa_kvc_stage_check_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
+        (const int32_t *) tab->data, (int64_t) (tab->nb[1] / sizeof(int32_t)), tab->ne[1], (const char *) sk->data, (const char *) sv->data,
+        (const char *) full[0], (const char *) full[1], (int64_t) sk->nb[1], (int64_t) sv->nb[1], (int32_t) tab->ne[0],
+        ggml_get_op_params_i32(dst, 2), (int32_t *) state->data);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * stage_k = dst->src[8], * stage_v = dst->src[9];
     qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,

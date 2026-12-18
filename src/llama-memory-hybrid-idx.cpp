@@ -1730,7 +1730,7 @@ llama_kvc_layout::llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_
 }
 
 uint32_t llama_kvc_card_slots(uint32_t n_blk) {
-    static const double share = getenv("MOE_STREAM_TEST_KV_CARD_SHARE") ? atof(getenv("MOE_STREAM_TEST_KV_CARD_SHARE")) : 0.25;
+    static const double share = getenv("MOE_STREAM_TEST_KV_CARD_SHARE") ? atof(getenv("MOE_STREAM_TEST_KV_CARD_SHARE")) : 0.5;
     return std::min<uint32_t>(n_blk, std::max<uint32_t>(1024, (uint32_t) (share*n_blk)));
 }
 

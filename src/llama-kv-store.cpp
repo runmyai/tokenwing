@@ -87,9 +87,9 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
     size_t off = 0;
     for (const auto & l : st->layers_) {
         st->lay_off_.push_back(off);
-        st->strip_k_.push_back(kvs_pad(toks*l.k_row, st->align_));
-        st->strip_v_.push_back(kvs_pad(toks*l.v_row, st->align_));
-        off += st->strip_k_.back() + st->strip_v_.back();
+        st->blk_.push_back((size_t) p.kpool*(l.k_row + l.v_row));
+        st->reg_.push_back(kvs_pad(toks*(l.k_row + l.v_row), st->align_));
+        off += st->reg_.back();
     }
     st->seg_bytes_ = off;
     st->n_slots_   = p.n_slots > 0 ? p.n_slots : 2*p.n_seq + 1;
@@ -116,7 +116,9 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
     }
     size_t strip_max = 0;
     for (size_t il = 0; il < st->layers_.size(); ++il) {
-        strip_max = std::max({ strip_max, st->strip_k_[il], st->strip_v_[il] });
+        strip_max = std::max(strip_max, st->reg_[il]);
+        st->scr_k_.resize(std::max(st->scr_k_.size(), toks*st->layers_[il].k_row));
+        st->scr_v_.resize(std::max(st->scr_v_.size(), toks*st->layers_[il].v_row));
     }
     st->staging_.resize(strip_max + st->align_);
     st->stage_ = (uint8_t *) kvs_pad((uintptr_t) st->staging_.data(), st->align_);
@@ -447,12 +449,10 @@ void llama_kv_store::process(batch & bt) {
                 }
                 const auto & L = layers_[il];
                 const size_t nk = (size_t) B*kp*L.k_row, nv = (size_t) B*kp*L.v_row;
-                copy_rows(il, a, B, true, stage_, nullptr);
-                strip_hash(sg, il, 0, stage_);
-                ok = write_bytes(sg.part, stage_, strip_k_[il], k_off(il));
-                copy_rows(il, a, B, true, nullptr, stage_);
-                strip_hash(sg, il, 1, stage_);
-                ok = ok && write_bytes(sg.part, stage_, strip_v_[il], v_off(il));
+                copy_rows(il, a, B, true, scr_k_.data(), scr_v_.data());
+                pack(stage_, il, 0, B, scr_k_.data(), scr_v_.data());
+                strip_hash(sg, il, stage_);
+                ok = write_bytes(sg.part, stage_, reg_[il], lay_off_[il]);
                 bytes += nk + nv;
             }
             if (ok) {
@@ -492,7 +492,8 @@ void llama_kv_store::process(batch & bt) {
             }
             const auto & L = layers_[il];
             const size_t r0 = (size_t) (a.block % B)*kp;
-            copy_rows(il, a, n, contiguous(a), base + k_off(il) + r0*L.k_row, base + v_off(il) + r0*L.v_row);
+            copy_rows(il, a, n, contiguous(a), scr_k_.data(), scr_v_.data());
+            pack(base + lay_off_[il], il, (uint32_t) (r0/kp), (uint32_t) n, scr_k_.data(), scr_v_.data());
             bytes += n*kp*(L.k_row + L.v_row);
         }
         for (size_t j = 0; j < n; ++j) {
@@ -631,14 +632,29 @@ bool llama_kv_store::open_part(llama_seq_id seq, uint32_t iseg) {
     return true;
 }
 
-void llama_kv_store::strip_hash(segment & sg, size_t il, int kv, const uint8_t * data) {
-    const auto & L = layers_[il];
-    const size_t n = (size_t) p_.seg_blocks*p_.kpool*(kv == 0 ? L.k_row : L.v_row);   // (the padding after it is not the segment's)
-    if (sg.strip_h.size() != 4*layers_.size()) {
-        sg.strip_h.assign(4*layers_.size(), 0);
+void llama_kv_store::strip_hash(segment & sg, size_t il, const uint8_t * region) {
+    const size_t n = (size_t) p_.seg_blocks*blk_[il];   // (the padding after it is not the segment's)
+    if (sg.strip_h.size() != 2*layers_.size()) {
+        sg.strip_h.assign(2*layers_.size(), 0);
     }
-    sg.strip_h[4*il + 2*kv + 0] = kvs_hash(data, n, 1);
-    sg.strip_h[4*il + 2*kv + 1] = kvs_hash(data, n, 2);
+    sg.strip_h[2*il + 0] = kvs_hash(region, n, 1);
+    sg.strip_h[2*il + 1] = kvs_hash(region, n, 2);
+}
+
+void llama_kv_store::pack(uint8_t * region, size_t li, uint32_t j0, uint32_t n, const uint8_t * k, const uint8_t * v) const {
+    const size_t kb = (size_t) p_.kpool*layers_[li].k_row, vb = (size_t) p_.kpool*layers_[li].v_row;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (k) { memcpy(region + rel(li, j0 + i, 0), k + (size_t) i*kb, kb); }
+        if (v) { memcpy(region + rel(li, j0 + i, 1), v + (size_t) i*vb, vb); }
+    }
+}
+
+void llama_kv_store::unpack(const uint8_t * region, size_t li, uint32_t j0, uint32_t n, uint8_t * k, uint8_t * v) const {
+    const size_t kb = (size_t) p_.kpool*layers_[li].k_row, vb = (size_t) p_.kpool*layers_[li].v_row;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (k) { memcpy(k + (size_t) i*kb, region + rel(li, j0 + i, 0), kb); }
+        if (v) { memcpy(v + (size_t) i*vb, region + rel(li, j0 + i, 1), vb); }
+    }
 }
 
 llama_kv_store::name_t llama_kv_store::name_of(const segment & sg) const {
@@ -653,8 +669,7 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
     auto & sg = seqs_[seq].segs[iseg];
     if (slot) {
         for (size_t il = 0; il < layers_.size(); ++il) {
-            strip_hash(sg, il, 0, slot + k_off(il));
-            strip_hash(sg, il, 1, slot + v_off(il));
+            strip_hash(sg, il, slot + lay_off_[il]);
         }
     }
     const name_t nm = name_of(sg);
@@ -716,24 +731,23 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
 }
 
 size_t llama_kv_store::read_tmp_bytes(uint32_t n_blocks) const {
-    size_t row = 0;
-    for (const auto & l : layers_) {
-        row = std::max({ row, l.k_row, l.v_row });
+    size_t blk = 0;
+    for (const size_t b : blk_) {
+        blk = std::max(blk, b);
     }
-    return kvs_pad((size_t) n_blocks*p_.kpool*row, align_) + 2*align_;
+    return kvs_pad((size_t) n_blocks*blk, align_) + 2*align_;
 }
 
-bool llama_kv_store::read_rows(size_t li, int kv, uint32_t b, uint32_t n, uint8_t * dst, uint8_t * tmp) const {
-    const uint32_t B = p_.seg_blocks, kp = p_.kpool, iseg = b/B, j = b % B;
+bool llama_kv_store::read_blocks(size_t li, uint32_t b, uint32_t n, uint8_t * dk, uint8_t * dv, uint8_t * tmp) const {
+    const uint32_t B = p_.seg_blocks, iseg = b/B, j = b % B;
     const auto & ss = seqs_[0];
     if (li >= layers_.size() || n == 0 || j + n > B || iseg >= ss.segs.size()) {
         return false;
     }
     const auto &  sg  = ss.segs[iseg];
-    const size_t  row = kv == 0 ? layers_[li].k_row : layers_[li].v_row;
-    const size_t  off = (kv == 0 ? k_off(li) : v_off(li)) + (size_t) j*kp*row, len = (size_t) n*kp*row;
+    const size_t  off = lay_off_[li] + rel(li, j, 0), len = (size_t) n*blk_[li];
     if (sg.slot >= 0) {
-        memcpy(dst, slot_ptr(sg.slot) + off, len);
+        unpack(slot_ptr(sg.slot) + lay_off_[li], li, j, n, dk, dv);
         return true;
     }
     intptr_t fd = sg.part;
@@ -757,7 +771,7 @@ bool llama_kv_store::read_rows(size_t li, int kv, uint32_t b, uint32_t n, uint8_
     if (!llama_os_file_pread(fd, tmp, a1 - a0, a0)) {
         return false;
     }
-    memcpy(dst, tmp + (off - a0), len);
+    unpack(tmp + (off - a0) - rel(li, j, 0), li, j, n, dk, dv);
     return true;
 }
 
@@ -929,8 +943,7 @@ bool llama_kv_store::read_named(const name_t & nm, uint8_t * dst) const {
     segment tmp;   // (the name checked against the bytes: a damaged or foreign file is no segment)
     auto * self = const_cast<llama_kv_store *>(this);
     for (size_t il = 0; il < layers_.size(); ++il) {
-        self->strip_hash(tmp, il, 0, dst + k_off(il));
-        self->strip_hash(tmp, il, 1, dst + v_off(il));
+        self->strip_hash(tmp, il, dst + lay_off_[il]);
     }
     return name_of(tmp) == nm;
 }
@@ -1009,7 +1022,7 @@ bool llama_kv_store::check(std::string & why, const std::function<bool(size_t, s
                     for (int kv = 0; kv < 2; ++kv) {
                         const size_t row = kv == 0 ? L.k_row : L.v_row;
                         const auto & t = kv == 0 ? tk : tv;
-                        const uint8_t * got = src + (kv == 0 ? k_off(il) : v_off(il)) + (size_t) ib*kp*row;
+                        const uint8_t * got = src + lay_off_[il] + rel(il, ib, kv);
                         if ((blk + 1)*kp*row > t.size() || memcmp(got, t.data() + blk*kp*row, kp*row) != 0) {
                             why = "block " + std::to_string(blk) + " layer " + std::to_string(L.il) + (kv == 0 ? " K" : " V") +
                                   " differs from its slot" + (sg.slot >= 0 ? " (RAM)" : " (file)");
@@ -1050,7 +1063,7 @@ bool llama_kv_store::check(std::string & why, const std::function<bool(size_t, s
                             const size_t row = kv == 0 ? L.k_row : L.v_row;
                             dev.resize(row);
                             ggml_backend_tensor_get(kv == 0 ? L.k[c[4]] : L.v[c[4]], dev.data(), (size_t) c[k]*row, row);
-                            const uint8_t * got = src + (kv == 0 ? k_off(il) : v_off(il)) + ((size_t) ib*kp + k)*row;
+                            const uint8_t * got = src + lay_off_[il] + rel(il, ib, kv) + (size_t) k*row;
                             if (memcmp(got, dev.data(), row) != 0) {
                                 why = "sequence " + std::to_string(s) + " block " + std::to_string(blk) + " layer " +
                                       std::to_string(L.il) + (kv == 0 ? " K" : " V") + " differs from cell " + std::to_string(c[k]) +

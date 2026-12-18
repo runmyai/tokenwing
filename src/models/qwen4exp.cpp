@@ -652,6 +652,15 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
+        // the KV on the SSD: the next layer's picks guessed from this state, read ahead while this layer computes
+        if (inp_kpool && n_tokens == 1 && mctx_hyb && mctx_hyb->get_mem_idx()->kv_ssd()) {
+            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_ONE") ? 1 : 2;   // TEST ONLY: the one-layer-early guess alone
+            for (int d = d_max; d >= 1; --d) {   // (two layers early: more time for the reads; one: the closer guess adds what it missed)
+                if (il + d < lm_e) {
+                    build_qsa_readahead(mctx_hyb, inp_kpool, res_hc, inp_pos, sections, il + d, d);
+                }
+            }
+        }
         // TEST ONLY: guesses of a sparse layer's picks from the states of the layers before it (measures a read-ahead's reach)
         static const std::vector<int> kvc_guess_k = [] {
             std::vector<int> v;
@@ -1226,6 +1235,45 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
+void llama_model_qwen4exp::graph::build_qsa_readahead(const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool * inp_kpool, ggml_tensor * res_hc, ggml_tensor * inp_pos, int * sections, int X, int d) {
+    if (inp_kpool->kvc_mode != 1 || inp_kpool->pool_seq < 0 || hparams.dsv4_compress_ratios[X] != (int) inp_kpool->kpool ||
+            mctx_hyb->get_kvc(X) == nullptr) {
+        return;   // (not a sparse layer X, not a reply step through the cache, several sequences)
+    }
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    const int64_t n_pool  = inp_kpool->n_pool;
+    const auto &  LX      = model.layers[X];
+    ggml_tensor * gin = build_hc_mix(res_hc, LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr, LX.hc_attn_down_inject, -1).cur;
+    ggml_tensor * qg  = build_lora_mm(LX.index_q_proj, gin);
+    qg = ggml_reshape_3d(ctx0, qg, idx_dim, n_idx_h, n_tokens);
+    qg = build_norm(qg, LX.index_q_norm, nullptr, LLM_NORM_RMS, -1);
+    qg = ggml_rope_multi(ctx0, qg, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+            ext_factor, attn_factor, beta_fast, beta_slow);
+    if (inp_kpool->k_rot) {
+        qg = ggml_reshape_3d(ctx0, llama_mul_mat_hadamard(ctx0, qg, inp_kpool->k_rot), idx_dim, n_idx_h, n_tokens);
+    }
+    // X's stored pooled keys as they are before X runs (its own new pooled key, if this token completes a block, is in the ring)
+    auto acc = mctx_hyb->get_kpool_access(ctx0, X);
+    ggml_tensor * pooled  = acc.stored_region(inp_kpool->pool_seq, n_pool);
+    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_tensor * score   = ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask);
+    ggml_tensor * top_k   = ggml_top_k(ctx0, score, std::min<int64_t>(n_pool, hparams.indexer_top_k / inp_kpool->kpool));
+    const auto * kvc = mctx_hyb->get_kvc(X);
+    ggml_tensor * pre = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+    pre->op     = GGML_OP_TOP_K_MASK;
+    pre->src[0] = top_k;
+    pre->src[1] = score;
+    pre->src[4] = kvc->state;
+    pre->src[5] = inp_kpool->kvc_info;
+    qwen4exp_kvc_params(pre, mctx_hyb->get_mem_idx(), 6);
+    qwen4exp_kvc_mail(pre, kvc);
+    pre->op_params[11] = d == 2 ? 0 : 1;   // (its read-ahead list)
+    ggml_format_name(pre, "kvc_readahead-%d", X);
+    ggml_build_forward_expand(gf, pre);
+}
+
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,

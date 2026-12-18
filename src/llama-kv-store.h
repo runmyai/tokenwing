@@ -22,8 +22,8 @@ struct ggml_backend_event;
 // is copied once into RAM and written once to a file per sequence. The copies are taken by the store's own thread after
 // the device finished the step that wrote them (device_done), so nothing waits on the token's path.
 //
-// File and RAM layout: segments of seg_blocks blocks; a segment holds, for each layer, the K rows of its seg_blocks*kpool
-// tokens, then their V rows, each strip padded to the direct-I/O alignment. RAM holds whole segments in slots (page-locked
+// File and RAM layout: segments of seg_blocks blocks; a segment holds, for each layer, its blocks one after another, each
+// block's K rows then its V rows (one read fetches a block), the layer's region padded to the direct-I/O alignment. RAM holds whole segments in slots (page-locked
 // where the backend offers it): a sequence's newest segment stays in a slot until it is complete; a complete segment is
 // written in the background (only while the expert reader has nothing in flight) and stays in its slot until a slot is
 // needed (least recently used first).
@@ -104,16 +104,16 @@ public:
     // a segment's bytes by name into dst (seg_bytes(), aligned to 4096), its contents checked against the name
     bool read_named(const name_t & name, uint8_t * dst) const;
     bool named_exists(const name_t & name) const;
-    // the KV on the SSD (sequence 0, the store idle: after barrier() or inside a reply step): the K (kv 0) or V rows of blocks
-    // [b, b + n) of layers[li], one segment, from its RAM slot or its file; tmp: scratch aligned to 4096 of at least
-    // read_tmp_bytes(n) bytes. False: not held (never for a committed block after barrier())
-    bool read_rows(size_t li, int kv, uint32_t b, uint32_t n, uint8_t * dst, uint8_t * tmp) const;
+    // the KV on the SSD (sequence 0, the store idle: after barrier() or inside a reply step): the K rows (into dk) and V rows
+    // (into dv, either may be null) of blocks [b, b + n) of layers[li], one segment, from its RAM slot or its file in one read;
+    // tmp: scratch aligned to 4096 of at least read_tmp_bytes(n) bytes. False: not held (never for a committed block after barrier())
+    bool read_blocks(size_t li, uint32_t b, uint32_t n, uint8_t * dk, uint8_t * dv, uint8_t * tmp) const;
     size_t read_tmp_bytes(uint32_t n_blocks) const;
+    // a segment's bytes (seg_bytes()): layers[li]'s K rows and V rows of all its blocks, each in rank order
+    void unpack_layer(const uint8_t * seg, size_t li, uint8_t * dk, uint8_t * dv) const { unpack(seg + lay_off_[li], li, 0, p_.seg_blocks, dk, dv); }
     // after a restore placed seq's first names.size() segments' blocks: they are held, named and committed (nothing copied again)
     void set_named(llama_seq_id seq, const std::vector<name_t> & names);
     uint32_t seg_blocks() const { return p_.seg_blocks; }
-    // the K (kv 0) or V strip of layers[i] in a segment's bytes
-    size_t strip_off(size_t i, int kv) const { return kv == 0 ? k_off(i) : v_off(i); }
 
     struct stats {
         uint64_t blocks_copied  = 0;
@@ -176,19 +176,24 @@ private:
     bool write_bytes(intptr_t fh, const uint8_t * src, size_t n, uint64_t off);   // in 1 MiB pieces, while the reader is idle
     bool read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst) const;
     bool open_part(llama_seq_id seq, uint32_t iseg);
-    void strip_hash(segment & sg, size_t il, int kv, const uint8_t * data);   // the strip's hashes from its meaningful bytes
+    void strip_hash(segment & sg, size_t il, const uint8_t * region);   // a layer region's hashes from its meaningful bytes
+    // a layer region: block j's K rows at rel(li, j, 0), its V rows at rel(li, j, 1); pack / unpack n blocks from j0 between it and
+    // contiguous K / V rows (null: skipped)
+    size_t rel(size_t li, uint32_t j, int kv) const { return (size_t) j*blk_[li] + (kv ? (size_t) p_.kpool*layers_[li].k_row : 0); }
+    void pack  (uint8_t * region, size_t li, uint32_t j0, uint32_t n, const uint8_t * k, const uint8_t * v) const;
+    void unpack(const uint8_t * region, size_t li, uint32_t j0, uint32_t n, uint8_t * k, uint8_t * v) const;
     name_t name_of(const segment & sg) const;
     bool finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t * slot);   // a complete segment gets its name and file
     void release(segment & sg);                             // the segment's name and .part let go of
     std::string pool_path(const name_t & n) const;
     std::string part_path(llama_seq_id seq, uint32_t iseg) const;
     uint8_t * slot_ptr(int32_t slot) const { return base_ + (size_t) slot*seg_bytes_; }
-    size_t k_off(size_t il) const { return lay_off_[il]; }
-    size_t v_off(size_t il) const { return lay_off_[il] + strip_k_[il]; }
+
 
     params             p_;
     std::vector<layer> layers_;
-    std::vector<size_t> lay_off_, strip_k_, strip_v_;
+    std::vector<size_t> lay_off_, reg_, blk_;   // per layer: its region's offset in a segment, the region's bytes, a block's bytes
+    std::vector<uint8_t> scr_k_, scr_v_;        // (the worker's K / V rows of a run of blocks before they are packed)
     size_t             seg_bytes_ = 0;
     size_t             align_     = 4096;
     uint32_t           n_slots_   = 0;
@@ -196,7 +201,7 @@ private:
     uint8_t *          own_       = nullptr;   // plain aligned RAM
     uint8_t *          base_      = nullptr;
     std::vector<int32_t>   slot_seq_, slot_seg_;   // what each slot holds (-1 = free)
-    std::vector<uint8_t>   staging_;               // one layer's strip of a whole segment on its way to the file
+    std::vector<uint8_t>   staging_;               // one layer's region of a whole segment on its way to the file
     uint8_t *              stage_ = nullptr;
     uint64_t           use_clock_ = 0;
 

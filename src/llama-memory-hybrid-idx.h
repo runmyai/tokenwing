@@ -36,7 +36,8 @@ struct llama_kvc_layer {
     int32_t *     mail   = nullptr;   // the KV on the SSD: the layer's mailbox for the host's reader (page-locked; see the CUDA
                                       // card cache's qsa_kvc_state), null = off
 };
-constexpr uint32_t LLAMA_KVC_MAIL_HDR = 8;
+constexpr uint32_t LLAMA_KVC_MAIL_HDR = 16;
+constexpr uint32_t LLAMA_KVC_PRE_CAP  = 1024;   // a layer's read-ahead list (ggml-cuda QSA_KVC_PRE_CAP)
 
 // The card cache's memory, made before the memory is built (llama_model::create_memory): the sparse-attention layers leave the
 // attention cache only when it exists
@@ -349,6 +350,8 @@ public:
         ggml_tensor * gather_pooled(ggml_tensor * rows) const;                   // pooled keys of the given rows (F32)
         // the first n blocks of sequence s in place, as [dim, 1, n] in the store's type; stored = the scatter's result,
         // so the read follows this call's writes
+        // the stored rows as they are now (no write of this graph before them): a read-ahead of a later layer
+        ggml_tensor * stored_region(llama_seq_id s, int64_t n) const { return region_pooled(pooled, s, n); }
         ggml_tensor * region_pooled(ggml_tensor * stored, llama_seq_id s, int64_t n) const;
 
     private:

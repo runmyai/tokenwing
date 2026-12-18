@@ -2483,6 +2483,10 @@ struct llama_model_qwen4exp : public llama_model_base {
         // TEST ONLY (MOE_STREAM_TEST_KVC_GUESS=1,2,..): a sparse layer's picks also guessed from the state k layers earlier, mixed
         // with its own attention weights (k, that input), recorded as indexer_guess_k<k>-<il> (reply-size ubatches only)
         std::vector<std::pair<int, ggml_tensor *>> qsa_guess_in;
+        // the KV on the SSD, a reply step: sparse layer X's picks guessed from the state of the layer before it (its own weights),
+        // and the guessed blocks the card cache lacks listed for the reader (TOP_K_MASK mode 6) while that layer computes
+        void build_qsa_readahead(const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool,
+                ggml_tensor * res_hc, ggml_tensor * inp_pos, int * sections, int X, int d);
         bool qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const;
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail

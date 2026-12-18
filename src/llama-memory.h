@@ -166,6 +166,8 @@ struct llama_memory_i {
     // device and that a later step may move (the KV card cache's blocks) - the caller hands them over with device_layers_done
     // for every layer
     virtual bool device_pending() const { return false; }
+    // the KV on the SSD (llama-memory-hybrid-idx): a prompt of several tokens must run layer by layer
+    virtual bool kv_ssd() const { return false; }
 
     // the KV store's files of a saved sequence kept by links in dir / brought back from dir before a restore (llama.h)
     virtual bool kv_link(llama_seq_id seq_id, const char * dir) { GGML_UNUSED(seq_id); GGML_UNUSED(dir); return false; }

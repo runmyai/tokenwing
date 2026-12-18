@@ -167,6 +167,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 l.pool_row0 = st.raw_rows;
                 l.ram_k     = (const uint8_t *) x.ram_k->data;
                 l.ram_v     = (const uint8_t *) x.ram_v->data;
+                l.stage_k   = kvc_parts->stage_k;
+                l.stage_v   = kvc_parts->stage_v;
                 kl.push_back(std::move(l));
             }
         }
@@ -223,6 +225,23 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         kvc_owns     = !kvc_parts->keep_full;
         kvc_ok.fill(true);
         GGML_ASSERT(store && kvc_parts->n_ram > 0 && "the card cache needs the indexer's store");
+        if (kvc_parts->ssd) {
+            if (!kv_store || !kvc_stage_k) {
+                GGML_ABORT("the KV on the SSD needs the KV store (a usable --kv-store-dir) and the layer image");
+            }
+            kvc_ssd = true;
+            const int n_w = (int) std::max(2u, std::min(8u, std::thread::hardware_concurrency()/2));
+            kvc_tmp.resize((size_t) n_w + 1);
+            for (auto & t : kvc_tmp) {
+                t.resize(2*kv_store->read_tmp_bytes(kv_store->seg_blocks()) + 4096);
+            }
+            for (int w = 1; w <= n_w; ++w) {
+                kvc_rd_pool.emplace_back([this, w] { kvc_worker(w); });
+            }
+            kvc_rd = std::thread([this] { kvc_reader_loop(); });
+            LLAMA_LOG_INFO("%s: the KV on the SSD: %u card slots and %u RAM slots per layer (%u blocks of the context), %d readers\n",
+                    __func__, kvc_slots, kvc_ram_slots, kvc_blocks, n_w + 1);
+        }
     }
 }
 
@@ -594,6 +613,9 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                         throw std::runtime_error("the card cache rows do not match the restored cells");
                     }
                     if (!named) {
+                        if (kvc_ssd) {   // (its rows would all need a place in memory: read the chat again)
+                            throw std::runtime_error("a state with the KV's rows does not fit the KV on the SSD");
+                        }
                         for (auto & [il, x] : kvc) {
                             kvc_put(x, s, n, io);
                         }
@@ -609,6 +631,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     }
                     std::vector<llama_kv_store::name_t> names(n_names);
                     io.read(names.data(), names.size()*sizeof(names[0]));
+                    kvc_ssd_card_from = n_names*kv_store->seg_blocks();   // (the KV on the SSD: the named blocks stay on the drive)
                     std::vector<std::array<std::vector<uint8_t>, 2>> rings(kvc.size());
                     std::vector<uint8_t> seg(kv_store->seg_bytes() + 4096);
                     uint8_t * sp = (uint8_t *) GGML_PAD((uintptr_t) seg.data(), 4096);
@@ -616,6 +639,13 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     int64_t t_read = 0;
                     for (uint32_t g = 0; g < n_names; ++g) {
                         const int64_t t_g = ggml_time_us();
+                        if (kvc_ssd && (uint64_t) (g + 1)*seg_rows + store->raw_rows <= n) {
+                            // (the KV on the SSD: it stays on the drive, nothing to read; its file must be there)
+                            if (!kv_store->named_exists(names[g])) {
+                                throw std::runtime_error("a saved KV segment is missing");
+                            }
+                            continue;
+                        }
                         if (!kv_store->read_named(names[g], sp)) {
                             throw std::runtime_error("a saved KV segment is missing or damaged");
                         }
@@ -688,12 +718,19 @@ void llama_memory_hybrid_idx::kvc_rows(const kvc_layer & x, llama_seq_id s, uint
         std::vector<uint8_t> card((size_t) lay.n_slots*blk), ring((size_t) R*row);
         ggml_backend_tensor_get(pool, card.data(), (size_t) R*row, card.size());
         ggml_backend_tensor_get(pool, ring.data(), 0, ring.size());
-        std::vector<uint8_t> out;
+        std::vector<uint8_t> out, drv;
         out.reserve(4u << 20);
         for (uint32_t b = r0/kp; b < nb; ++b) {
             const int32_t c = st[lay.page + b], r = st[lay.ram_page + b];
             const uint8_t * src = c >= 0 && st[lay.slot_block + c] == (int32_t) b ? card.data() + (size_t) c*blk :
                                   r >= 0 ? (const uint8_t *) ram->data + (size_t) r*blk : nullptr;
+            if (!src && kvc_ssd) {   // the KV on the SSD: a block on the drive only
+                drv.resize(blk + kv_store->read_tmp_bytes(1) + 4096);
+                uint8_t * tmp = (uint8_t *) GGML_PAD((uintptr_t) drv.data() + blk, 4096);
+                if (kv_store->read_rows(kvc_li_of(x), kv, b, 1, drv.data(), tmp)) {
+                    src = drv.data();
+                }
+            }
             GGML_ASSERT(src != nullptr && "the card cache lost a block");
             out.insert(out.end(), src, src + blk);
             if (out.size() >= (4u << 20)) {
@@ -717,7 +754,8 @@ void llama_memory_hybrid_idx::kvc_place(const kvc_layer & x, int kv, uint32_t n,
         std::vector<uint8_t> & ring) const {
     const uint32_t kp = get_kpool(), R = store->raw_rows, nb = n/kp;
     const llama_kvc_layout lay(kvc_blocks, kvc_slots, kvc_ram_slots);
-    const uint32_t ram_end = std::min(nb, lay.n_ram_slots)*kp, full_end = nb*kp, e = r0 + cnt;
+    // (the KV on the SSD: no RAM; the blocks from kvc_ssd_card_from on into card slots 0.., the ones before stay on the drive)
+    const uint32_t ram_end = kvc_ssd ? std::min(nb, kvc_ssd_card_from)*kp : std::min(nb, lay.n_ram_slots)*kp, full_end = nb*kp, e = r0 + cnt;
     if ((full_end - ram_end)/kp > lay.n_slots) {
         throw std::runtime_error("the card cache cannot hold the restored blocks");
     }
@@ -727,7 +765,7 @@ void llama_memory_hybrid_idx::kvc_place(const kvc_layer & x, int kv, uint32_t n,
     if (ring.empty()) {
         ring.assign((size_t) R*row, 0);
     }
-    if (r0 < ram_end) {
+    if (r0 < ram_end && !kvc_ssd) {
         const uint32_t re = std::min(e, ram_end);
         memcpy((uint8_t *) ram->data + (size_t) r0*row, src, (size_t) (re - r0)*row);
     }
@@ -759,7 +797,8 @@ void llama_memory_hybrid_idx::kvc_put(const kvc_layer & x, llama_seq_id s, uint3
 void llama_memory_hybrid_idx::kvc_put_end(const kvc_layer & x, uint32_t n, std::vector<uint8_t> * ring) {
     const uint32_t kp = get_kpool(), nb = n/kp;
     const llama_kvc_layout lay(kvc_blocks, kvc_slots, kvc_ram_slots);
-    const uint32_t n_in_ram = std::min(nb, lay.n_ram_slots), n_in_card = nb - n_in_ram;
+    // (the KV on the SSD: "in RAM" = the blocks left on the drive, their tables say neither place; every RAM slot is free)
+    const uint32_t n_in_ram = kvc_ssd ? std::min(nb, kvc_ssd_card_from) : std::min(nb, lay.n_ram_slots), n_in_card = nb - n_in_ram;
     for (int kv = 0; kv < 2; ++kv) {
         if (ring[kv].empty()) {
             ring[kv].assign((size_t) store->raw_rows*(kv == 0 ? x.ram_k : x.ram_v)->nb[1], 0);
@@ -772,14 +811,15 @@ void llama_memory_hybrid_idx::kvc_put_end(const kvc_layer & x, uint32_t n, std::
     ggml_backend_tensor_get(x.state, ctl, 0, sizeof(ctl));
     memcpy(st.data() + 4, ctl + 4, 6*sizeof(int32_t));
     st[0] = ctl[0];
-    for (uint32_t b = 0; b < n_in_ram; ++b) {
+    const uint32_t ram_used = kvc_ssd ? 0 : n_in_ram;
+    for (uint32_t b = 0; b < ram_used; ++b) {
         st[lay.ram_page + b]  = (int32_t) b;
         st[lay.ram_block + b] = (int32_t) b;
     }
-    for (uint32_t i = 0; i < lay.n_ram_slots - n_in_ram; ++i) {
-        st[lay.ram_free + i] = (int32_t) (n_in_ram + i);
+    for (uint32_t i = 0; i < lay.n_ram_slots - ram_used; ++i) {
+        st[lay.ram_free + i] = (int32_t) (ram_used + i);
     }
-    st[13] = (int32_t) (lay.n_ram_slots - n_in_ram);
+    st[13] = (int32_t) (lay.n_ram_slots - ram_used);
     for (uint32_t c = 0; c < n_in_card; ++c) {
         st[lay.page + n_in_ram + c] = (int32_t) c;
         st[lay.slot_block + c]      = (int32_t) (n_in_ram + c);
@@ -788,7 +828,7 @@ void llama_memory_hybrid_idx::kvc_put_end(const kvc_layer & x, uint32_t n, std::
     ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
     // the KV store copies the restored blocks from these slots (they are committed again all at once)
     for (uint32_t b = 0; b < lay.n_blk; ++b) {
-        x.where[b] = b < n_in_ram ? -1 - (int32_t) b : b < nb ? (int32_t) (b - n_in_ram) : INT32_MIN;
+        x.where[b] = b < n_in_ram ? (kvc_ssd ? INT32_MIN : -1 - (int32_t) b) : b < nb ? (int32_t) (b - n_in_ram) : INT32_MIN;
     }
 }
 
@@ -919,6 +959,24 @@ int64_t kpool_rank(const std::vector<std::pair<llama_pos, uint32_t>> & cells, ll
 }
 
 llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
+    if (kvc_ssd) {
+        kvc_rd_stop = true;
+        {
+            std::lock_guard<std::mutex> lk(kvc_rd_m);
+        }
+        kvc_rd_cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(kvc_job_m);
+            kvc_job_gen++;
+        }
+        kvc_job_cv.notify_all();
+        if (kvc_rd.joinable()) {
+            kvc_rd.join();
+        }
+        for (auto & t : kvc_rd_pool) {
+            t.join();
+        }
+    }
     if (!kvc.empty()) {
         // the card cache's counters, summed over the layers (control words 3: a call had more misses than slots, 4-9: misses,
         // lookups, calls)
@@ -983,6 +1041,188 @@ void llama_memory_hybrid_idx::device_done() {
     if (kv_store) {
         kv_store->device_done();
     }
+    if (kvc_ssd) {
+        kvc_step(false);
+    }
+}
+
+uint8_t * llama_memory_hybrid_idx::kvc_buf(int w, int which) const {
+    const auto & t = kvc_tmp[(size_t) w];
+    uint8_t * a = (uint8_t *) GGML_PAD((uintptr_t) t.data(), 4096);
+    return which == 0 ? a : a + GGML_PAD(kv_store->read_tmp_bytes(kv_store->seg_blocks()), 4096);
+}
+
+size_t llama_memory_hybrid_idx::kvc_li_of(const kvc_layer & x) const {
+    size_t li = 0;
+    for (const auto & [l, y] : kvc) {
+        if (&y == &x) {
+            return li;
+        }
+        li++;
+    }
+    return SIZE_MAX;
+}
+
+size_t llama_memory_hybrid_idx::kvc_li(int32_t il) const {
+    size_t li = 0;
+    for (const auto & [l, x] : kvc) {
+        if (l == il) {
+            return li;
+        }
+        li++;
+    }
+    return SIZE_MAX;
+}
+
+// fn(i, w) for i in [0, n) on the workers and the caller (w: who runs it, 0 = the caller); returns when all have run
+void llama_memory_hybrid_idx::kvc_par(int n, const std::function<void(int, int)> & fn) {
+    if (n <= 0) {
+        return;
+    }
+    if (n == 1 || kvc_rd_pool.empty()) {
+        for (int i = 0; i < n; ++i) {
+            fn(i, 0);
+        }
+        return;
+    }
+    uint64_t gen;
+    {
+        std::lock_guard<std::mutex> lk(kvc_job_m);
+        gen          = ++kvc_job_gen;
+        kvc_job_fn   = fn;
+        kvc_job_n    = n;
+        kvc_job_left = n;
+        kvc_job_ctr  = gen << 32;
+    }
+    kvc_job_cv.notify_all();
+    for (;;) {
+        uint64_t c = kvc_job_ctr.load();
+        if ((c >> 32) != (gen & 0xffffffffu) || (uint32_t) c >= (uint32_t) n) {
+            break;
+        }
+        if (kvc_job_ctr.compare_exchange_weak(c, c + 1)) {
+            fn((int) (uint32_t) c, 0);
+            kvc_job_left--;
+        }
+    }
+    while (kvc_job_left.load() > 0) {
+        std::this_thread::yield();
+    }
+}
+
+void llama_memory_hybrid_idx::kvc_worker(int w) {
+    uint64_t seen = 0;
+    for (;;) {
+        std::function<void(int, int)> fn;
+        uint64_t gen = 0;
+        int n = 0;
+        {
+            std::unique_lock<std::mutex> lk(kvc_job_m);
+            kvc_job_cv.wait(lk, [&] { return kvc_rd_stop.load() || kvc_job_gen != seen; });
+            if (kvc_rd_stop) {
+                return;
+            }
+            seen = gen = kvc_job_gen;
+            fn = kvc_job_fn;
+            n  = kvc_job_n;
+        }
+        for (;;) {   // (an index of this generation only: a late worker never runs a newer job's index with this function)
+            uint64_t c = kvc_job_ctr.load();
+            if ((c >> 32) != (gen & 0xffffffffu) || (uint32_t) c >= (uint32_t) n) {
+                break;
+            }
+            if (kvc_job_ctr.compare_exchange_weak(c, c + 1)) {
+                fn((int) (uint32_t) c, w);
+                kvc_job_left--;
+            }
+        }
+    }
+}
+
+void llama_memory_hybrid_idx::kvc_step(bool on) {
+    if (on && !kvc_rd_on.exchange(true)) {
+        {
+            std::lock_guard<std::mutex> lk(kvc_rd_m);
+        }
+        kvc_rd_cv.notify_one();
+    } else if (!on) {
+        kvc_rd_on = false;
+    }
+}
+
+// While a reply step runs: every layer's mailbox; a new list's blocks read into their RAM slots, then the answer
+void llama_memory_hybrid_idx::kvc_reader_loop() {
+    const uint32_t kp = get_kpool();
+    std::vector<int32_t> seen(kvc.size(), 0);
+    std::vector<int> todo;
+    while (!kvc_rd_stop) {
+        if (!kvc_rd_on.load()) {
+            std::unique_lock<std::mutex> lk(kvc_rd_m);
+            kvc_rd_cv.wait_for(lk, std::chrono::milliseconds(2), [&] { return kvc_rd_stop.load() || kvc_rd_on.load(); });
+            continue;
+        }
+        bool any = false;
+        size_t li = 0;
+        for (auto & [il, x] : kvc) {
+            volatile int32_t * vm = x.mail;
+            const int32_t seq = vm[0];
+            if (seq != seen[li]) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const int n = vm[1];
+                todo.clear();
+                for (int k = 0; k < n; ++k) {
+                    if (vm[LLAMA_KVC_MAIL_HDR + 2*k] >= 0) {
+                        todo.push_back(k);
+                    }
+                }
+                const kvc_layer & L = x;
+                const size_t lidx = li;
+                const int32_t ilc = il;   // (a structured binding is not captured by a lambda before C++20)
+                kvc_par((int) todo.size(), [&](int i, int w) {
+                    const int k = todo[(size_t) i];
+                    const int32_t b = vm[LLAMA_KVC_MAIL_HDR + 2*k], r = vm[LLAMA_KVC_MAIL_HDR + 2*k + 1];
+                    for (int kv = 0; kv < 2; ++kv) {
+                        ggml_tensor * ram = kv == 0 ? L.ram_k : L.ram_v;
+                        uint8_t * dst = (uint8_t *) ram->data + (size_t) r*kp*ram->nb[1];
+                        if (!kv_store->read_rows(lidx, kv, (uint32_t) b, 1, dst, kvc_buf(w, 0))) {
+                            GGML_ABORT("the KV on the SSD: block %d of layer %d cannot be read from the drive", b, ilc);
+                        }
+                    }
+                });
+                std::atomic_thread_fence(std::memory_order_release);
+                vm[2] = seq;
+                seen[li] = seq;
+                any = true;
+            }
+            li++;
+        }
+        if (!any) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+// A prompt's layer image of layer il: ranks [0, n_ranks) of the complete blocks, read from the drive a segment's strip at a time
+// (the store's copies of earlier layers are done first: the image is shared by the layers)
+void llama_memory_hybrid_idx::kvc_host_fill(int32_t il, uint32_t n_ranks) {
+    if (!kvc_ssd || n_ranks == 0) {
+        return;
+    }
+    kv_store->barrier();
+    const size_t li = kvc_li(il);
+    GGML_ASSERT(li != SIZE_MAX);
+    const uint32_t kp = get_kpool(), B = kv_store->seg_blocks(), nb = n_ranks/kp, n_seg = (nb + B - 1)/B;
+    kvc_par((int) (2*n_seg), [&](int i, int w) {
+        const uint32_t s = (uint32_t) i/2, b0 = s*B, n = std::min(B, nb - b0);
+        const int kv = i % 2;
+        ggml_tensor * stage = kv == 0 ? kvc_stage_k : kvc_stage_v;
+        const size_t row = stage->nb[1];
+        uint8_t * dst = kvc_buf(w, 1);
+        if (!kv_store->read_rows(li, kv, b0, n, dst, kvc_buf(w, 0))) {
+            GGML_ABORT("the KV on the SSD: blocks %u-%u of layer %d cannot be read from the drive", b0, b0 + n - 1, il);
+        }
+        ggml_backend_tensor_set(stage, dst, (size_t) b0*kp*row, (size_t) n*kp*row);
+    });
 }
 
 void llama_memory_hybrid_idx::device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) {
@@ -1903,7 +2143,7 @@ static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay) 
 
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
         uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
-        std::function<void()> sync) {
+        std::function<void()> sync, bool ssd_ok) {
     static const bool test_off = getenv("MOE_STREAM_TEST_NO_KV_CACHE") && atoi(getenv("MOE_STREAM_TEST_NO_KV_CACHE")) != 0;
     const auto & hp = model.hparams;
     if (test_off || no_alloc || !offload || !flash_attn || n_seq_max != 1 || !sync || model.arch != LLM_ARCH_QWEN4EXP ||
@@ -1954,8 +2194,16 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
         n_slots = std::min<uint32_t>(n_blk, std::max(1, atoi(e)));
     }
-    // every block lives in one place: the card holds n_slots of them, RAM the rest
-    const uint32_t n_ram_slots = n_blk - n_slots;
+    // every block lives in one place: the card holds n_slots of them, RAM the rest. The KV on the SSD (it needs the KV store,
+    // which keeps every block on the drive): the card holds a few of them, RAM slots only carry the blocks on their way in
+    // (a step's list and more), the rest is on the drive. TEST ONLY for now: MOE_STREAM_TEST_KV_SSD_SLOTS=<card slots per layer>
+    static const int ssd_slots = getenv("MOE_STREAM_TEST_KV_SSD_SLOTS") ? atoi(getenv("MOE_STREAM_TEST_KV_SSD_SLOTS")) : 0;
+    const bool ssd = ssd_ok && ssd_slots > 0;
+    if (ssd) {
+        n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, (uint32_t) ssd_slots));   // (at least four steps' picks)
+    }
+    const uint32_t n_ram_slots = ssd ? std::min<uint32_t>(n_blk, std::min(n_slots, LLAMA_KVC_MISS_CAP) + 512) : n_blk - n_slots;
+    p->ssd = ssd;
     const llama_kvc_layout lay(n_blk, n_slots, n_ram_slots);
 
     // the RAM: one page-locked buffer for every layer's K and V block slots
@@ -1964,7 +2212,8 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     size_t ram_bytes = 0;
     for (int32_t il : ls) {
         const size_t rows = std::max<size_t>(1, (size_t) n_ram_slots*kpool);
-        ram_bytes += GGML_PAD(rows*row_k(il), 256) + GGML_PAD(rows*row_v(il), 256) + GGML_PAD((size_t) n_blk*sizeof(int32_t), 256);
+        ram_bytes += GGML_PAD(rows*row_k(il), 256) + GGML_PAD(rows*row_v(il), 256) + GGML_PAD((size_t) n_blk*sizeof(int32_t), 256) +
+                     (ssd ? GGML_PAD((LLAMA_KVC_MAIL_HDR + 2*(size_t) lay.n_miss)*sizeof(int32_t), 256) : 0);
     }
     ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(host_buft, ram_bytes));
     if (!host || ggml_backend_buffer_get_type(host.get()) != host_buft) {
@@ -2001,6 +2250,11 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
         x.where = (int32_t *) (base + off);   // (the device writes it through the same address: the buffer is mapped)
         std::fill(x.where, x.where + n_blk, INT32_MIN);
         off += GGML_PAD((size_t) n_blk*sizeof(int32_t), 256);
+        if (ssd) {
+            x.mail = (int32_t *) (base + off);
+            std::fill(x.mail, x.mail + LLAMA_KVC_MAIL_HDR + 2*(size_t) lay.n_miss, 0);
+            off += GGML_PAD((LLAMA_KVC_MAIL_HDR + 2*(size_t) lay.n_miss)*sizeof(int32_t), 256);
+        }
         p->layers[il] = x;
     }
     // one layer image for a long prompt's layer-by-layer call (the layers' rows alike, as Qwen4's are)
@@ -2121,7 +2375,7 @@ int llama_memory_hybrid_idx_context::kvc_mode(const llama_ubatch & ubatch, bool 
 }
 
 void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,
-        bool fill_each) const {
+        bool fill_each, int32_t layer) const {
     GGML_ASSERT(ggml_backend_buffer_is_host(info->buffer) && (!stage_rows || ggml_backend_buffer_is_host(stage_rows->buffer)));
     GGML_ASSERT(!stage_rows || stage_rows->ne[0] == (int64_t) get_n_raw(*ubatch));
 
@@ -2156,5 +2410,12 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * stage_rows, gg
     // the ranks this ubatch writes: [x[4], x[5]) (one sequence: consecutive); the blocks they complete get a home after the writes
     x[4] = r_beg != INT64_MAX ? (int32_t) r_beg : 0;
     x[5] = (int32_t) r_end;
+    // the KV on the SSD: the image's blocks on the drive are read before the graph (the card fills those in its slots, the ring)
+    if (stage_rows && x[3] > 0 && mem->kv_ssd()) {
+        if (layer < 0) {
+            GGML_ABORT("the KV on the SSD needs one sparse-attention layer per prompt graph (a layer-by-layer prompt)");
+        }
+        mem->kvc_host_fill(layer, (uint32_t) x[3]);
+    }
 }
 

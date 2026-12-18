@@ -162,6 +162,10 @@ llama_kv_store::~llama_kv_store() {
             llama_os_file_remove(pool_path(nm).c_str());
         }
     }
+    for (auto & [nm, fd] : fds_) {
+        llama_os_file_close(fd);
+    }
+    fds_.clear();
     if (!pool_.empty()) {
         std::error_code ec;
         std::filesystem::remove_all(pool_, ec);
@@ -555,6 +559,21 @@ void llama_kv_store::copy_rows(size_t il, const job & a, size_t n, bool run, uin
         if (w == INT32_MIN) {
             GGML_ABORT("the KV store: block %u of layer %d was never placed by the card cache", a.block + (uint32_t) i, L.il);
         }
+        if (w == INT32_MIN + 1) {   // a prompt's block in its layer image (rows = ranks): consecutive blocks in one read
+            size_t m = 1;
+            while (i + m < n && L.where[a.block + i + m] == w) {
+                m++;
+            }
+            for (int kv = 0; kv < 2; ++kv) {
+                uint8_t * d = kv == 0 ? dk : dv;
+                const size_t row = kv == 0 ? L.k_row : L.v_row;
+                if (d) {
+                    ggml_backend_tensor_get(kv == 0 ? L.stage_k : L.stage_v, d + i*kp*row, (size_t) (a.block + i)*kp*row, m*kp*row);
+                }
+            }
+            i += m;
+            continue;
+        }
         const int32_t step = w >= 0 ? 1 : -1;   // (RAM slot r is -1 - r: the next slot is one lower)
         size_t m = 1;
         while (i + m < n && L.where[a.block + i + m] == w + step*(int32_t) m) {
@@ -671,6 +690,14 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
             sg.has_name = false;
             if (--refs_[old] <= 0) {
                 refs_.erase(old);
+                {
+                    std::lock_guard<std::mutex> lk(fd_mtx_);
+                    auto it = fds_.find(old);
+                    if (it != fds_.end()) {
+                        llama_os_file_close(it->second);
+                        fds_.erase(it);
+                    }
+                }
                 llama_os_file_remove(pool_path(old).c_str());
             }
         }
@@ -685,6 +712,52 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
         std::lock_guard<std::mutex> lk(mtx_);
         st_.segs_written++;
     }
+    return true;
+}
+
+size_t llama_kv_store::read_tmp_bytes(uint32_t n_blocks) const {
+    size_t row = 0;
+    for (const auto & l : layers_) {
+        row = std::max({ row, l.k_row, l.v_row });
+    }
+    return kvs_pad((size_t) n_blocks*p_.kpool*row, align_) + 2*align_;
+}
+
+bool llama_kv_store::read_rows(size_t li, int kv, uint32_t b, uint32_t n, uint8_t * dst, uint8_t * tmp) const {
+    const uint32_t B = p_.seg_blocks, kp = p_.kpool, iseg = b/B, j = b % B;
+    const auto & ss = seqs_[0];
+    if (li >= layers_.size() || n == 0 || j + n > B || iseg >= ss.segs.size()) {
+        return false;
+    }
+    const auto &  sg  = ss.segs[iseg];
+    const size_t  row = kv == 0 ? layers_[li].k_row : layers_[li].v_row;
+    const size_t  off = (kv == 0 ? k_off(li) : v_off(li)) + (size_t) j*kp*row, len = (size_t) n*kp*row;
+    if (sg.slot >= 0) {
+        memcpy(dst, slot_ptr(sg.slot) + off, len);
+        return true;
+    }
+    intptr_t fd = sg.part;
+    if (fd < 0 && sg.has_name) {
+        std::lock_guard<std::mutex> lk(fd_mtx_);
+        auto it = fds_.find(sg.name);
+        if (it == fds_.end()) {
+            bool direct = false;
+            const intptr_t f = llama_os_file_open_rw(pool_path(sg.name).c_str(), direct);
+            if (f < 0) {
+                return false;
+            }
+            it = fds_.emplace(sg.name, f).first;
+        }
+        fd = it->second;
+    }
+    if (fd < 0) {
+        return false;
+    }
+    const size_t a0 = off/align_*align_, a1 = kvs_pad(off + len, align_);
+    if (!llama_os_file_pread(fd, tmp, a1 - a0, a0)) {
+        return false;
+    }
+    memcpy(dst, tmp + (off - a0), len);
     return true;
 }
 
@@ -704,6 +777,14 @@ void llama_kv_store::release(segment & sg) {
         sg.has_name = false;
         if (--refs_[sg.name] <= 0) {
             refs_.erase(sg.name);
+            {
+                std::lock_guard<std::mutex> lk(fd_mtx_);
+                auto it = fds_.find(sg.name);
+                if (it != fds_.end()) {
+                    llama_os_file_close(it->second);
+                    fds_.erase(it);
+                }
+            }
             llama_os_file_remove(pool_path(sg.name).c_str());
         }
     }
@@ -834,6 +915,11 @@ bool llama_kv_store::adopt(const std::string & dir) {
         }
     }
     return ok && !ec;
+}
+
+bool llama_kv_store::named_exists(const name_t & nm) const {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(pool_path(nm), ec);
 }
 
 bool llama_kv_store::read_named(const name_t & nm, uint8_t * dst) const {

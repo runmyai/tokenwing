@@ -50,6 +50,8 @@ public:
         size_t                     pool_row0 = 0;
         const uint8_t *            ram_k  = nullptr;
         const uint8_t *            ram_v  = nullptr;
+        ggml_tensor *              stage_k = nullptr;   // a prompt's layer image (rows = ranks): where[] INT32_MIN + 1
+        ggml_tensor *              stage_v = nullptr;
     };
 
     struct params {
@@ -101,6 +103,12 @@ public:
     bool adopt(const std::string & dir);
     // a segment's bytes by name into dst (seg_bytes(), aligned to 4096), its contents checked against the name
     bool read_named(const name_t & name, uint8_t * dst) const;
+    bool named_exists(const name_t & name) const;
+    // the KV on the SSD (sequence 0, the store idle: after barrier() or inside a reply step): the K (kv 0) or V rows of blocks
+    // [b, b + n) of layers[li], one segment, from its RAM slot or its file; tmp: scratch aligned to 4096 of at least
+    // read_tmp_bytes(n) bytes. False: not held (never for a committed block after barrier())
+    bool read_rows(size_t li, int kv, uint32_t b, uint32_t n, uint8_t * dst, uint8_t * tmp) const;
+    size_t read_tmp_bytes(uint32_t n_blocks) const;
     // after a restore placed seq's first names.size() segments' blocks: they are held, named and committed (nothing copied again)
     void set_named(llama_seq_id seq, const std::vector<name_t> & names);
     uint32_t seg_blocks() const { return p_.seg_blocks; }
@@ -194,6 +202,8 @@ private:
 
     std::vector<seq_state> seqs_;
     std::string            pool_;      // the store's own folder in the directory (its named files and .part files)
+    mutable std::mutex     fd_mtx_;    // the named files open for reads (read_rows), closed when the name goes
+    mutable std::map<name_t, intptr_t> fds_;
     std::map<name_t, int>  refs_;      // the store's own named files: how many of its segments use each (0 = removed)
     std::vector<name_t>    adopted_;   // names adopt() linked in that no segment took (removed at the end)
 

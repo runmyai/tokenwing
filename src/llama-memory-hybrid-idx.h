@@ -4,7 +4,12 @@
 #include "llama-kv-store.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <vector>
 
@@ -26,8 +31,12 @@ struct llama_kvc_layer {
     ggml_tensor * k_full = nullptr;   // the attention cache's own K / V, kept only for a test that compares (else null)
     ggml_tensor * v_full = nullptr;
     int32_t *     where  = nullptr;   // per block, page-locked RAM the device writes: the slot it gave the block when it was made
-                                      // (>= 0 card slot, -1 - r RAM slot r, INT32_MIN none) - what the KV store copies from
+                                      // (>= 0 card slot, -1 - r RAM slot r, INT32_MIN none, INT32_MIN + 1 the layer image of a
+                                      // prompt) - what the KV store copies from
+    int32_t *     mail   = nullptr;   // the KV on the SSD: the layer's mailbox for the host's reader (page-locked; see the CUDA
+                                      // card cache's qsa_kvc_state), null = off
 };
+constexpr uint32_t LLAMA_KVC_MAIL_HDR = 8;
 
 // The card cache's memory, made before the memory is built (llama_model::create_memory): the sparse-attention layers leave the
 // attention cache only when it exists
@@ -42,6 +51,7 @@ struct llama_kvc_parts {
     uint32_t                             n_ram    = 0;   // the context's cells (ranks)
     uint32_t                             n_ram_slots = 0;   // RAM slots: the blocks the card does not hold
     bool                                 keep_full = false;   // test (MOE_STREAM_TEST_KVC_KEEP_FULL): the attention cache keeps its K / V
+    bool                                 ssd = false;   // the KV on the SSD: a small card cache, RAM slots only carry blocks in
     std::function<void()>                sync;   // the context's synchronize (llama_memory_params::device_sync)
 };
 
@@ -62,7 +72,7 @@ uint32_t llama_kvc_card_slots(uint32_t n_blk);
 // several sequences, page-locked RAM or device memory not to be had (the layers then keep their attention cache)
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
         uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
-        std::function<void()> sync);
+        std::function<void()> sync, bool ssd_ok = false);
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
@@ -281,6 +291,38 @@ private:
     // on (seq < 0: every sequence); full = they come back all at once (a restore, a copy)
     void kv_store_edit(llama_seq_id seq, llama_pos p0, bool full);
 
+    // The KV on the SSD (kvc_ssd): every complete block is on the drive (the store), the card holds a small cache, RAM slots
+    // only carry blocks on their way in. A reply step's lookup lists the blocks it found on neither (the layer's mailbox,
+    // llama_kvc_layer::mail) and waits on the card; the reader thread reads them into their RAM slots (worker threads in
+    // parallel) and answers. A prompt's layer image is filled from the drive before its layer's graph (kvc_host_fill)
+    bool                     kvc_ssd = false;
+    uint32_t                 kvc_ssd_card_from = 0;   // a restore: the first block placed in the card (the ones before stay on the drive)
+    std::atomic<bool>        kvc_rd_on   { false };   // a reply step is running: the reader watches the mailboxes
+    std::atomic<bool>        kvc_rd_stop { false };
+    std::thread              kvc_rd;
+    std::vector<std::thread> kvc_rd_pool;
+    std::mutex               kvc_rd_m;
+    std::condition_variable  kvc_rd_cv;
+    std::mutex               kvc_job_m;            // a parallel job (kvc_par): its function, size and generation
+    std::condition_variable  kvc_job_cv;
+    std::function<void(int, int)> kvc_job_fn;
+    int                      kvc_job_n = 0;
+    uint64_t                 kvc_job_gen = 0;
+    std::atomic<uint64_t>    kvc_job_ctr { 0 };    // (generation << 32) | the next index
+    std::atomic<int>         kvc_job_left { 0 };
+    std::vector<std::vector<uint8_t>> kvc_tmp;     // per worker (0 = the caller): two aligned buffers in one
+    void kvc_par(int n, const std::function<void(int i, int w)> & fn);
+    void kvc_worker(int w);
+    void kvc_reader_loop();
+    uint8_t * kvc_buf(int w, int which) const;     // worker w's aligned buffer (0 the read's, 1 the rows')
+    size_t    kvc_li(int32_t il) const;            // the layer's index among the card cache's (= the store's)
+    size_t    kvc_li_of(const kvc_layer & x) const;
+public:
+    bool kv_ssd() const override { return kvc_ssd; }
+    void kvc_step(bool on);                                  // a reply step starts (true) / the device is done (false)
+    void kvc_host_fill(int32_t il, uint32_t n_ranks);         // a prompt's layer image: ranks [0, n_ranks) from the drive
+private:
+
     // drop seq_id's grouping (every sequence's if seq_id < 0), so the next update groups its cells from scratch without
     // pooling anything again: after a restore placed the sequence in other cells
     void kpool_layout_forget(llama_seq_id seq_id);
@@ -407,8 +449,9 @@ public:
     // the first rank the ubatch writes and one past its last (info is I32 [8])
     // (fill_each: every ubatch fills the image - a graph of all layers, whose layers share it - not only a layer-by-layer
     // call's first one)
-    void set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch, bool fill_each) const;
+    void set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch, bool fill_each, int32_t layer = -1) const;
     void kv_store_wait() const { mem->kv_store_wait(); }
+    void kvc_step_begin() const { if (mem->kv_ssd()) { mem->kvc_step(true); } }
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

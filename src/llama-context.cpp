@@ -2738,7 +2738,10 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
     static const int env_g = getenv("MOE_STREAM_TEST_LM_GROUP") ? atoi(getenv("MOE_STREAM_TEST_LM_GROUP")) : -1;
     const auto * mstream = ctx_moe_stream();
     const bool want = env_g > 0 || (env_g < 0 && mstream && mstream->p1.layer_major);
-    if (!want || n_tokens_all <= cparams.n_ubatch || lm_force_off) {
+    // (the KV on the SSD: every prompt of several tokens runs layer by layer - its layer image is filled from the drive between
+    // layers, never inside one graph of all layers)
+    const bool ssd = memory && memory->kv_ssd() && n_tokens_all > 1;
+    if (!want || (n_tokens_all <= cparams.n_ubatch && !ssd) || lm_force_off) {
         return false;   // off, or one ubatch: nothing to reorder (or this call's layer-major attempt failed)
     }
     if (!llama_arch_layer_major(model.arch) ||                      // the model builders that take a layer range (Ling-3.0, Flint, qwen4exp)

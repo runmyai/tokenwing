@@ -1001,8 +1001,9 @@ public:
         if (kvc_info) {
             if (kvc_mode == 1) {
                 mctx->kv_store_wait();   // (this step may move blocks between the card and RAM: the store's copies first)
+                mctx->kvc_step_begin();  // (the KV on the SSD: the reader watches the mailboxes)
             }
-            mctx->set_input_kvc(kvc_stage_rows, kvc_info, ubatch, !kvc_lm);
+            mctx->set_input_kvc(kvc_stage_rows, kvc_info, ubatch, !kvc_lm, kvc_layer);
         }
     }
 
@@ -1054,6 +1055,7 @@ public:
     bool kvc_fused = false; // the sparse-attention layers can take the fused selection
     bool kvc_lm    = false; // a layer-by-layer call's graph (its first ubatch alone fills the layer image)
     bool kvc_owns  = false; // the sparse-attention layers have no attention cache K / V (the card cache holds them)
+    int32_t kvc_layer = -1; // the graph's one sparse-attention layer (-1: none or several) - the KV on the SSD fills its image
     uint32_t n_top = 0;     // picked blocks per token
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -1069,6 +1071,12 @@ public:
 
 // the KV card cache's ops (TOP_K_MASK I32 with op_params[1] = mode): [2] ring rows, [3] card slots, [4] blocks, [5] RAM slots,
 // [6] the first card slot's row, [7] kpool (see ggml-cuda/qsa-sparse-attn.cu)
+// the KV on the SSD: a layer's mailbox for the host's reader (op params 13-14; null = off)
+static void qwen4exp_kvc_mail(ggml_tensor * t, const llama_kvc_layer * kvc) {
+    int32_t * mail = kvc ? kvc->mail : nullptr;
+    memcpy(&t->op_params[13], &mail, sizeof(mail));
+}
+
 static void qwen4exp_kvc_params(ggml_tensor * t, const llama_memory_hybrid_idx * mem, int32_t mode) {
     const int32_t ring = (int32_t) mem->get_idx_raw_rows();
     t->op_params[1] = mode;
@@ -1187,7 +1195,9 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         for (uint32_t il = 0; il < hparams.n_layer() && inp->kvc_fused; ++il) {
             if (hparams.dsv4_compress_ratios[il] == kpool) {
                 inp->kvc_fused = mctx_hyb->get_kvc((int32_t) il) != nullptr && qsa_fused_ok(mctx_hyb, (int) il, inp->n_top);
-                n_qsa += (int) il >= lm_il0 && (lm_il1 < 0 || (int) il < lm_il1);
+                if ((int) il >= lm_il0 && (lm_il1 < 0 || (int) il < lm_il1)) {
+                    inp->kvc_layer = ++n_qsa == 1 ? (int32_t) il : -1;
+                }
             }
         }
         // prompts read a layer image in rank order with today's kernels: a layer-by-layer call fills it once per layer (one
@@ -1348,6 +1358,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             sel_cells->src[8] = kvc->k_pool;
             sel_cells->src[9] = kvc->v_pool;
             qwen4exp_kvc_params(sel_cells, mem, 1);
+            qwen4exp_kvc_mail(sel_cells, kvc);
             // cells past the pool's rows are RAM rows (split + row): the attention kernel reads them there
             const int64_t split = kvc->k_pool->ne[1];
             GGML_ASSERT(split + kvc->ram_k->ne[1] < INT32_MAX);
@@ -1500,6 +1511,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     fill->src[8] = mem->get_kvc_stage_k();
                     fill->src[9] = mem->get_kvc_stage_v();
                     qwen4exp_kvc_params(fill, mem, 3);
+                    qwen4exp_kvc_mail(fill, kvc);
                     cb(fill, "kvc_stage_fill", il);
                     ggml_build_forward_expand(gf, fill);
                 }
@@ -1520,6 +1532,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             spill->src[8] = kvc->k_pool;
             spill->src[9] = kvc->v_pool;
             qwen4exp_kvc_params(spill, inp_kpool->mctx->get_mem_idx(), 5);
+            qwen4exp_kvc_mail(spill, kvc);
+            spill->op_params[10] = inp_kpool->kvc_mode;   // (the KV on the SSD: 1 a reply step - into the card; 2 a prompt - none)
             static_assert(sizeof(kvc->where) <= 2*sizeof(int32_t), "op params 8-9 hold a pointer");
             memcpy(&spill->op_params[8], &kvc->where, sizeof(kvc->where));   // (the slot each block gets, for the KV store)
             cb(spill, "kvc_home", il);

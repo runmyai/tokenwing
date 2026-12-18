@@ -226,8 +226,14 @@ struct qsa_kvc_state {
     int32_t * miss_slot;
     int32_t * miss_ram;      // the miss's RAM slot, which its card slot's evicted block takes
     int32_t * miss_victim;   // that evicted block (-1: the card slot was empty)
+    // the KV on the SSD (null: off): a layer's mailbox in page-locked RAM the host's reader watches - [0] the lookup's sequence
+    // number, [1] its list's length, [2] the sequence the reader has finished, [3] error, [4] blocks to read, then per list entry
+    // (block, RAM slot), block -1 = nothing to read. A block in neither the card nor RAM is on the SSD only; a card victim is
+    // dropped (it is on the SSD), not moved to RAM, and RAM slots only carry blocks on their way in
+    int32_t * mail;
     int32_t   n_slots, n_blk, n_ram_slots, n_miss;
 };
+#define QSA_KVC_MAIL_HDR 8
 
 // the layout of llama_kvc_layout (src/llama-memory-hybrid-idx.h): op_params [3] card slots, [4] blocks, [5] RAM slots
 static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, const ggml_tensor * op) {
@@ -249,6 +255,7 @@ static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, const ggml_tens
     m.miss_slot   = m.miss_block + m.n_miss;
     m.miss_ram    = m.miss_slot  + m.n_miss;
     m.miss_victim = m.miss_ram   + m.n_miss;
+    memcpy(&m.mail, &op->op_params[13], sizeof(m.mail));   // (op params 13-14)
     return m;
 }
 
@@ -312,7 +319,17 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
             m.slot_stamp[sl] = epoch;
             m.slot_ref[sl]   = 1;
         } else if (m.ram_page[b] < 0) {
-            if (sl != -2) {
+            if (m.mail) {   // on the SSD only: claimed once (-3), it joins the list with the misses
+                if (m.ram_page[b] == -1 && atomicCAS(&m.ram_page[b], -1, -3) == -1) {
+                    const int idx = atomicAdd(&m.ctl[10], 1);
+                    if (idx < m.n_miss) {
+                        m.miss_block[idx] = b;
+                    } else {
+                        m.ram_page[b] = -1;
+                        atomicAdd(&m.ctl[11], 1);   // more than the list holds (never: the list holds a step's picks)
+                    }
+                }
+            } else if (sl != -2) {
                 atomicAdd(&m.ctl[11], 1);   // in neither place: never with a complete history (counted, the cells drop it)
             }
         } else if (sl == -1 && atomicCAS(&m.page[b], -1, -2) == -1) {
@@ -372,17 +389,51 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
         __syncthreads();
     }
     const int placed = min(got, need);
+    __shared__ int s_fetch;
+    if (threadIdx.x == 0) {
+        s_fetch = 0;
+    }
+    __syncthreads();
+    for (int k = threadIdx.x; k < need && m.mail; k += QSA_KVC_RT) {
+        const int32_t b = __ldcg(&m.miss_block[k]);
+        {   // a block on the SSD only takes a RAM slot for its way in; the reader fills it (the wait follows)
+            int32_t rb = -1, rr = -1;
+            if (__ldcg(&m.ram_page[b]) == -3) {
+                const int top = atomicSub(&m.ctl[13], 1) - 1;
+                if (top >= 0) {
+                    rr = m.ram_free[top];
+                    m.ram_page[b]  = rr;
+                    m.ram_block[rr] = b;
+                    rb = b;
+                    atomicAdd(&s_fetch, 1);
+                } else {
+                    atomicAdd(&m.ctl[13], 1);
+                    m.ram_page[b] = -1;
+                    atomicAdd(&m.ctl[11], 1);   // no RAM slot left (never: they outnumber a step's list)
+                }
+            }
+            m.mail[QSA_KVC_MAIL_HDR + 2*k]     = rb;
+            m.mail[QSA_KVC_MAIL_HDR + 2*k + 1] = rr;
+        }
+    }
+    __syncthreads();   // (every RAM slot taken before any is given back below)
     for (int k = threadIdx.x; k < need; k += QSA_KVC_RT) {
         const int32_t b = __ldcg(&m.miss_block[k]);
         if (k >= placed) {
             m.page[b] = -1;   // (never with enough card slots for the call's picks: read from RAM where it is)
+            if (m.mail && m.ram_page[b] < 0) {
+                atomicAdd(&m.ctl[11], 1);
+            }
             continue;
         }
         const int32_t sl  = m.miss_slot[k];
         const int32_t r   = m.ram_page[b];
         const int32_t old = m.slot_block[sl];
         m.miss_ram[k] = r;
-        if (old >= 0 && m.page[old] == sl) {
+        if (m.mail && old >= 0 && m.page[old] == sl) {
+            m.page[old] = -1;   // the evicted block is on the SSD: dropped
+        }
+        if (!m.mail && old >= 0 && m.page[old] == sl) {
             m.miss_victim[k] = old;   // the evicted block takes the miss's RAM slot
             m.page[old]      = -1;
             m.ram_page[old]  = r;
@@ -397,6 +448,15 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl]   = 1;
         m.page[b]        = sl;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && m.mail) {   // the list for the reader: its length, then the sequence number last
+        volatile int32_t * vm = m.mail;
+        vm[1] = need;
+        vm[4] = s_fetch;
+        __threadfence_system();
+        vm[0] = vm[0] + 1;
+        __threadfence_system();
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
@@ -413,6 +473,30 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
 }
 
+// the KV on the SSD: the card waits until the host's reader has filled this lookup's RAM slots (its sequence number in the
+// mailbox). No list to read: it returns at once. A reader that never answers ends the run (a trap: never a wrong answer)
+static __global__ void qsa_kvc_wait_kernel(int32_t * mail) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    volatile int32_t * vm = mail;
+    if (vm[4] == 0) {
+        return;
+    }
+    const int32_t seq = vm[0];
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while (vm[2] != seq) {
+        __nanosleep(256);
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > 10000000000ull) {   // 10 s
+            vm[3] = 1;
+            __trap();
+        }
+    }
+    __threadfence_system();
+}
+
 // one block's kpool rows of K, then V: n16 16-byte words each (byte copies when a block is not a whole number of words)
 static __device__ __forceinline__ void qsa_kvc_copy_rows(char * dst, const char * src, int64_t len) {
     if (len % 16 == 0 && ((uintptr_t) dst | (uintptr_t) src) % 16 == 0) {
@@ -422,6 +506,19 @@ static __device__ __forceinline__ void qsa_kvc_copy_rows(char * dst, const char 
     } else {
         for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
             dst[i] = src[i];
+        }
+    }
+}
+
+// the same from RAM the host's reader may have written since the card last read it: read through, never from a cached line
+static __device__ __forceinline__ void qsa_kvc_copy_rows_cv(char * dst, const char * src, int64_t len) {
+    if (len % 16 == 0 && ((uintptr_t) dst | (uintptr_t) src) % 16 == 0) {
+        for (int64_t i = threadIdx.x; i < len / 16; i += blockDim.x) {
+            ((uint4 *) dst)[i] = __ldcv((const uint4 *) src + i);
+        }
+    } else {
+        for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
+            dst[i] = __ldcv(src + i);
         }
     }
 }
@@ -445,8 +542,8 @@ static __global__ void qsa_kvc_swap_kernel(qsa_kvc_state m, char * __restrict__ 
             qsa_kvc_copy_rows(held_v, card_v, vb);
         }
         __syncthreads();
-        qsa_kvc_copy_rows(card_k, ram_k + r * kb, kb);
-        qsa_kvc_copy_rows(card_v, ram_v + r * vb, vb);
+        qsa_kvc_copy_rows_cv(card_k, ram_k + r * kb, kb);
+        qsa_kvc_copy_rows_cv(card_v, ram_v + r * vb, vb);
         __syncthreads();
         if (victim) {
             qsa_kvc_copy_rows(ram_k + r * kb, held_k, kb);
@@ -524,10 +621,10 @@ static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __r
                 } else if (r >= 0) {
                     src = ram + ((int64_t) r * kpool + j) * row;
                 } else {
-                    if (x == 0 && j == 0 && a == 0) {
+                    if (!m.mail && x == 0 && j == 0 && a == 0) {
                         atomicAdd(&m.ctl[11], 1);   // a complete block in neither place (never): counted, not read
                     }
-                    continue;
+                    continue;   // (the KV on the SSD: the host filled it before the step)
                 }
             } else {
                 src = pool + (rk % ring) * row;
@@ -579,13 +676,50 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // of threads
 static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc_state m, const int32_t * __restrict__ info,
         char * __restrict__ ram_k, char * __restrict__ ram_v, char * __restrict__ pool_k, char * __restrict__ pool_v, int64_t k_row,
-        int64_t v_row, int32_t kpool, int32_t ring, int32_t base, int32_t * __restrict__ where) {
+        int64_t v_row, int32_t kpool, int32_t ring, int32_t base, int32_t * __restrict__ where, int32_t ssd) {
     __shared__ int s_free;
     const int32_t b0 = info[4] / kpool, b1 = info[5] / kpool;
     const int     nb = b1 - b0;
     if (nb <= 0) {
         return;
     }
+    if (ssd == 2) {   // the KV on the SSD, a prompt: the new blocks stay in the layer image; the KV store copies them from it
+        for (int i = threadIdx.x; i < nb; i += blockDim.x) {
+            if (where) {
+                where[b0 + i] = INT32_MIN + 1;
+            }
+        }
+        return;
+    }
+    if (ssd == 1 && threadIdx.x == 0) {   // the KV on the SSD, a reply step: the card, a clock sweep; the evicted block is on the SSD
+        int hand = m.ctl[15];
+        for (int i = 0; i < nb; ++i) {
+            const int32_t b = b0 + i;
+            int scanned = 0;
+            while (scanned < 2 * m.n_slots && m.slot_block[hand] >= 0 && m.slot_ref[hand] != 0) {
+                m.slot_ref[hand] = 0;
+                hand = (hand + 1) % m.n_slots;
+                ++scanned;
+            }
+            const int32_t old = m.slot_block[hand];
+            if (old >= 0 && m.page[old] == hand) {
+                m.page[old] = -1;
+            }
+            m.slot_block[hand] = b;
+            m.slot_ref[hand]   = 1;
+            m.slot_stamp[hand] = -1;
+            m.page[b]          = hand;
+            m.ram_page[b]      = -1;
+            if (where) {
+                where[b] = hand;
+            }
+            hand = (hand + 1) % m.n_slots;
+        }
+        m.ctl[15] = hand;
+    }
+    if (ssd == 1) {
+        __syncthreads();
+    } else {
     if (threadIdx.x == 0) {
         s_free = m.ctl[13];
     }
@@ -626,6 +760,7 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
         }
         m.ctl[15] = hand;
     }
+    }   // (ssd != 1)
     __syncthreads();
     // the rows: K and V of each block from the ring to its home
     for (int a = 0; a < 2; ++a) {
@@ -659,7 +794,8 @@ void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     memcpy(&where, &dst->op_params[8], sizeof(where));
     qsa_kvc_home_kernel<<<1, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) info->data, (char *) ram_k->data, (char *) ram_v->data,
         (char *) pool_k->data, (char *) pool_v->data, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 7),
-        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6), where);
+        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6), where,
+        m.mail ? ggml_get_op_params_i32(dst, 10) : 0);   // (op param 10: the KV on the SSD - 1 a reply step, 2 a prompt)
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -713,6 +849,10 @@ void ggml_cuda_qsa_build_cells(
             (const float *) score->data, (const int32_t *) info->data, n_top_pool, n_pool, kpool,
             (int64_t)(top_k->nb[1] / sizeof(int32_t)), (int64_t)(score->nb[1] / sizeof(float)));
         CUDA_CHECK(cudaGetLastError());
+        if (m.mail) {
+            qsa_kvc_wait_kernel<<<1, 32, 0, ctx.stream()>>>(m.mail);
+            CUDA_CHECK(cudaGetLastError());
+        }
         const int64_t kb = (int64_t) kpool * ram_k->nb[1], vb = (int64_t) kpool * ram_v->nb[1];
         GGML_ASSERT(kb + vb <= 48 * 1024 && kb % 16 == 0);   // (one block's K and V in shared memory)
         qsa_kvc_swap_kernel<<<96, 128, kb + vb, ctx.stream()>>>(m, (char *) ram_k->data, (char *) ram_v->data,

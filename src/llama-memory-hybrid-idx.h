@@ -370,7 +370,8 @@ public:
     int kvc_mode(const llama_ubatch & ubatch, bool stage, bool layer_major) const;
     // ram_rows (I64 [n_raw], one per raw key as in set_input_raw): the row in RAM of each written K / V; stage_rows (I64
     // [n_raw], may be null): its row in the image (its rank); info (I32 [4]): the ubatch's one sequence, the first rank still
-    // in the ring, the generation, the rows to fill the image with from RAM (the ranks before the call, at its first ubatch)
+    // in the ring, the generation, the rows to fill the image with from RAM (the ranks before the call, at its first ubatch),
+    // the first rank the ubatch writes and one past its last (info is I32 [8])
     // (fill_each: every ubatch fills the image - a graph of all layers, whose layers share it - not only a layer-by-layer
     // call's first one)
     void set_input_kvc(ggml_tensor * ram_rows, ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch,

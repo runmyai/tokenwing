@@ -20,6 +20,8 @@ void ggml_cuda_set_ple_fast(bool on);
 // a layer-by-layer call's image of a layer filled from the card cache's RAM (TOP_K_MASK I32, op_params[1] == 3)
 void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * dst);   // (test, op_params[1] == 4)
+// a ubatch's K / V rows from the card cache's ring into its RAM (op_params[1] == 5)
+void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_qsa_build_cells(
         ggml_backend_cuda_context & ctx,

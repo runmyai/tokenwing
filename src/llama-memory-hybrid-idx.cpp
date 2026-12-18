@@ -1855,5 +1855,8 @@ void llama_memory_hybrid_idx_context::set_input_kvc(ggml_tensor * ram_rows, ggml
     x[2] = mem->get_kvc_gen();
     // a layer-by-layer call runs its ubatches again for each layer: the first one fills the layer's image with the ranks before it
     x[3] = (fill_each || i_cur == 0) && r_beg != INT64_MAX ? (int32_t) r_beg : 0;
+    // the ranks this ubatch writes: [x[4], x[5]) (one sequence: consecutive), copied from the ring into RAM after the writes
+    x[4] = r_beg != INT64_MAX ? (int32_t) r_beg : 0;
+    x[5] = (int32_t) r_end;
 }
 

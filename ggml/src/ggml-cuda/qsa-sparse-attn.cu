@@ -512,6 +512,38 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     CUDA_CHECK(cudaGetLastError());
 }
 
+// a ubatch's K / V rows (ranks [info[4], info[5]) of sequence info[0]) from the ring into RAM: consecutive rows, one wide copy
+static __global__ void qsa_kvc_spill_kernel(const int32_t * __restrict__ info, const char * __restrict__ pool_k,
+        const char * __restrict__ pool_v, char * __restrict__ ram_k, char * __restrict__ ram_v, int64_t k_row, int64_t v_row,
+        int32_t ring, int32_t n_ram) {
+    const int64_t s = info[0], r0 = info[4], r1 = info[5];
+    for (int a = 0; a < 2; ++a) {
+        const int64_t row = a == 0 ? k_row : v_row;
+        const char *  src = a == 0 ? pool_k : pool_v;
+        char *        dst = a == 0 ? ram_k : ram_v;
+        if (row % 16 == 0) {
+            const int64_t w = row / 16;   // 16-byte words per row
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (r1 - r0) * w; i += (int64_t) gridDim.x * blockDim.x) {
+                const int64_t r = r0 + i / w, x = i % w;
+                ((uint4 *) (dst + (s * n_ram + r) * row))[x] = ((const uint4 *) (src + (s * ring + r % ring) * row))[x];
+            }
+        } else {
+            for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < (r1 - r0) * row; i += (int64_t) gridDim.x * blockDim.x) {
+                const int64_t r = r0 + i / row, x = i % row;
+                dst[(s * n_ram + r) * row + x] = src[(s * ring + r % ring) * row + x];
+            }
+        }
+    }
+}
+
+void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * pool_k = dst->src[8], * pool_v = dst->src[9];
+    qsa_kvc_spill_kernel<<<2 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
+        (const char *) pool_k->data, (const char *) pool_v->data, (char *) ram_k->data, (char *) ram_v->data,
+        (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 5));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7], * stage_k = dst->src[8], * stage_v = dst->src[9];
     qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,

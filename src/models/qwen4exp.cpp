@@ -1015,7 +1015,7 @@ public:
     ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]          store row to write each new pooled key into
     ggml_tensor * new_pool_pos  = nullptr; // I32 [4*n_new]        M-RoPE position of each new block's first member
     ggml_tensor * kvc_ram_rows  = nullptr; // I64 [n_raw]          the card cache: each written K / V's row in RAM
-    ggml_tensor * kvc_info      = nullptr; // I32 [4]              its sequence, the ring's first rank, the generation
+    ggml_tensor * kvc_info      = nullptr; // I32 [8]              its sequence, the ring's first rank, the generation, ...
     ggml_tensor * kvc_stage_rows = nullptr; // I64 [n_raw]       a layer image's row of each written K / V (its rank)
     ggml_tensor * kvc_ident     = nullptr; // I32 [kpool, n_pool]  a layer image's cells of each block: b*kpool + j
     int  kvc_mode  = 0;     // see llama_memory_hybrid_idx_context::kvc_mode
@@ -1135,7 +1135,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_top = std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool);
     if (mctx_hyb->get_kvc_any()) {
         inp->kvc_ram_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_raw);
-        inp->kvc_info     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4);
+        inp->kvc_info     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 8);
         ggml_set_input(inp->kvc_ram_rows);
         ggml_set_input(inp->kvc_info);
         ggml_build_forward_expand(gf, inp->kvc_ram_rows);
@@ -1434,7 +1434,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             if (!inp_kpool->raw_direct) {
                 w = ggml_get_rows(ctx0, w, inp_kpool->raw_src);
             }
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? kvc->ram_k : kvc->ram_v, w, inp_kpool->kvc_ram_rows));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? kvc->k_pool : kvc->v_pool, w, inp_kpool->raw_rows));
             if (inp_kpool->kvc_mode == 2) {
                 if (kv == 0) {
@@ -1456,6 +1455,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? mem->get_kvc_stage_k() : mem->get_kvc_stage_v(), w,
                         inp_kpool->kvc_stage_rows));
             }
+        }
+        {
+            // the ubatch's rows into RAM: one wide copy from the ring (its ranks are consecutive there) - a device writing rows
+            // into host memory one by one crosses the bus in small pieces (an 8k prompt: ~55 ms a layer)
+            ggml_tensor * spill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+            spill->op     = GGML_OP_TOP_K_MASK;
+            spill->src[5] = inp_kpool->kvc_info;
+            spill->src[6] = kvc->ram_k;
+            spill->src[7] = kvc->ram_v;
+            spill->src[8] = kvc->k_pool;
+            spill->src[9] = kvc->v_pool;
+            spill->op_params[1] = 5;
+            spill->op_params[2] = (int32_t) inp_kpool->mctx->get_mem_idx()->get_idx_raw_rows();
+            spill->op_params[5] = (int32_t) inp_kpool->mctx->get_mem_idx()->get_kvc_ram_rows();
+            cb(spill, "kvc_spill", il);
+            ggml_build_forward_expand(gf, spill);
         }
         static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
         if (check && inp_kpool->kvc_mode == 2 && inp_kpool->pool_seq >= 0 && kvc->k_full) {

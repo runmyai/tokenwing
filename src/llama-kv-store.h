@@ -126,6 +126,7 @@ public:
         int64_t  t_wait_io_us   = 0;   // waiting for the expert reader to have nothing in flight
         uint64_t n_barrier      = 0;   // the main thread waited for the copies (barrier) - how often and how long
         int64_t  t_barrier_us   = 0;
+        int64_t  t_cpu_us       = 0;   // the store thread's CPU time
     };
     stats get_stats() const;
 

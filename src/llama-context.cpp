@@ -2738,9 +2738,9 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
     static const int env_g = getenv("MOE_STREAM_TEST_LM_GROUP") ? atoi(getenv("MOE_STREAM_TEST_LM_GROUP")) : -1;
     const auto * mstream = ctx_moe_stream();
     const bool want = env_g > 0 || (env_g < 0 && mstream && mstream->p1.layer_major);
-    // (the KV on the SSD: every prompt of several tokens runs layer by layer - its layer image is filled from the drive between
-    // layers, never inside one graph of all layers)
-    const bool ssd = memory && memory->kv_ssd() && n_tokens_all > 1;
+    // (the KV on the SSD with blocks only on the drive: a prompt of several tokens runs layer by layer - its layer image is filled
+    // from the drive between layers, never inside one graph of all layers. When the card holds every block it runs as without)
+    const bool ssd = memory && n_tokens_all > 1 && memory->kv_ssd_drive(n_tokens_all);
     if (!want || (n_tokens_all <= cparams.n_ubatch && !ssd) || lm_force_off) {
         return false;   // off, or one ubatch: nothing to reorder (or this call's layer-major attempt failed)
     }

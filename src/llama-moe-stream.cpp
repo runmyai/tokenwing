@@ -29,6 +29,10 @@ extern "C" bool ggml_op_can_inplace(enum ggml_op op);   // (ggml-alloc.c, GGML_A
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#include <time.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
 #endif
 #include <cinttypes>
 #include <climits>
@@ -381,6 +385,34 @@ bool llama_os_file_pwrite(intptr_t fh, const void * buf, size_t n, uint64_t off)
         done += (size_t) r;
     }
     return true;
+#endif
+}
+
+int64_t llama_os_thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) {
+        return 0;
+    }
+    const auto t = [](const FILETIME & f) { return ((int64_t) f.dwHighDateTime << 32 | f.dwLowDateTime) / 10; };
+    return t(k) + t(u);
+#else
+    timespec ts;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t) ts.tv_sec*1000000 + ts.tv_nsec/1000 : 0;
+#endif
+}
+
+void llama_os_short_sleep() {
+#if defined(__linux__)
+    static thread_local bool slack = prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0) == 0;   // (the default 50 us slack would round it up)
+    (void) slack;
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
+#elif defined(_WIN32)
+    SwitchToThread();
+#else
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
 #endif
 }
 

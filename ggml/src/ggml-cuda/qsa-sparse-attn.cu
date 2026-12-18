@@ -460,11 +460,13 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     __syncthreads();
     if (threadIdx.x == 0 && m.mail) {   // the list for the reader: its length, then the sequence number last
         volatile int32_t * vm = m.mail;
-        vm[1] = need;
+        vm[1] = need;      // (the wait and the layer's end go through the step's picks)
         vm[4] = s_fetch;
-        __threadfence_system();
-        vm[0] = vm[0] + 1;
-        __threadfence_system();
+        if (s_fetch > 0) {   // (posted only with a block to read: nothing else for the reader to do)
+            __threadfence_system();
+            vm[0] = vm[0] + 1;
+            __threadfence_system();
+        }
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
@@ -523,24 +525,11 @@ static __global__ void qsa_kvc_wait_kernel(qsa_kvc_state m) {
     __threadfence_system();
 }
 
-// list s's RAM slots that no card slot took given back (the blocks are on the SSD): RAM only carries. s 0 / 1: a read-ahead list,
-// once the reader is done with it (so a slot is never given back under a read); 2: the lookup's list at its layer's end (its
-// reads are done: the wait covered every pick)
+// list s's RAM slots that no card slot took given back (the blocks are on the SSD): RAM only carries. s 0 / 1: a read-ahead list
+// the reader is done with (so a slot is never given back under a read); 2: the lookup's list at its layer's end (its reads are
+// done: the wait covered every pick)
 static __device__ void qsa_kvc_release(qsa_kvc_state m, int s) {
     volatile int32_t * vm = m.mail;
-    if (s < 2 && threadIdx.x == 0) {
-        unsigned long long t0, t;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
-        while (vm[6 + 3*s] != vm[5 + 3*s]) {
-            __nanosleep(256);
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-            if (t - t0 > 10000000000ull) {   // 10 s
-                vm[3] = 1;
-                __trap();
-            }
-        }
-    }
-    __syncthreads();
     const int32_t * e = s < 2 ? m.mail + QSA_KVC_MAIL_HDR + 2 * m.n_miss + 2 * QSA_KVC_PRE_CAP * s : m.mail + QSA_KVC_MAIL_HDR;
     const int n = s < 2 ? min(vm[7 + 3*s], QSA_KVC_PRE_CAP) : min(vm[1], m.n_miss);
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
@@ -679,7 +668,7 @@ static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __r
                 const int32_t c = m.page[b], r = m.ram_page[b];
                 if (c >= 0 && m.slot_block[c] == b) {
                     src = pool + (base + (int64_t) c * kpool + j) * row;
-                } else if (r >= 0) {
+                } else if (r >= 0 && !m.mail) {   // (the KV on the SSD: RAM slots carry reads in flight; the host filled it)
                     src = ram + ((int64_t) r * kpool + j) * row;
                 } else {
                     if (!m.mail && x == 0 && j == 0 && a == 0) {
@@ -744,18 +733,12 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
     if (nb <= 0) {
         return;
     }
-    if (ssd == 2) {   // the KV on the SSD, a prompt: the new blocks stay in the layer image; the KV store copies them from it
-        for (int i = threadIdx.x; i < nb; i += blockDim.x) {
-            if (where) {
-                where[b0 + i] = INT32_MIN + 1;
-            }
-        }
-        return;
-    }
     if (ssd == 1 && m.mail) {
         qsa_kvc_release(m, 2);
     }
-    if (ssd == 1 && threadIdx.x == 0) {   // the KV on the SSD, a reply step: the card, a clock sweep; the evicted block is on the SSD
+    // the KV on the SSD: a new block goes onto the card (a clock sweep; the block it evicts is on the SSD). A prompt's blocks are
+    // copied to the drive from its layer image (a card slot may be taken again by a later ubatch before the copy)
+    if (ssd != 0 && threadIdx.x == 0) {
         int hand = m.ctl[15];
         for (int i = 0; i < nb; ++i) {
             const int32_t b = b0 + i;
@@ -775,13 +758,13 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
             m.page[b]          = hand;
             m.ram_page[b]      = -1;
             if (where) {
-                where[b] = hand;
+                where[b] = ssd == 2 ? INT32_MIN + 1 : hand;
             }
             hand = (hand + 1) % m.n_slots;
         }
         m.ctl[15] = hand;
     }
-    if (ssd == 1) {
+    if (ssd != 0) {
         __syncthreads();
     } else {
     if (threadIdx.x == 0) {
@@ -824,7 +807,7 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
         }
         m.ctl[15] = hand;
     }
-    }   // (ssd != 1)
+    }   // (ssd == 0)
     __syncthreads();
     // the rows: K and V of each block from the ring to its home
     for (int a = 0; a < 2; ++a) {
@@ -856,6 +839,10 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
 static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_prefetch_kernel(qsa_kvc_state m, const int32_t * __restrict__ top_k,
         const float * __restrict__ score, const int32_t * __restrict__ info, int32_t n_top, int32_t n_pool, int32_t kpool, int32_t s) {
     __shared__ int s_n;
+    volatile int32_t * vm = m.mail;
+    if (vm[6 + 3*s] != vm[5 + 3*s]) {
+        return;   // the reader is still on this list from an earlier step: no new one now (the card never waits for the reader)
+    }
     qsa_kvc_release(m, s);   // (this list's slots from the step before: their blocks not picked then stay in RAM until now)
     if (threadIdx.x == 0) {
         s_n = 0;
@@ -892,8 +879,7 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_prefetch_kernel(qsa
         pre[2*j + 1] = r;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        volatile int32_t * vm = m.mail;
+    if (threadIdx.x == 0 && s_n > 0) {   // (an empty list is not posted: nothing for the reader to do)
         vm[7 + 3*s] = min(s_n, QSA_KVC_PRE_CAP);
         __threadfence_system();
         vm[5 + 3*s] = vm[5 + 3*s] + 1;

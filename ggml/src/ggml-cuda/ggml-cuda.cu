@@ -3220,9 +3220,10 @@ static void ggml_cuda_opprof_dump_dev(int dev) {
     fprintf(stderr, "GGML_CUDA_PROFILE: device %d: %lld graph computes, %.3f ms of GPU time in total (CUDA graphs off; node time = event to next event)\n",
             dev, st.pieces, st.total_us/1e3);
     fprintf(stderr, "GGML_CUDA_PROFILE: %10s %8s %9s %6s  op | node | weight type | tokens | weight size\n", "ms", "calls", "us/call", "%");
+    static const int max_rows = getenv("GGML_CUDA_PROFILE_ROWS") ? atoi(getenv("GGML_CUDA_PROFILE_ROWS")) : 80;
     int shown = 0;
     for (const auto & r : v) {
-        if (shown++ >= 80) { break; }
+        if (shown++ >= max_rows) { break; }
         fprintf(stderr, "GGML_CUDA_PROFILE: %10.3f %8lld %9.2f %5.1f%%  %s%s\n", r.second.us/1e3, r.second.n, r.second.us/std::max(1LL, r.second.n),
                 100.0*r.second.us/std::max(1.0, st.total_us), r.first.c_str(), r.second.n_fused ? "  (some fused)" : "");
     }

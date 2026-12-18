@@ -654,7 +654,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
         // the KV on the SSD: the next layer's picks guessed from this state, read ahead while this layer computes
         if (inp_kpool && n_tokens == 1 && mctx_hyb && mctx_hyb->get_mem_idx()->kv_ssd()) {
-            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_ONE") ? 1 : 2;   // TEST ONLY: the one-layer-early guess alone
+            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_OFF") ? 0 : getenv("MOE_STREAM_TEST_KVC_RA_ONE") ? 1 : 2;   // TEST ONLY
             for (int d = d_max; d >= 1; --d) {   // (two layers early: more time for the reads; one: the closer guess adds what it missed)
                 if (il + d < lm_e) {
                     build_qsa_readahead(mctx_hyb, inp_kpool, res_hc, inp_pos, sections, il + d, d);
@@ -1008,11 +1008,27 @@ public:
         mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
                               new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
         if (kvc_info) {
+            const int64_t t0 = ggml_time_us();
             if (kvc_mode == 1) {
                 mctx->kv_store_wait();   // (this step may move blocks between the card and RAM: the store's copies first)
+            }
+            const int64_t t1 = ggml_time_us();
+            if (kvc_mode == 1) {
                 mctx->kvc_step_begin();  // (the KV on the SSD: the reader watches the mailboxes)
             }
+            const int64_t t2 = ggml_time_us();
             mctx->set_input_kvc(kvc_stage_rows, kvc_info, ubatch, !kvc_lm, kvc_layer);
+            if (kvc_mode == 1) {   // (counted for the log: where a reply step's input time goes)
+                static const bool trace = getenv("MOE_STREAM_TEST_KVS_LOG") != nullptr;   // TEST ONLY: every reply step's start
+                if (trace) {
+                    fprintf(stderr, "kvs_step t=%.3f s\n", t0/1e6);
+                }
+                const auto * mem = mctx->get_mem_idx();
+                mem->kvc_t_store_us += t1 - t0;
+                mem->kvc_t_wake_us  += t2 - t1;
+                mem->kvc_t_input_us += ggml_time_us() - t2;
+                mem->kvc_n_steps    += 1;
+            }
         }
     }
 
@@ -1241,6 +1257,9 @@ void llama_model_qwen4exp::graph::build_qsa_readahead(const llama_memory_hybrid_
             mctx_hyb->get_kvc(X) == nullptr) {
         return;   // (not a sparse layer X, not a reply step through the cache, several sequences)
     }
+    if (inp_kpool->n_pool <= (int64_t) mctx_hyb->get_mem_idx()->get_kvc_slots()) {
+        return;   // the card holds every block: no pick can miss, nothing to read ahead (the graph is built again as n_pool grows)
+    }
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t n_pool  = inp_kpool->n_pool;
@@ -1258,8 +1277,11 @@ void llama_model_qwen4exp::graph::build_qsa_readahead(const llama_memory_hybrid_
     auto acc = mctx_hyb->get_kpool_access(ctx0, X);
     ggml_tensor * pooled  = acc.stored_region(inp_kpool->pool_seq, n_pool);
     ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    ggml_format_name(qg, "kvc_ra_q-%d", X);
     ggml_tensor * score   = ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask);
+    ggml_format_name(score, "kvc_ra_score-%d", X);
     ggml_tensor * top_k   = ggml_top_k(ctx0, score, std::min<int64_t>(n_pool, hparams.indexer_top_k / inp_kpool->kpool));
+    ggml_format_name(top_k, "kvc_ra_top-%d", X);
     const auto * kvc = mctx_hyb->get_kvc(X);
     ggml_tensor * pre = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
     pre->op     = GGML_OP_TOP_K_MASK;

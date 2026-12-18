@@ -314,6 +314,14 @@ private:
     std::vector<std::vector<uint8_t>> kvc_tmp;     // per worker (0 = the caller): two aligned buffers in one
     uint64_t kvc_rd_lists = 0, kvc_rd_blocks = 0;  // the reader's lists with blocks to read, the blocks, the time answering them
     int64_t  kvc_rd_us = 0, kvc_rd_max_us = 0;
+    // where a reply step's time goes in this mode (the log line at the end): the reader's loops and CPU, its workers' CPU, the
+    // main thread's input steps
+    uint64_t kvc_rd_loops = 0, kvc_rd_idle = 0;
+    int64_t  kvc_rd_cpu_us = 0;
+    std::atomic<int64_t> kvc_w_cpu_us { 0 };
+  public:
+    mutable std::atomic<int64_t> kvc_t_store_us { 0 }, kvc_t_wake_us { 0 }, kvc_t_input_us { 0 }, kvc_n_steps { 0 };
+  private:
     void kvc_par(int n, const std::function<void(int i, int w)> & fn);
     void kvc_worker(int w);
     void kvc_reader_loop();
@@ -322,6 +330,16 @@ private:
     size_t    kvc_li_of(const kvc_layer & x) const;
 public:
     bool kv_ssd() const override { return kvc_ssd; }
+    bool kv_ssd_drive(uint32_t n_new) const override {
+        if (!kvc_ssd) {
+            return false;
+        }
+        llama_pos n = 0;   // (the longest sequence's tokens after the call; a block leaves the card only once the card is full)
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            n = std::max(n, seq_pos_max(s) + 1);
+        }
+        return (uint64_t) (n + n_new) / get_kpool() > kvc_slots;
+    }
     void kvc_step(bool on);                                  // a reply step starts (true) / the device is done (false)
     void kvc_host_fill(int32_t il, uint32_t n_ranks);         // a prompt's layer image: ranks [0, n_ranks) from the drive
 private:

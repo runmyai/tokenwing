@@ -329,10 +329,21 @@ void llama_kv_store::worker() {
             queue_.pop_front();
             busy_ = true;
         }
+        static const bool trace = getenv("MOE_STREAM_TEST_KVS_LOG") != nullptr;   // TEST ONLY: when the store works, and how long
+        const int64_t t0 = ggml_time_us();
+        const auto    s0 = st_;
         process(jobs);
         {
             std::lock_guard<std::mutex> lk(mtx_);
             busy_ = false;
+            st_.t_cpu_us = llama_os_thread_cpu_us();
+            if (trace) {
+                fprintf(stderr, "kvs_log t=%.3f s: a batch of %zu jobs in %.1f ms: %" PRIu64 " blocks copied (%.1f ms), %" PRIu64
+                        " segments written (%.1f ms, %.1f ms waiting for the expert reader), %zu batches queued\n", t0/1e6, jobs.jobs.size(),
+                        (ggml_time_us() - t0)/1e3, st_.blocks_copied - s0.blocks_copied, (st_.t_copy_us - s0.t_copy_us)/1e3,
+                        st_.segs_written - s0.segs_written, (st_.t_write_us - s0.t_write_us)/1e3, (st_.t_wait_io_us - s0.t_wait_io_us)/1e3,
+                        queue_.size());
+            }
         }
         cv_idle_.notify_all();
     }
@@ -805,6 +816,10 @@ void llama_kv_store::release(segment & sg) {
 }
 
 bool llama_kv_store::write_bytes(intptr_t fh, const uint8_t * src, size_t n_bytes, uint64_t off) {
+    static const bool no_write = getenv("MOE_STREAM_TEST_KVS_NO_WRITE") != nullptr;   // TEST ONLY: the drive writes left out
+    if (no_write) {
+        return true;
+    }
     const int64_t t0 = ggml_time_us();
     int64_t t_wait = 0;
     const size_t piece = (size_t) 1 << 20;

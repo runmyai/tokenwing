@@ -4,6 +4,7 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-model.h"
+#include "llama-moe-stream.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -1791,7 +1792,11 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     p->sync      = std::move(sync);
     const uint32_t n_ram = kv_size;                                   // the cells of the one sequence's stream
     const uint32_t n_blk = (n_ram + kpool - 1)/kpool;
-    uint32_t n_slots = llama_kvc_card_slots(n_blk);
+    // the card's blocks: the streaming engine's split (decided with the pools: where the blocks cost the experts least), else - no
+    // streaming engine, or the test switch - a share of them
+    const auto * ms = model.moe_stream();
+    uint32_t n_slots = ms && ms->kvc_card_blocks > 0 && !getenv("MOE_STREAM_TEST_KV_CARD_SHARE") ? std::min(n_blk, ms->kvc_card_blocks)
+                                                                                                  : llama_kvc_card_slots(n_blk);
     if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
         n_slots = std::min<uint32_t>(n_blk, std::max(1, atoi(e)));
     }

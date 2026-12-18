@@ -52,8 +52,8 @@ struct llama_kvc_layout {
 };
 // the misses one call can move into the card (the lists' length); more are read from RAM where they are
 constexpr uint32_t LLAMA_KVC_MISS_CAP = 4096;
-// the card's slots for n_blk blocks: its share of them (MOE_STREAM_TEST_KV_CARD_SHARE, 0.5 - at 262k a quarter left the
-// experts too little RAM: replies -5.5 %, half: -2.4 %), at least 1,024, at most all
+// the card's slots for n_blk blocks without the streaming engine's split (llama_moe_stream::kvc_card_blocks), or with the test
+// switch MOE_STREAM_TEST_KV_CARD_SHARE: that share of them (default 0.5), at least 1,024, at most all
 uint32_t llama_kvc_card_slots(uint32_t n_blk);
 
 // nullptr where it cannot run: not qwen4exp, the cache not on one GPU that reads host memory directly, flash attention off,

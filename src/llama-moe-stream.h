@@ -155,6 +155,12 @@ struct llama_moe_stream_p1 {
     bool        cpu_mmid_merge = false;   // the tiled MUL_MAT_ID's groups of a thread as one window (ggml_cpu_set_mmid_merge)
     bool        guess_skip_full = false;  // no guess for a target layer that holds every expert in RAM (READY)
     bool        nonpool = false;              // --moe-stream-nonpool-measured 1
+    // the KV card cache (qwen4exp, its K / V on one GPU): the bytes of one 4-token block of every sparse-attention layer's K and V,
+    // the blocks of the context, and the card's room for them (free VRAM less the weights, the whole layers, the compute buffers'
+    // estimate a long prompt call borrows from the VRAM pool, the driver's and --moe-stream-vram-free, the cache's own parts); 0 = none
+    int64_t     kvc_block_bytes = 0;
+    uint32_t    kvc_n_blk       = 0;
+    int64_t     kvc_card_room   = 0;
     bool        guess_skip_full_gpu = false;  // the GPU's guess skips them too (the 'full' bytes copied to the GPU per call)
     int         cpu_fuse_small = 0;       // fewer small CPU steps, a mask (1 router chain, 2 guess chain, 64 same-input matmuls)
     int         cpu_fa         = 0;       // CPU flash attention with q8_0 KV: 1 = tiled prompts + the GQA decode split
@@ -2008,6 +2014,7 @@ struct llama_moe_stream {
     int64_t     cap_margin_b = 0;                                  // the plan's margin under a process memory cap
     bool        cap_settled  = false;
     bool        cap_pinned   = false;                              // --moe-stream-slots N: the check gives nothing back
+    uint32_t    kvc_card_blocks = 0;   // the KV card cache: the blocks the card holds (the rest in RAM), decided with the pools; 0 = none
     uint32_t    cap_off      = 0;                                  // slots per layer cap_settle gave back
     bool        cap_settle_due() const;                            // llama_context: fixed pools under a process memory cap, not checked yet
     void        cap_settle();                                      // llama_context, before the start fill: the pools get what the cap really has left

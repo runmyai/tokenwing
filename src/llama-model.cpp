@@ -2570,19 +2570,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                                                           ? (int64_t) params.moe_stream_gpu_waves - 1 : 0);
                 other_bytes += ne_bytes;
             }
-            // The card cache's copy of the whole context in RAM (its K / V on a GPU)
-            if (params.moe_stream_ctx_flags & 4) {
-                const int64_t kvc = llama_moe_stream_kvc_ram_bytes(hparams, arch,
-                        GGML_PAD(params.moe_stream_ctx > 0 ? params.moe_stream_ctx : hparams.n_ctx_train, 256),
-                        params.moe_stream_ctx_seq, (params.moe_stream_ctx_flags & 1) != 0,
-                        (ggml_type) params.moe_stream_ctx_type_k, (ggml_type) params.moe_stream_ctx_type_v);
-                if (kvc > 0) {
-                    other_bytes += kvc;
-                    ne_bytes    += kvc;   // (named apart from the weights below)
-                    fprintf(stderr, "%s: the KV card cache keeps the blocks the card does not hold in RAM: %.2f GiB, counted in the non-pool memory\n",
-                            __func__, kvc/1024.0/1024.0/1024.0);
-                }
-            }
             // The wave plan's / slot check's shared tables, at the training context (the plan counts the same)
             const int64_t wp_bytes = llama_moe_stream_wp_bytes((int64_t) hparams.n_ctx_train, (int64_t) hparams.n_expert_used(),
                                                                (int64_t) hparams.n_expert);
@@ -2953,6 +2940,55 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.wl_devs              = std::move(wl_devs);
         p1.wl_dev_of            = std::move(wl_dev_of);
         p1.wl_ubatch            = params.moe_stream_ubatch > 0 ? params.moe_stream_ubatch : 512;
+        // The KV card cache's inputs (llama_kvc_prepare's conditions that the plan can see: qwen4exp, the K / V on one GPU, one sequence):
+        // a block's bytes, the blocks, and the card's room for them - the engine splits the blocks between the card and RAM with the pools
+        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0 && hparams.indexer_head_size > 0 && (params.moe_stream_ctx_flags & 4) &&
+                std::max(1u, params.moe_stream_ctx_seq) == 1) {
+            const uint32_t kp    = hparams.indexer_kpool;
+            const uint32_t n_ctx = GGML_PAD(params.moe_stream_ctx > 0 ? params.moe_stream_ctx : hparams.n_ctx_train, 256);
+            const uint32_t n_ub  = params.moe_stream_ubatch > 0 ? (uint32_t) params.moe_stream_ubatch : 512u;
+            const uint32_t ring  = GGML_PAD(n_ub + kp + params.moe_stream_ctx_rs_seq, kp);
+            ggml_backend_dev_t kdev = nullptr;
+            bool one_dev = true;
+            int64_t row = 0, row_max = 0, n_lay = 0;   // a token's K + V bytes over the layers, the largest layer's
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                if (hparams.is_recr(il) || !hparams.has_kv(il) || hparams.dsv4_compress_ratios[il] == 0) {
+                    continue;
+                }
+                const int64_t r = (int64_t) ggml_row_size((ggml_type) params.moe_stream_ctx_type_k, hparams.n_embd_k_gqa(il)) +
+                                  (int64_t) ggml_row_size((ggml_type) params.moe_stream_ctx_type_v, hparams.n_embd_v_gqa(il));
+                row += r;
+                row_max = std::max(row_max, r);
+                n_lay++;
+                ggml_backend_dev_t d = il < pimpl->dev_layer.size() ? pimpl->dev_layer[il].dev : nullptr;
+                one_dev = one_dev && d != nullptr && (kdev == nullptr || d == kdev);
+                kdev = d;
+            }
+            if (n_lay > 0 && one_dev && kdev && ggml_backend_dev_type(kdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(kdev, &f, &t);
+                int64_t whole = 0;   // the experts of whole layers on that card (the weights' sum leaves every expert tensor out)
+                for (const auto & it : ml.weights_map) {
+                    int il = -1;
+                    sscanf(it.first.c_str(), "blk.%d.", &il);
+                    if (il >= 0 && il < (int) n_layer_all && whole_dev_flag[il] == kdev && llama_moe_stream_is_exps(it.first.c_str())) {
+                        whole += (int64_t) ggml_nbytes(it.second.tensor);
+                    }
+                }
+                const uint32_t n_blk = (n_ctx + kp - 1)/kp;
+                // the cache's own parts on the card: the ring, one layer image, the tables
+                const int64_t parts = (int64_t) ring*row + (int64_t) n_ctx*row_max + n_lay*(16 + 2*(int64_t) n_blk + 7*(int64_t) n_blk)*4;
+                const int64_t weights = gpu_weight_dev.count(kdev) ? gpu_weight_dev.at(kdev) : 0;
+                p1.kvc_block_bytes = (int64_t) kp*row;
+                p1.kvc_n_blk       = n_blk;
+                p1.kvc_card_room   = (int64_t) f - weights - whole - wl_compute - wl_prewarm - vram_keep(kdev) - parts;
+                fprintf(stderr, "%s: KV card cache: %.2f GiB of K / V at %u tokens; the card's room for it %.2f GiB (%.2f free - %.2f weights "
+                        "- %.2f whole MoE layers - %.2f a long prompt call's compute buffers - %.2f driver and scratch - %.2f kept free - "
+                        "%.2f its ring, layer image and tables)\n", __func__, (double) n_blk*p1.kvc_block_bytes/1073741824.0, n_ctx,
+                        p1.kvc_card_room/1073741824.0, f/1073741824.0, weights/1073741824.0, whole/1073741824.0, wl_compute/1073741824.0,
+                        wl_prewarm/1073741824.0, vram_keep(kdev)/1073741824.0, parts/1073741824.0);
+            }
+        }
         p1.wl_by_device         = wl_spec || !auto_devs.empty();
         pimpl->moe_stream = std::make_unique<llama_moe_stream>(
                 params.moe_stream,

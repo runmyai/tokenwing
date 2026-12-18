@@ -3193,6 +3193,26 @@ llama_moe_stream::llama_moe_stream(
                 own_cap.has && zero_cap_room < (int64_t) mem_available - ram_free ? "the process cap" : "MemAvailable");
     }
 
+    // The KV card cache's split (the blocks llama_kvc_prepare puts on the card, kvc_card_blocks): the chat's blocks go where they cost
+    // the experts least - RAM the experts cannot use (all of them, or the pinned pools, fit beside it), then the card up to its room
+    // (the plan's: after the weights, the whole layers and what a long prompt call borrows), then RAM the experts would have used.
+    // The pools below are sized after the RAM part
+    if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0) {
+        const int64_t room_kv  = zero_cap_room >= 0 ? (mem_available > 0 ? std::min<int64_t>((int64_t) mem_available - ram_free, zero_cap_room) : zero_cap_room)
+                                                    : (mem_available > 0 ? (int64_t) mem_available - ram_free : 0);
+        const int64_t kv       = (int64_t) p1.kvc_n_blk*p1.kvc_block_bytes;
+        const int64_t experts  = (int64_t) block_total*(n_slots > 0 ? n_slots : n_expert);   // what the pools can use at most
+        const int64_t spare    = std::max<int64_t>(0, room_kv - other_bytes - experts);
+        const int64_t in_spare = std::min(kv, spare);
+        const int64_t on_card  = std::min(kv - in_spare, std::max<int64_t>(0, p1.kvc_card_room));
+        kvc_card_blocks = (uint32_t) std::clamp<int64_t>(on_card/p1.kvc_block_bytes, 1, p1.kvc_n_blk);
+        const int64_t in_ram   = (int64_t) (p1.kvc_n_blk - kvc_card_blocks)*p1.kvc_block_bytes;
+        other_bytes += in_ram;
+        fprintf(stderr, "%s: KV card cache: %u of %u blocks on the card (%.2f GiB), %.2f GiB in RAM (%.2f GiB of it RAM the experts cannot "
+                "use) - the pools are sized after it\n", __func__, kvc_card_blocks, p1.kvc_n_blk,
+                (double) kvc_card_blocks*p1.kvc_block_bytes/1073741824.0, in_ram/1073741824.0, std::min(in_ram, in_spare)/1073741824.0);
+    }
+
     if (n_streamed > 0 && n_slots == 0) {
         // slots from a RAM budget: budget / (streamed layers x bytes of one expert). The zero slices of
         // every pool come out of it first, they hold no expert but they do take memory.

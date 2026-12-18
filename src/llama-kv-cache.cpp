@@ -291,6 +291,21 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    // a cache left with no layers (another memory holds their K / V: qwen4exp's KV card cache) rotates them as the model's
+    // attention layers would have been: the rotation is a property of the model's K / V, wherever they are kept
+    if (layers.empty()) {
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (!hparams.has_kv(il) || hparams.is_recr(il)) {
+                continue;
+            }
+            const int32_t hk = (int32_t) hparams.n_embd_head_k(il), hv = (int32_t) hparams.n_embd_head_v(il);
+            n_embd_head_k_all = n_embd_head_k_all == 0 ? hk : (n_embd_head_k_all == hk ? hk : -1);
+            if (!is_mla) {
+                n_embd_head_v_all = n_embd_head_v_all == 0 ? hv : (n_embd_head_v_all == hv ? hv : -1);
+            }
+        }
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;

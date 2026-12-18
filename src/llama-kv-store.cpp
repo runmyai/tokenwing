@@ -280,6 +280,16 @@ void llama_kv_store::worker() {
     }
 }
 
+// rows of a layer's K or V (kv 0 / 1) of stream strm from byte offset off: the device tensor, or host memory read directly
+static void kvs_get(const llama_kv_store::layer & L, int kv, uint32_t strm, void * dst, size_t off, size_t n) {
+    const uint8_t * host = kv == 0 ? L.k_host : L.v_host;
+    if (host) {
+        memcpy(dst, host + off, n);
+    } else {
+        ggml_backend_tensor_get(kv == 0 ? L.k[strm] : L.v[strm], dst, off, n);
+    }
+}
+
 int32_t llama_kv_store::slot_for(llama_seq_id seq, uint32_t iseg) {
     auto & sg = seqs_[seq].segs[iseg];
     if (sg.slot >= 0) {
@@ -388,9 +398,9 @@ void llama_kv_store::process(batch & bt) {
                 }
                 const auto & L = layers_[il];
                 const size_t nk = (size_t) B*kp*L.k_row, nv = (size_t) B*kp*L.v_row;
-                ggml_backend_tensor_get(L.k[a.strm], stage_, (size_t) a.cells[0]*L.k_row, nk);
+                kvs_get(L, 0, a.strm, stage_, (size_t) a.cells[0]*L.k_row, nk);
                 ok = write_bytes(a.seq, stage_, strip_k_[il], (uint64_t) iseg*seg_bytes_ + k_off(il));
-                ggml_backend_tensor_get(L.v[a.strm], stage_, (size_t) a.cells[0]*L.v_row, nv);
+                kvs_get(L, 1, a.strm, stage_, (size_t) a.cells[0]*L.v_row, nv);
                 ok = ok && write_bytes(a.seq, stage_, strip_v_[il], (uint64_t) iseg*seg_bytes_ + v_off(il));
                 bytes += nk + nv;
             }
@@ -435,12 +445,12 @@ void llama_kv_store::process(batch & bt) {
             const auto & L = layers_[il];
             const size_t r0 = (size_t) (a.block % B)*kp;
             if (contiguous(a)) {
-                ggml_backend_tensor_get(L.k[a.strm], base + k_off(il) + r0*L.k_row, (size_t) a.cells[0]*L.k_row, n*kp*L.k_row);
-                ggml_backend_tensor_get(L.v[a.strm], base + v_off(il) + r0*L.v_row, (size_t) a.cells[0]*L.v_row, n*kp*L.v_row);
+                kvs_get(L, 0, a.strm, base + k_off(il) + r0*L.k_row, (size_t) a.cells[0]*L.k_row, n*kp*L.k_row);
+                kvs_get(L, 1, a.strm, base + v_off(il) + r0*L.v_row, (size_t) a.cells[0]*L.v_row, n*kp*L.v_row);
             } else {
                 for (uint32_t k = 0; k < kp; ++k) {
-                    ggml_backend_tensor_get(L.k[a.strm], base + k_off(il) + (r0 + k)*L.k_row, (size_t) a.cells[k]*L.k_row, L.k_row);
-                    ggml_backend_tensor_get(L.v[a.strm], base + v_off(il) + (r0 + k)*L.v_row, (size_t) a.cells[k]*L.v_row, L.v_row);
+                    kvs_get(L, 0, a.strm, base + k_off(il) + (r0 + k)*L.k_row, (size_t) a.cells[k]*L.k_row, L.k_row);
+                    kvs_get(L, 1, a.strm, base + v_off(il) + (r0 + k)*L.v_row, (size_t) a.cells[k]*L.v_row, L.v_row);
                 }
             }
             bytes += n*kp*(L.k_row + L.v_row);
@@ -603,7 +613,7 @@ bool llama_kv_store::check(std::string & why) {
                         for (int kv = 0; kv < 2; ++kv) {
                             const size_t row = kv == 0 ? L.k_row : L.v_row;
                             dev.resize(row);
-                            ggml_backend_tensor_get(kv == 0 ? L.k[c[4]] : L.v[c[4]], dev.data(), (size_t) c[k]*row, row);
+                            kvs_get(L, kv, c[4], dev.data(), (size_t) c[k]*row, row);
                             const uint8_t * got = src + (kv == 0 ? k_off(il) : v_off(il)) + ((size_t) ib*kp + k)*row;
                             if (memcmp(got, dev.data(), row) != 0) {
                                 why = "sequence " + std::to_string(s) + " block " + std::to_string(blk) + " layer " +

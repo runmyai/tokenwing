@@ -16,6 +16,36 @@
 // pooled key of every complete block of kpool tokens (one row per block, in each sequence's block order) and a ring of the
 // recent raw keys, the only raw keys pooling still reads. The blocks follow the attention cache's cells.
 
+// The card's cache of a sparse-attention layer's K / V (see llama_memory_hybrid_idx::get_kvc)
+struct llama_kvc_layer {
+    ggml_tensor * k_pool = nullptr;
+    ggml_tensor * v_pool = nullptr;
+    ggml_tensor * state  = nullptr;
+    ggml_tensor * ram_k  = nullptr;
+    ggml_tensor * ram_v  = nullptr;
+    ggml_tensor * k_full = nullptr;   // the attention cache's own K / V, kept only for a test that compares (else null)
+    ggml_tensor * v_full = nullptr;
+};
+
+// The card cache's memory, made before the memory is built (llama_model::create_memory): the sparse-attention layers leave the
+// attention cache only when it exists
+struct llama_kvc_parts {
+    std::map<int32_t, llama_kvc_layer>   layers;
+    ggml_tensor *                        stage_k = nullptr;
+    ggml_tensor *                        stage_v = nullptr;
+    std::vector<ggml_context_ptr>        ctxs;
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    uint32_t                             n_slots  = 0;
+    uint32_t                             n_blocks = 0;
+    uint32_t                             n_ram    = 0;
+    bool                                 keep_full = false;   // test (MOE_STREAM_TEST_KVC_KEEP_FULL): the attention cache keeps its K / V
+};
+
+// nullptr where it cannot run: not qwen4exp, the cache not on one GPU that reads host memory directly, flash attention off,
+// several sequences, page-locked RAM or device memory not to be had (the layers then keep their attention cache)
+std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
+        uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc);
+
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:
     llama_memory_hybrid_idx(
@@ -45,7 +75,9 @@ public:
     const layer_filter_cb & filter_idx,
                             /* the KV store: its directory (empty = none) and the expert reader's busy check */
        const std::string & kv_store_dir = std::string(),
-     std::function<bool()> kv_store_io_busy = nullptr);
+     std::function<bool()> kv_store_io_busy = nullptr,
+                            /* the card cache (llama_kvc_prepare), or null */
+     std::unique_ptr<llama_kvc_parts> kvc_parts = nullptr);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -72,6 +104,9 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
+
+    // (the card cache holding the sparse-attention K / V cannot rotate them: no shifts then)
+    bool get_can_shift() const override { return !kvc_owns && llama_memory_hybrid::get_can_shift(); }
 
     // state write/load
 
@@ -124,21 +159,15 @@ public:
     //              -1) | slot_stamp | slot_ref | slot_gen | miss_block | miss_slot] (n_slots each), read and written by the
     //              device only; a slot holds its block for the generation it was filled in (kvc_gen, raised by every edit)
     //   ram_k / ram_v: [row, n_seq * kvc_ram_rows] - the token of rank r of sequence s in row s*kvc_ram_rows + r
-    struct kvc_layer {
-        ggml_tensor * k_pool = nullptr;
-        ggml_tensor * v_pool = nullptr;
-        ggml_tensor * state  = nullptr;
-        ggml_tensor * ram_k  = nullptr;
-        ggml_tensor * ram_v  = nullptr;
-        ggml_tensor * k_full = nullptr;   // the attention cache's own K / V (a test compares)
-        ggml_tensor * v_full = nullptr;
-    };
+    using kvc_layer = llama_kvc_layer;
     const kvc_layer * get_kvc(int32_t il) const;   // nullptr: no cache for this layer (and then for none)
     // a long prompt's layer-by-layer call reads one layer at a time from a full image of it in rank order: [row, kvc_ram_rows]
     // on the device, filled from RAM at the layer's first chunk (nullptr: none - the layers' rows differ)
     ggml_tensor * get_kvc_stage_k() const { return kvc_stage_k; }
     ggml_tensor * get_kvc_stage_v() const { return kvc_stage_v; }
     uint32_t get_kvc_slots()    const { return kvc_slots; }
+    // the card cache holds the sparse-attention layers' only K / V (their attention cache has none)
+    bool get_kvc_owns() const { return kvc_owns; }
     uint32_t get_kvc_blocks()   const { return kvc_blocks; }
     uint32_t get_kvc_ram_rows() const { return kvc_ram_rows; }
     // whether seq_id's K / V in RAM and in the ring are its cells' (false after a restore, a copy or a shift placed cells
@@ -198,6 +227,7 @@ private:
     std::map<int32_t, kvc_layer>        kvc;
     std::vector<ggml_context_ptr>       kvc_ctxs;
     std::vector<ggml_backend_buffer_ptr> kvc_bufs;   // the device pools and states, the RAM (pinned) and its device views
+    bool                                kvc_owns = false;   // the sparse-attention layers have no attention cache K / V
     ggml_tensor *                       kvc_stage_k  = nullptr;
     ggml_tensor *                       kvc_stage_v  = nullptr;
     uint32_t                            kvc_slots    = 0;
@@ -205,10 +235,10 @@ private:
     uint32_t                            kvc_ram_rows = 0;
     std::array<bool, LLAMA_MAX_SEQ>     kvc_ok = {};
     int32_t                             kvc_gen = 1;
-    void kvc_create(uint32_t n_seq_max);
     // an edit of seq_id (every sequence: < 0) from position p0 on; ok: 1 the sequence is emptied, -1 its K / V in RAM no
     // longer match its cells (a restore, a copy, a shift, a removal in the middle), 0 unchanged (a cut of its end)
     void kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok);
+    void kvc_ring_fill(llama_seq_id s, uint32_t n);
 
     // the KV store, null without a directory or where it cannot run; declared after the caches' members so it is
     // destroyed (its thread joined) first

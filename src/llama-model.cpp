@@ -4776,6 +4776,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        // the sparse-attention layers' K / V in the card's cache: made first, and only then do those layers
+                        // leave the attention cache (a cache that could not be made leaves them as they were)
+                        std::unique_ptr<llama_kvc_parts> kvc_parts = filter_idx && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP ?
+                            llama_kvc_prepare(*this, params.type_k, params.type_v, cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
+                                    cparams.n_rs_seq, cparams.offload_kqv, cparams.flash_attn, params.no_alloc) : nullptr;
+                        if (kvc_parts && !kvc_parts->keep_full) {
+                            std::set<int32_t> qsa;
+                            for (const auto & [il, x] : kvc_parts->layers) {
+                                qsa.insert(il);
+                            }
+                            filter_attn = [fa = std::move(filter_attn), qsa](uint32_t il) { return (!fa || fa(il)) && qsa.count((int32_t) il) == 0; };
+                        }
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
@@ -4797,7 +4809,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx),
                             /* kv_store_dir      */ params.kv_store_dir,
-                            /* kv_store_io_busy  */ params.io_busy);
+                            /* kv_store_io_busy  */ params.io_busy,
+                            /* kvc_parts         */ std::move(kvc_parts));
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

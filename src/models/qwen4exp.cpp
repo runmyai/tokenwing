@@ -1021,6 +1021,7 @@ public:
     int  kvc_mode  = 0;     // see llama_memory_hybrid_idx_context::kvc_mode
     bool kvc_fused = false; // the sparse-attention layers can take the fused selection
     bool kvc_lm    = false; // a layer-by-layer call's graph (its first ubatch alone fills the layer image)
+    bool kvc_owns  = false; // the sparse-attention layers have no attention cache K / V (the card cache holds them)
     uint32_t n_top = 0;     // picked blocks per token
 
     const llama_memory_hybrid_idx_context * mctx;
@@ -1036,8 +1037,10 @@ public:
 
 bool llama_model_qwen4exp::graph::qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const {
     const int64_t   hd = hparams.n_embd_head_k();
-    const ggml_type kt = mctx_hyb->get_attn()->get_k(ctx0, il)->type;
-    const ggml_type vt = mctx_hyb->get_attn()->get_v(ctx0, il)->type;
+    const auto *    kvc = mctx_hyb->get_kvc(il);
+    const bool      own = kvc && mctx_hyb->get_mem_idx()->get_kvc_owns();   // (the layer has no attention cache K / V)
+    const ggml_type kt  = own ? kvc->k_pool->type : mctx_hyb->get_attn()->get_k(ctx0, il)->type;
+    const ggml_type vt  = own ? kvc->v_pool->type : mctx_hyb->get_attn()->get_v(ctx0, il)->type;
     // (the CUDA cell builder sorts up to 8192 picked pools: QSA_BUILD_MAX_POOLS in ggml-cuda/qsa-sparse-attn.cuh)
     return model.prefill_qsa_fused_on() && n_top_pool <= 8192 && cparams.flash_attn && !hparams.attn_soft_cap &&
            hparams.f_max_alibi_bias == 0.0f && (hd == 64 || hd == 128 || hd == 256) && kt == vt &&
@@ -1148,10 +1151,13 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         // prompts read a layer image in rank order with today's kernels: a layer-by-layer call fills it once per layer (one
         // layer per graph, the call's ubatches in turn), a graph of all layers once per layer and ubatch (its layers take turns,
         // the stream keeps the order); replies and short pieces read the blocks their tokens pick, through the cache
+        inp->kvc_owns = mctx_hyb->get_mem_idx()->get_kvc_owns();
         inp->kvc_lm   = lm_il1 >= 0;
         inp->kvc_mode = mctx_hyb->kvc_mode(ubatch, !inp->kvc_lm || n_qsa == 1, inp->kvc_lm);
         if (inp->kvc_mode == 1 && !inp->kvc_fused) {
-            inp->kvc_mode = 0;
+            // the cache's reads need the fused selection; else the layer image (any selection), else the cells
+            const bool stage_ok = mctx_hyb->get_mem_idx()->get_kvc_stage_k() && (!inp->kvc_lm || n_qsa == 1);
+            inp->kvc_mode = stage_ok ? 2 : 0;
         }
         mctx_hyb->get_mem_idx()->kvc_graphs[inp->kvc_mode]++;
         if (inp->kvc_mode == 2) {
@@ -1298,7 +1304,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
             sel_cells->op_params[6] = base;
             sel_cells->op_params[7] = base/ring;   // the sequences
             static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
-            if (check) {
+            if (check && kvc->k_full) {
                 // test: the attention cache's own K / V, which every resolved row must equal byte for byte
                 const void * pk = kvc->k_full->data, * pv = kvc->v_full->data;
                 memcpy(&sel_cells->op_params[8],  &pk, sizeof(pk));
@@ -1410,8 +1416,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        // (a layer whose K / V the card cache holds alone has no attention cache rows: its writes are below)
+        if (!(inp_kpool && inp_kpool->kvc_owns)) {
+            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+        }
     }
 
     // the card cache (llama_memory_hybrid_idx::get_kvc): every token's K / V also into RAM, where an older block is read
@@ -1449,7 +1458,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
         }
         static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
-        if (check && inp_kpool->kvc_mode == 2 && inp_kpool->pool_seq >= 0) {
+        if (check && inp_kpool->kvc_mode == 2 && inp_kpool->pool_seq >= 0 && kvc->k_full) {
             // test: the layer image's complete blocks against the attention cache's own cells (the block table), counted in
             // the cache state's control word 14
             const auto * mem = inp_kpool->mctx->get_mem_idx();
@@ -1470,8 +1479,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     }
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+    if (!(inp_kpool && inp_kpool->kvc_owns)) {
+        k = mctx_cur->get_k(ctx0, il);
+        v = mctx_cur->get_v(ctx0, il);
+    }
+    GGML_ASSERT((k != nullptr || inp_kpool->kvc_mode != 0) && "the card cache holds the K / V: every ubatch reads through it");
     if (kvc && inp_kpool->kvc_mode != 0) {
         // mode 1: the picked cells are rows of the card's pool (the selection resolved them; blocks it found no slot for are
         // read from RAM); mode 2: rows of the layer's image, its ranks (n_kv of them cover the sequence)

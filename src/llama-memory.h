@@ -167,6 +167,10 @@ struct llama_memory_i {
     // for every layer
     virtual bool device_pending() const { return false; }
 
+    // the KV store's files of a saved sequence kept by links in dir / brought back from dir before a restore (llama.h)
+    virtual bool kv_link(llama_seq_id seq_id, const char * dir) { GGML_UNUSED(seq_id); GGML_UNUSED(dir); return false; }
+    virtual bool kv_adopt(const char * dir) { GGML_UNUSED(dir); return false; }
+
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update
     virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;

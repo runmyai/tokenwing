@@ -2,7 +2,9 @@
 
 #include "llama.h"
 
+#include <array>
 #include <condition_variable>
+#include <map>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -23,8 +25,13 @@ struct ggml_backend_event;
 // File and RAM layout: segments of seg_blocks blocks; a segment holds, for each layer, the K rows of its seg_blocks*kpool
 // tokens, then their V rows, each strip padded to the direct-I/O alignment. RAM holds whole segments in slots (page-locked
 // where the backend offers it): a sequence's newest segment stays in a slot until it is complete; a complete segment is
-// written to the file in the background (only while the expert reader has nothing in flight) and stays in its slot until
-// a slot is needed (least recently used first).
+// written in the background (only while the expert reader has nothing in flight) and stays in its slot until a slot is
+// needed (least recently used first).
+//
+// Files: a complete segment is one file in the directory, named by a hash of its contents (seg-<name>.kvs), written once and
+// never changed; segments alike (chats that share a start) are one file. A saved chat names its segments and keeps them by
+// hard links in a folder of its own (link_named); the store's own names go when no sequence of it uses them, so a file lives as
+// long as a saved chat or a sequence holds it. A segment still being written by a long prompt is a .part file.
 class llama_kv_store {
 public:
     struct layer {
@@ -83,6 +90,22 @@ public:
     // card cache, truth(i, k, v) gives layers[i]'s K and V rows of sequence 0 in block order (where they are now)
     bool check(std::string & why, const std::function<bool(size_t, std::vector<uint8_t> &, std::vector<uint8_t> &)> & truth = nullptr);
 
+    using name_t = std::array<uint64_t, 2>;
+
+    // after barrier(): the names of seq's first segments that are complete and in their files (at most the first n_max)
+    std::vector<name_t> named_prefix(llama_seq_id seq, uint32_t n_max = UINT32_MAX) const;
+    // the named prefix's files hard-linked (else copied) into dir, made if needed; false when one could not be
+    bool link_named(llama_seq_id seq, const std::string & dir) const;
+    // before a restore: the segment files in dir linked (else copied) into the store's directory where it has none of that name
+    bool adopt(const std::string & dir);
+    // a segment's bytes by name into dst (seg_bytes(), aligned to 4096), its contents checked against the name
+    bool read_named(const name_t & name, uint8_t * dst) const;
+    // after a restore placed seq's first names.size() segments' blocks: they are held, named and committed (nothing copied again)
+    void set_named(llama_seq_id seq, const std::vector<name_t> & names);
+    uint32_t seg_blocks() const { return p_.seg_blocks; }
+    // the K (kv 0) or V strip of layers[i] in a segment's bytes
+    size_t strip_off(size_t i, int kv) const { return kv == 0 ? k_off(i) : v_off(i); }
+
     struct stats {
         uint64_t blocks_copied  = 0;
         uint64_t bytes_copied   = 0;
@@ -122,14 +145,16 @@ private:
         bool                 dirty   = false; // the slot holds blocks the file does not
         std::vector<uint8_t> present;         // per block: every layer copied
         std::vector<uint64_t> lmask;          // per block: the layers copied
-        uint64_t             file_lmask = 0;  // layers whose strips went straight to the file (a whole segment at once)
+        uint64_t             file_lmask = 0;  // layers whose strips went straight to the .part file (a whole segment at once)
         uint32_t             n_present = 0;
         uint64_t             last_use  = 0;
+        intptr_t             part      = -1;      // the .part file a long prompt's layer groups write, until it is complete
+        std::vector<uint64_t> strip_h;            // per layer, K then V: the strips' hashes (two seeds each) as they were written
+        name_t               name {};             // the named file holding its bytes as they were when it was complete
+        bool                 has_name = false;    // (still readable after a later edit: on_file then says it is stale)
     };
 
     struct seq_state {
-        int                   fd = -1;          // the sequence's file (opened at its first write)
-        std::string           path;
         std::vector<segment>  segs;
         std::vector<uint32_t> cells;            // per block: its cells and stream (for the check), 4 + 1 each
     };
@@ -138,10 +163,16 @@ private:
     void process(batch & b);
     void copy_rows(size_t il, const job & a, size_t n, bool run, uint8_t * dk, uint8_t * dv);   // n blocks of layers_[il] from a on
     int32_t slot_for(llama_seq_id seq, uint32_t iseg);     // a slot holding the segment (read back from the file if needed)
-    bool write_segment(llama_seq_id seq, uint32_t iseg);    // whole segment, in 1 MiB pieces, while the reader is idle
-    bool write_bytes(llama_seq_id seq, const uint8_t * src, size_t n, uint64_t off);   // (the pieces and the wait)
-    bool read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst);
-    bool open_file(seq_state & ss, llama_seq_id seq);
+    bool write_segment(llama_seq_id seq, uint32_t iseg);    // a complete slot to its named file (if none of that name yet)
+    bool write_bytes(intptr_t fh, const uint8_t * src, size_t n, uint64_t off);   // in 1 MiB pieces, while the reader is idle
+    bool read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst) const;
+    bool open_part(llama_seq_id seq, uint32_t iseg);
+    void strip_hash(segment & sg, size_t il, int kv, const uint8_t * data);   // the strip's hashes from its meaningful bytes
+    name_t name_of(const segment & sg) const;
+    bool finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t * slot);   // a complete segment gets its name and file
+    void release(segment & sg);                             // the segment's name and .part let go of
+    std::string pool_path(const name_t & n) const;
+    std::string part_path(llama_seq_id seq, uint32_t iseg) const;
     uint8_t * slot_ptr(int32_t slot) const { return base_ + (size_t) slot*seg_bytes_; }
     size_t k_off(size_t il) const { return lay_off_[il]; }
     size_t v_off(size_t il) const { return lay_off_[il] + strip_k_[il]; }
@@ -161,6 +192,8 @@ private:
     uint64_t           use_clock_ = 0;
 
     std::vector<seq_state> seqs_;
+    std::map<name_t, int>  refs_;      // the store's own named files: how many of its segments use each (0 = removed)
+    std::vector<name_t>    adopted_;   // names adopt() linked in that no segment took (removed at the end)
 
     // main thread only: blocks committed and not handed over yet, and per sequence the blocks committed since they last
     // changed (a block is handed over once: a layer-major prompt commits each block on every pass over its ubatch)

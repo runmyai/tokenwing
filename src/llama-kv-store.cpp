@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -21,6 +22,27 @@
 
 static size_t kvs_pad(size_t n, size_t a) {
     return (n + a - 1)/a*a;
+}
+
+// a segment file's name: a 64-bit hash with two seeds of its strips' bytes (xxHash64's rounds; no adversary, our own data)
+static uint64_t kvs_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
+static uint64_t kvs_hash(const uint8_t * p, size_t n, uint64_t seed) {
+    const uint64_t P1 = 0x9E3779B185EBCA87ull, P2 = 0xC2B2AE3D27D4EB4Full, P3 = 0x165667B19E3779F9ull;
+    uint64_t v[4] = { seed + P1 + P2, seed + P2, seed, seed - P1 };
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        for (int k = 0; k < 4; ++k) {
+            uint64_t w;
+            memcpy(&w, p + i + 8*k, 8);
+            v[k] = kvs_rotl(v[k] + w*P2, 31)*P1;
+        }
+    }
+    uint64_t h = kvs_rotl(v[0], 1) + kvs_rotl(v[1], 7) + kvs_rotl(v[2], 12) + kvs_rotl(v[3], 18) + n;
+    for (; i < n; ++i) {
+        h = kvs_rotl(h ^ (p[i]*P3), 11)*P1;
+    }
+    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
+    return h;
 }
 
 std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::vector<layer> layers, std::string & why) {
@@ -106,9 +128,13 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
         return nullptr;
     }
     st->full_mask_ = st->layers_.size() == 64 ? ~0ull : ((1ull << st->layers_.size()) - 1);
-    for (uint32_t s = 0; s < p.n_seq; ++s) {
-        st->seqs_[s].path = (std::filesystem::path(p.dir) / ("kv-" + std::to_string((long long) getpid()) + "-" +
-                std::to_string((unsigned long long) (uintptr_t) st.get()) + "-" + std::to_string(s) + ".bin")).string();
+    // the directory's own names and unfinished files from an earlier run are no one's now (a saved chat keeps its segments by
+    // links of its own)
+    for (const auto & e : std::filesystem::directory_iterator(p.dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("seg-", 0) == 0 && (e.path().extension() == ".kvs" || e.path().extension() == ".part")) {
+            std::filesystem::remove(e.path(), ec);
+        }
     }
     st->thr_ = std::thread([s = st.get()] { s->worker(); });
     return st;
@@ -124,9 +150,13 @@ llama_kv_store::~llama_kv_store() {
         thr_.join();
     }
     for (auto & ss : seqs_) {
-        if (ss.fd >= 0) {
-            llama_os_file_close(ss.fd);
-            llama_os_file_remove(ss.path.c_str());
+        for (auto & sg : ss.segs) {
+            release(sg);
+        }
+    }
+    for (const auto & nm : adopted_) {
+        if (refs_.find(nm) == refs_.end()) {
+            llama_os_file_remove(pool_path(nm).c_str());
         }
     }
     if (buf_) {
@@ -255,14 +285,15 @@ void llama_kv_store::seq_drop_from(llama_seq_id seq, uint32_t block_from) {
             sg.lmask[b] = 0;
         }
         if (b0 == 0) {
-            // the whole segment goes: its slot is free again, the file's copy is stale
+            // the whole segment goes: its slot is free again, its file is no longer this sequence's
             if (sg.slot >= 0) {
                 slot_seq_[sg.slot] = -1;
                 slot_seg_[sg.slot] = -1;
             }
+            release(sg);
             sg = segment();
         } else {
-            sg.on_file = false;   // the blocks before b0 stay valid (in the slot, or in the file until it is read back)
+            sg.on_file = false;   // the blocks before b0 stay valid (in the slot, or in its file until it is read back)
         }
     }
     if (ss.cells.size() > (size_t) block_from*5) {
@@ -396,7 +427,7 @@ void llama_kv_store::process(batch & bt) {
         }
         // a whole segment not in RAM: each layer's strips straight to the file through the staging buffer (a long prompt's
         // segments arrive a layer group at a time, so none of them is complete in RAM before the last group)
-        const bool whole = n == B && a.block % B == 0 && contiguous(a) && sg.slot < 0 && open_file(ss, a.seq);
+        const bool whole = n == B && a.block % B == 0 && contiguous(a) && sg.slot < 0 && open_part(a.seq, iseg);
         if (whole) {
             bool ok = true;
             for (size_t il = 0; il < layers_.size() && ok; ++il) {
@@ -406,9 +437,11 @@ void llama_kv_store::process(batch & bt) {
                 const auto & L = layers_[il];
                 const size_t nk = (size_t) B*kp*L.k_row, nv = (size_t) B*kp*L.v_row;
                 copy_rows(il, a, B, true, stage_, nullptr);
-                ok = write_bytes(a.seq, stage_, strip_k_[il], (uint64_t) iseg*seg_bytes_ + k_off(il));
+                strip_hash(sg, il, 0, stage_);
+                ok = write_bytes(sg.part, stage_, strip_k_[il], k_off(il));
                 copy_rows(il, a, B, true, nullptr, stage_);
-                ok = ok && write_bytes(a.seq, stage_, strip_v_[il], (uint64_t) iseg*seg_bytes_ + v_off(il));
+                strip_hash(sg, il, 1, stage_);
+                ok = ok && write_bytes(sg.part, stage_, strip_v_[il], v_off(il));
                 bytes += nk + nv;
             }
             if (ok) {
@@ -430,10 +463,7 @@ void llama_kv_store::process(batch & bt) {
                     ss.cells[(size_t) b.block*5 + 4] = b.strm;
                 }
                 if (sg.file_lmask == full_mask_) {
-                    sg.on_file = true;
-                    sg.dirty   = false;
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    st_.segs_written++;
+                    finish_named(a.seq, iseg, nullptr);   // (the .part file holds every strip: it becomes the named file)
                 }
                 i += n;
                 continue;
@@ -539,18 +569,30 @@ void llama_kv_store::copy_rows(size_t il, const job & a, size_t n, bool run, uin
     }
 }
 
-bool llama_kv_store::open_file(seq_state & ss, llama_seq_id seq) {
-    if (ss.fd >= 0) {
+std::string llama_kv_store::pool_path(const name_t & n) const {
+    char buf[48];
+    snprintf(buf, sizeof(buf), "seg-%016llx%016llx.kvs", (unsigned long long) n[0], (unsigned long long) n[1]);
+    return (std::filesystem::path(p_.dir) / buf).string();
+}
+
+std::string llama_kv_store::part_path(llama_seq_id seq, uint32_t iseg) const {
+    return (std::filesystem::path(p_.dir) / ("seg-" + std::to_string((long long) getpid()) + "-" +
+            std::to_string((unsigned long long) (uintptr_t) this) + "-" + std::to_string(seq) + "-" + std::to_string(iseg) + ".part")).string();
+}
+
+bool llama_kv_store::open_part(llama_seq_id seq, uint32_t iseg) {
+    auto & sg = seqs_[seq].segs[iseg];
+    if (sg.part >= 0) {
         return true;
     }
     bool direct = false;
-    const intptr_t fh = llama_os_file_open_rw(ss.path.c_str(), direct);
-    if (fh < 0) {
+    const std::string path = part_path(seq, iseg);
+    sg.part = llama_os_file_open_rw(path.c_str(), direct);
+    if (sg.part < 0) {
         static bool said = false;
         if (!said) {
             said = true;
-            LLAMA_LOG_WARN("%s: the KV store cannot open '%s': sequence %d's blocks stay in RAM / on the device only\n",
-                    __func__, ss.path.c_str(), seq);
+            LLAMA_LOG_WARN("%s: the KV store cannot write in '%s': its blocks stay in RAM / on the device only\n", __func__, p_.dir.c_str());
         }
         return false;
     }
@@ -561,15 +603,107 @@ bool llama_kv_store::open_file(seq_state & ss, llama_seq_id seq) {
             LLAMA_LOG_INFO("%s: the KV store's file system takes no direct I/O: buffered writes\n", __func__);
         }
     }
-    ss.fd = (int) fh;
     return true;
 }
 
-bool llama_kv_store::write_bytes(llama_seq_id seq, const uint8_t * src, size_t n_bytes, uint64_t off) {
-    auto & ss = seqs_[seq];
-    if (!open_file(ss, seq)) {
-        return false;
+void llama_kv_store::strip_hash(segment & sg, size_t il, int kv, const uint8_t * data) {
+    const auto & L = layers_[il];
+    const size_t n = (size_t) p_.seg_blocks*p_.kpool*(kv == 0 ? L.k_row : L.v_row);   // (the padding after it is not the segment's)
+    if (sg.strip_h.size() != 4*layers_.size()) {
+        sg.strip_h.assign(4*layers_.size(), 0);
     }
+    sg.strip_h[4*il + 2*kv + 0] = kvs_hash(data, n, 1);
+    sg.strip_h[4*il + 2*kv + 1] = kvs_hash(data, n, 2);
+}
+
+llama_kv_store::name_t llama_kv_store::name_of(const segment & sg) const {
+    const auto * d = (const uint8_t *) sg.strip_h.data();
+    const size_t n = sg.strip_h.size()*sizeof(uint64_t);
+    return { kvs_hash(d, n, 3), kvs_hash(d, n, 4) };
+}
+
+// a complete segment (its bytes in slot, or every strip in its .part file when slot is null): its name; the named file made
+// from it unless the directory has one of that name already (the same bytes)
+bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t * slot) {
+    auto & sg = seqs_[seq].segs[iseg];
+    if (slot) {
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            strip_hash(sg, il, 0, slot + k_off(il));
+            strip_hash(sg, il, 1, slot + v_off(il));
+        }
+    }
+    const name_t nm = name_of(sg);
+    std::error_code ec;
+    const std::string path = pool_path(nm);
+    const bool have = (sg.has_name && sg.name == nm) || refs_.count(nm) > 0 || std::filesystem::exists(path, ec);
+    bool ok = true, wrote = false;
+    if (!have) {
+        if (slot) {
+            ok = open_part(seq, iseg) && write_bytes(sg.part, slot, seg_bytes_, 0);
+        }
+        if (ok && sg.part >= 0) {
+            llama_os_file_close(sg.part);
+            sg.part = -1;
+            std::filesystem::rename(part_path(seq, iseg), path, ec);
+            ok = !ec;
+            wrote = ok;
+        } else {
+            ok = false;
+        }
+    }
+    if (sg.part >= 0) {
+        llama_os_file_close(sg.part);
+        sg.part = -1;
+    }
+    std::filesystem::remove(part_path(seq, iseg), ec);
+    if (!ok) {
+        return false;   // (it stays dirty in its slot, or the prompt's blocks of it are held nowhere: never named)
+    }
+    if (!(sg.has_name && sg.name == nm)) {
+        if (sg.has_name) {
+            const name_t old = sg.name;
+            sg.has_name = false;
+            if (--refs_[old] <= 0) {
+                refs_.erase(old);
+                llama_os_file_remove(pool_path(old).c_str());
+            }
+        }
+        refs_[nm]++;
+        sg.name     = nm;
+        sg.has_name = true;
+        adopted_.erase(std::remove(adopted_.begin(), adopted_.end(), nm), adopted_.end());
+    }
+    sg.on_file = true;
+    sg.dirty   = false;
+    if (wrote) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        st_.segs_written++;
+    }
+    return true;
+}
+
+void llama_kv_store::release(segment & sg) {
+    if (sg.part >= 0) {
+        llama_os_file_close(sg.part);
+        sg.part = -1;
+        for (uint32_t s = 0; s < p_.n_seq; ++s) {   // (its path names its sequence and place: find them)
+            for (uint32_t i = 0; i < seqs_[s].segs.size(); ++i) {
+                if (&seqs_[s].segs[i] == &sg) {
+                    llama_os_file_remove(part_path((llama_seq_id) s, i).c_str());
+                }
+            }
+        }
+    }
+    if (sg.has_name) {
+        sg.has_name = false;
+        if (--refs_[sg.name] <= 0) {
+            refs_.erase(sg.name);
+            llama_os_file_remove(pool_path(sg.name).c_str());
+        }
+    }
+}
+
+bool llama_kv_store::write_bytes(intptr_t fh, const uint8_t * src, size_t n_bytes, uint64_t off) {
     const int64_t t0 = ggml_time_us();
     int64_t t_wait = 0;
     const size_t piece = (size_t) 1 << 20;
@@ -584,11 +718,11 @@ bool llama_kv_store::write_bytes(llama_seq_id seq, const uint8_t * src, size_t n
             t_wait += ggml_time_us() - tw;
         }
         const size_t n = std::min(piece, n_bytes - done);
-        if (!llama_os_file_pwrite(ss.fd, src + done, n, off + done)) {
+        if (!llama_os_file_pwrite(fh, src + done, n, off + done)) {
             static bool said = false;
             if (!said) {
                 said = true;
-                LLAMA_LOG_WARN("%s: the KV store's write to '%s' failed: its blocks stay in RAM / on the device only\n", __func__, ss.path.c_str());
+                LLAMA_LOG_WARN("%s: the KV store's write in '%s' failed: its blocks stay in RAM / on the device only\n", __func__, p_.dir.c_str());
             }
             return false;
         }
@@ -603,22 +737,146 @@ bool llama_kv_store::write_bytes(llama_seq_id seq, const uint8_t * src, size_t n
 
 bool llama_kv_store::write_segment(llama_seq_id seq, uint32_t iseg) {
     auto & sg = seqs_[seq].segs[iseg];
-    if (sg.slot < 0 || !write_bytes(seq, slot_ptr(sg.slot), seg_bytes_, (uint64_t) iseg*seg_bytes_)) {
+    return sg.slot >= 0 && finish_named(seq, iseg, slot_ptr(sg.slot));
+}
+
+static bool kvs_read_file(const std::string & path, uint8_t * dst, size_t n) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec)) {
         return false;
     }
-    sg.dirty   = false;
-    sg.on_file = true;
-    std::lock_guard<std::mutex> lk(mtx_);
-    st_.segs_written++;
+    bool direct = false;
+    const intptr_t fh = llama_os_file_open_rw(path.c_str(), direct);
+    if (fh < 0) {
+        return false;
+    }
+    const bool ok = llama_os_file_pread(fh, dst, n, 0);
+    llama_os_file_close(fh);
+    return ok;
+}
+
+bool llama_kv_store::read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst) const {
+    const auto & sg = seqs_[seq].segs[iseg];
+    if (sg.part >= 0) {
+        return llama_os_file_pread(sg.part, dst, seg_bytes_, 0);
+    }
+    return sg.has_name && kvs_read_file(pool_path(sg.name), dst, seg_bytes_);
+}
+
+std::vector<llama_kv_store::name_t> llama_kv_store::named_prefix(llama_seq_id seq, uint32_t n_max) const {
+    std::vector<name_t> out;
+    if (seq < 0 || (uint32_t) seq >= p_.n_seq) {
+        return out;
+    }
+    for (const auto & sg : seqs_[seq].segs) {
+        if (out.size() >= n_max || !sg.has_name || !sg.on_file || sg.n_present != p_.seg_blocks) {
+            break;
+        }
+        out.push_back(sg.name);
+    }
+    return out;
+}
+
+// a file linked where another name of it is wanted; a copy where the file system has no hard links
+static bool kvs_link(const std::string & from, const std::string & to) {
+    std::error_code ec;
+    if (std::filesystem::exists(to, ec)) {
+        return true;
+    }
+    std::filesystem::create_hard_link(from, to, ec);
+    if (!ec) {
+        return true;
+    }
+    const std::string tmp = to + ".copy";
+    std::filesystem::copy_file(from, tmp, std::filesystem::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        std::filesystem::rename(tmp, to, ec);
+    }
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
     return true;
 }
 
-bool llama_kv_store::read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst) {
-    auto & ss = seqs_[seq];
-    if (ss.fd < 0) {
+bool llama_kv_store::link_named(llama_seq_id seq, const std::string & dir) const {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    bool ok = std::filesystem::is_directory(dir, ec);
+    for (const auto & nm : named_prefix(seq)) {
+        const std::string from = pool_path(nm);
+        ok = ok && kvs_link(from, (std::filesystem::path(dir) / std::filesystem::path(from).filename()).string());
+    }
+    return ok;
+}
+
+bool llama_kv_store::adopt(const std::string & dir) {
+    std::error_code ec;
+    bool ok = true;
+    for (const auto & e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string fn = e.path().filename().string();
+        unsigned long long a = 0, b = 0;
+        if (fn.size() != 4 + 32 + 4 || fn.rfind("seg-", 0) != 0 || e.path().extension() != ".kvs" ||
+                sscanf(fn.c_str() + 4, "%16llx%16llx", &a, &b) != 2) {
+            continue;
+        }
+        const name_t nm = { (uint64_t) a, (uint64_t) b };
+        const std::string to = pool_path(nm);
+        if (refs_.count(nm) == 0 && !std::filesystem::exists(to, ec)) {
+            ok = kvs_link(e.path().string(), to) && ok;
+            adopted_.push_back(nm);
+        }
+    }
+    return ok && !ec;
+}
+
+bool llama_kv_store::read_named(const name_t & nm, uint8_t * dst) const {
+    if (!kvs_read_file(pool_path(nm), dst, seg_bytes_)) {
         return false;
     }
-    return llama_os_file_pread(ss.fd, dst, seg_bytes_, (uint64_t) iseg*seg_bytes_);
+    segment tmp;   // (the name checked against the bytes: a damaged or foreign file is no segment)
+    auto * self = const_cast<llama_kv_store *>(this);
+    for (size_t il = 0; il < layers_.size(); ++il) {
+        self->strip_hash(tmp, il, 0, dst + k_off(il));
+        self->strip_hash(tmp, il, 1, dst + v_off(il));
+    }
+    return name_of(tmp) == nm;
+}
+
+void llama_kv_store::set_named(llama_seq_id seq, const std::vector<name_t> & names) {
+    if (seq < 0 || (uint32_t) seq >= p_.n_seq) {
+        return;
+    }
+    const uint32_t B = p_.seg_blocks;
+    auto & ss = seqs_[seq];
+    auto & done = committed_[seq];
+    if (ss.segs.size() < names.size()) {
+        ss.segs.resize(names.size());
+    }
+    if (done.size() < (size_t) names.size()*B) {
+        done.resize((size_t) names.size()*B, 0);
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        auto & sg = ss.segs[i];
+        if (sg.slot >= 0) {
+            slot_seq_[sg.slot] = -1;
+            slot_seg_[sg.slot] = -1;
+        }
+        release(sg);
+        sg = segment();
+        sg.present.assign(B, 1);
+        sg.lmask.assign(B, full_mask_);
+        sg.n_present = B;
+        sg.file_lmask = full_mask_;
+        sg.name      = names[i];
+        sg.has_name  = true;
+        sg.on_file   = true;
+        refs_[names[i]]++;
+        adopted_.erase(std::remove(adopted_.begin(), adopted_.end(), names[i]), adopted_.end());
+        std::fill(done.begin() + (size_t) i*B, done.begin() + (size_t) (i + 1)*B, 1);
+    }
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+            [&](const job & j) { return j.seq == seq && j.block < (uint32_t) names.size()*B; }), pending_.end());
 }
 
 bool llama_kv_store::check(std::string & why, const std::function<bool(size_t, std::vector<uint8_t> &, std::vector<uint8_t> &)> & truth) {

@@ -1264,6 +1264,14 @@ extern "C" {
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
 
+    // A context with a KV store (--kv-store-dir) keeps the finished parts of the sparse-attention KV in files there, named by
+    // their contents, and a sequence's saved state names those files instead of holding their rows. kv_link: right after
+    // saving seq_id's state, keep the files it names by hard links (copies where the file system has none) in dir, made if
+    // needed. kv_adopt: before restoring a state saved that way, bring dir's files back into the store's directory. A state
+    // whose files cannot be found is refused, as a missing one. false: no KV store, or a file could not be linked.
+    LLAMA_API bool llama_state_seq_kv_link (struct llama_context * ctx, llama_seq_id seq_id, const char * dir);
+    LLAMA_API bool llama_state_kv_adopt    (struct llama_context * ctx, const char * dir);
+
     // The same bytes as llama_state_seq_get_data_ext / set_data_ext, passed through a callback in pieces of at most
     // piece_size bytes (tensor data is copied off / onto the device one piece at a time), so no buffer holds the whole state.
     // A callback returns false to stop: the call then returns 0 (a failed read leaves the sequence empty, as a failed

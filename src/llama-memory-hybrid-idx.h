@@ -136,6 +136,12 @@ public:
     void device_wait() override { if (kv_store) { kv_store->barrier(); } }
     void device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) override;
     bool device_pending() const override { return kv_store && kv_store->card() && kv_store->has_pending(); }
+    bool kv_link(llama_seq_id seq_id, const char * dir) override {
+        if (!kv_store || !kv_store->card()) { return false; }
+        kv_store->barrier();
+        return kv_store->link_named(seq_id, dir);
+    }
+    bool kv_adopt(const char * dir) override { return kv_store && kv_store->card() && kv_store->adopt(dir); }
     // before a step that may move the card cache's blocks (one that reads through the cache): the KV store's copies of the blocks
     // handed over so far are done
     void kv_store_wait() const { if (kv_store) { kv_store->barrier(); } }
@@ -260,13 +266,17 @@ private:
     void kvc_free_from(uint32_t cut);
     // a sequence's n K / V rows of one layer in rank order (K, then V), from the card, RAM and the ring: emit(ptr, bytes) in
     // pieces; and the other way (a restore: the first blocks into RAM slots, the rest into card slots, the ring refilled)
-    void kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n, const std::function<void(const void *, size_t)> & emit) const;
+    // (ranks [r0, n): r0 a whole number of blocks)
+    void kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n, const std::function<void(const void *, size_t)> & emit, uint32_t r0 = 0) const;
     void kvc_put(const kvc_layer & x, llama_seq_id s, uint32_t n, llama_io_read_i & io);
+    void kvc_place(const kvc_layer & x, int kv, uint32_t n, uint32_t r0, uint32_t cnt, const uint8_t * src, std::vector<uint8_t> & ring) const;
+    void kvc_put_end(const kvc_layer & x, uint32_t n, std::vector<uint8_t> * ring);   // (ring[2]: K, V)
 
     // the KV store, null without a directory or where it cannot run; declared after the caches' members so it is
     // destroyed (its thread joined) first
     std::unique_ptr<llama_kv_store> kv_store;
     std::array<bool, LLAMA_MAX_SEQ> kv_store_full = {};   // the sequence's blocks are all to be committed again
+    std::array<uint32_t, LLAMA_MAX_SEQ> kv_store_from = {};   // (from this block on: a restore's named segments are held already)
     // the store must not read cells about to change: wait for its copies, then forget the blocks of seq from position p0
     // on (seq < 0: every sequence); full = they come back all at once (a restore, a copy)
     void kv_store_edit(llama_seq_id seq, llama_pos p0, bool full);

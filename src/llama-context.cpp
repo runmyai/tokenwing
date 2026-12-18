@@ -7461,6 +7461,17 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     return ctx->state_seq_set_data(seq_id, src, size, flags);
 }
 
+bool llama_state_seq_kv_link(llama_context * ctx, llama_seq_id seq_id, const char * dir) {
+    ctx->synchronize();
+    auto * mem = llama_get_memory(ctx);
+    return mem && dir && mem->kv_link(seq_id, dir);
+}
+
+bool llama_state_kv_adopt(llama_context * ctx, const char * dir) {
+    auto * mem = llama_get_memory(ctx);
+    return mem && dir && mem->kv_adopt(dir);
+}
+
 size_t llama_state_seq_get_data_cb(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_write_fn write_fn,
                                    void * user_data, size_t piece_size) {
     ctx->synchronize();

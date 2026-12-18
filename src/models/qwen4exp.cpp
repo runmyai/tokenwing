@@ -652,6 +652,36 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
+        // TEST ONLY: guesses of a sparse layer's picks from the states of the layers before it (measures a read-ahead's reach)
+        static const std::vector<int> kvc_guess_k = [] {
+            std::vector<int> v;
+            if (const char * e = getenv("MOE_STREAM_TEST_KVC_GUESS")) {
+                for (const char * p = e; *p; ) {
+                    const int k = atoi(p);
+                    if (k > 0) { v.push_back(k); }
+                    while (*p && *p != ',') { ++p; }
+                    if (*p == ',') { ++p; }
+                }
+            }
+            return v;
+        }();
+        static thread_local std::vector<ggml_tensor *> res_at;
+        if (!kvc_guess_k.empty()) {
+            if (il == lm_b) {
+                res_at.assign(n_layer, nullptr);
+            }
+            res_at[il] = res_hc;
+            qsa_guess_in.clear();
+            if (!hparams.is_recr(il) && n_tokens <= 32) {
+                const auto & LX = model.layers[il];
+                for (const int k : kvc_guess_k) {
+                    if (il - k >= lm_b && res_at[il - k]) {
+                        qsa_guess_in.push_back({ k, build_hc_mix(res_at[il - k], LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr,
+                                                                 LX.hc_attn_down_inject, -1).cur });
+                    }
+                }
+            }
+        }
 
         hc_mix attn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_attn_norm,
@@ -1271,6 +1301,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
     cb(top_k, "indexer_top_k", il);
+    for (const auto & [k, gin] : qsa_guess_in) {   // TEST ONLY: the same picker on an earlier state (qsa_guess_in)
+        ggml_tensor * qg = build_lora_mm(model.layers[il].index_q_proj, gin);
+        qg = ggml_reshape_3d(ctx0, qg, idx_dim, n_idx_h, n_tokens);
+        qg = build_norm(qg, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, -1);
+        qg = ggml_rope_multi(ctx0, qg, inp_pos, nullptr, n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
+                ext_factor, attn_factor, beta_fast, beta_slow);
+        if (inp_kpool->k_rot) {
+            qg = ggml_reshape_3d(ctx0, llama_mul_mat_hadamard(ctx0, qg, inp_kpool->k_rot), idx_dim, n_idx_h, n_tokens);
+        }
+        ggml_tensor * tg = ggml_top_k(ctx0, ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask), n_top_pool);
+        ggml_format_name(tg, "indexer_guess_k%d-%d", k, il);
+        ggml_build_forward_expand(gf, tg);
+    }
+    qsa_guess_in.clear();
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;

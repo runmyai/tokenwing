@@ -2480,6 +2480,9 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // whether layer il's selection can be the fused cell list (the GPU sparse-attention kernel), apart from the
         // ubatch's size
+        // TEST ONLY (MOE_STREAM_TEST_KVC_GUESS=1,2,..): a sparse layer's picks also guessed from the state k layers earlier, mixed
+        // with its own attention weights (k, that input), recorded as indexer_guess_k<k>-<il> (reply-size ubatches only)
+        std::vector<std::pair<int, ggml_tensor *>> qsa_guess_in;
         bool qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const;
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail

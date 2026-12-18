@@ -165,14 +165,23 @@ static int moe_index(const moe_trace & tr, int il) {
 // MoE layers are always computed in layer order, also across backend splits.
 static const char * const NAME_ATTN_TOPK = "indexer_top_k-";
 
+static const char * const NAME_ATTN_GUESS = "indexer_guess_k";   // (TEST ONLY: MOE_STREAM_TEST_KVC_GUESS; "<k>-<il>", layer 1000k + il)
+
 static bool attn_picks_cb(moe_trace & tr, ggml_tensor * t, const char * name, bool ask) {
-    if (strncmp(name, NAME_ATTN_TOPK, strlen(NAME_ATTN_TOPK)) != 0) {
+    const bool guess = strncmp(name, NAME_ATTN_GUESS, strlen(NAME_ATTN_GUESS)) == 0;
+    if (!guess && strncmp(name, NAME_ATTN_TOPK, strlen(NAME_ATTN_TOPK)) != 0) {
         return false;
     }
     if (ask) {
         return true;
     }
-    const int il = atoi(name + strlen(NAME_ATTN_TOPK));
+    int il = atoi(name + strlen(NAME_ATTN_TOPK));
+    if (guess) {
+        const char * p = name + strlen(NAME_ATTN_GUESS);
+        const int gk = atoi(p);
+        const char * d = strchr(p, '-');
+        il = 1000*gk + (d ? atoi(d + 1) : 0);
+    }
     if (t->type != GGML_TYPE_I32 || t->ne[1] < 1) {
         return trace_fail(tr, "tensor " + std::string(name) + " has an unexpected shape or type");
     }
@@ -636,6 +645,9 @@ int main(int argc, char ** argv) {
         }
         std::vector<int> layers;
         for (const auto & [il, n] : tr.attn_pos) {
+            if (il >= 1000) {
+                continue;   // (TEST ONLY: guesses, reply tokens only)
+            }
             // a piece computed twice (a retried call) or a missing one would shift every later position
             if (n != (int64_t) trace_ids.size()) {
                 LOG_ERR("%s: layer %d recorded %lld tokens, %zu were processed\n", __func__, il, (long long) n, trace_ids.size());

@@ -969,6 +969,9 @@ public:
         mctx->set_input_kpool(pool_cells, pool_seq < 0 ? pool_idxs : nullptr, pool_mask, tail_idxs, nullptr, new_pool_idxs,
                               new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
         if (kvc_info) {
+            if (kvc_mode == 1) {
+                mctx->kv_store_wait();   // (this step may move blocks between the card and RAM: the store's copies first)
+            }
             mctx->set_input_kvc(kvc_stage_rows, kvc_info, ubatch, !kvc_lm);
         }
     }
@@ -1471,6 +1474,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             spill->src[8] = kvc->k_pool;
             spill->src[9] = kvc->v_pool;
             qwen4exp_kvc_params(spill, inp_kpool->mctx->get_mem_idx(), 5);
+            static_assert(sizeof(kvc->where) <= 2*sizeof(int32_t), "op params 8-9 hold a pointer");
+            memcpy(&spill->op_params[8], &kvc->where, sizeof(kvc->where));   // (the slot each block gets, for the KV store)
             cb(spill, "kvc_home", il);
             ggml_build_forward_expand(gf, spill);
         }

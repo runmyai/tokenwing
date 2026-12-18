@@ -35,6 +35,14 @@ std::unique_ptr<llama_kv_store> llama_kv_store::create(const params & p, std::ve
         return nullptr;
     }
     for (const auto & l : layers) {
+        if ((l.where != nullptr) != (layers[0].where != nullptr) ||
+                (l.where && (!l.pool_k || !l.pool_v || !l.ram_k || !l.ram_v || l.k_row == 0 || l.v_row == 0))) {
+            why = "a layer without its card cache slots";
+            return nullptr;
+        }
+        if (l.where) {
+            continue;
+        }
         if (l.k.empty() || l.k.size() != l.v.size() || l.k_row == 0 || l.v_row == 0) {
             why = "a layer without rows";
             return nullptr;
@@ -215,7 +223,13 @@ void llama_kv_store::device_done() {
 
 void llama_kv_store::barrier() {
     std::unique_lock<std::mutex> lk(mtx_);
+    if (queue_.empty() && !busy_) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
     cv_idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
+    st_.n_barrier    += 1;
+    st_.t_barrier_us += ggml_time_us() - t0;
 }
 
 void llama_kv_store::seq_drop_from(llama_seq_id seq, uint32_t block_from) {
@@ -352,6 +366,9 @@ void llama_kv_store::process(batch & bt) {
         const uint32_t iseg = a.block/B;
         size_t n = 1;
         const auto contiguous = [&](const job & j) {
+            if (card()) {
+                return true;   // (the card cache's blocks are whole slots: copy_rows finds them; consecutive blocks fill the segment)
+            }
             for (uint32_t k = 1; k < kp; ++k) {
                 if (j.cells[k] != j.cells[0] + k) {
                     return false;
@@ -363,7 +380,7 @@ void llama_kv_store::process(batch & bt) {
             while (i + n < jobs.size()) {
                 const job & b = jobs[i + n];
                 if (b.seq != a.seq || b.strm != a.strm || b.lmask != a.lmask || b.block != a.block + n || b.block/B != iseg ||
-                        !contiguous(b) || b.cells[0] != a.cells[0] + n*kp) {
+                        !contiguous(b) || (!card() && b.cells[0] != a.cells[0] + n*kp)) {
                     break;
                 }
                 n++;
@@ -388,9 +405,9 @@ void llama_kv_store::process(batch & bt) {
                 }
                 const auto & L = layers_[il];
                 const size_t nk = (size_t) B*kp*L.k_row, nv = (size_t) B*kp*L.v_row;
-                ggml_backend_tensor_get(L.k[a.strm], stage_, (size_t) a.cells[0]*L.k_row, nk);
+                copy_rows(il, a, B, true, stage_, nullptr);
                 ok = write_bytes(a.seq, stage_, strip_k_[il], (uint64_t) iseg*seg_bytes_ + k_off(il));
-                ggml_backend_tensor_get(L.v[a.strm], stage_, (size_t) a.cells[0]*L.v_row, nv);
+                copy_rows(il, a, B, true, nullptr, stage_);
                 ok = ok && write_bytes(a.seq, stage_, strip_v_[il], (uint64_t) iseg*seg_bytes_ + v_off(il));
                 bytes += nk + nv;
             }
@@ -434,15 +451,7 @@ void llama_kv_store::process(batch & bt) {
             }
             const auto & L = layers_[il];
             const size_t r0 = (size_t) (a.block % B)*kp;
-            if (contiguous(a)) {
-                ggml_backend_tensor_get(L.k[a.strm], base + k_off(il) + r0*L.k_row, (size_t) a.cells[0]*L.k_row, n*kp*L.k_row);
-                ggml_backend_tensor_get(L.v[a.strm], base + v_off(il) + r0*L.v_row, (size_t) a.cells[0]*L.v_row, n*kp*L.v_row);
-            } else {
-                for (uint32_t k = 0; k < kp; ++k) {
-                    ggml_backend_tensor_get(L.k[a.strm], base + k_off(il) + (r0 + k)*L.k_row, (size_t) a.cells[k]*L.k_row, L.k_row);
-                    ggml_backend_tensor_get(L.v[a.strm], base + v_off(il) + (r0 + k)*L.v_row, (size_t) a.cells[k]*L.v_row, L.v_row);
-                }
-            }
+            copy_rows(il, a, n, contiguous(a), base + k_off(il) + r0*L.k_row, base + v_off(il) + r0*L.v_row);
             bytes += n*kp*(L.k_row + L.v_row);
         }
         for (size_t j = 0; j < n; ++j) {
@@ -483,6 +492,50 @@ void llama_kv_store::process(batch & bt) {
                 write_segment((llama_seq_id) s, iseg);
             }
         }
+    }
+}
+
+void llama_kv_store::copy_rows(size_t il, const job & a, size_t n, bool run, uint8_t * dk, uint8_t * dv) {
+    const auto &   L  = layers_[il];
+    const uint32_t kp = p_.kpool;
+    if (!L.where) {   // cells of the attention cache: one read per direction for a run, else a row at a time (one block)
+        if (run) {
+            if (dk) { ggml_backend_tensor_get(L.k[a.strm], dk, (size_t) a.cells[0]*L.k_row, n*kp*L.k_row); }
+            if (dv) { ggml_backend_tensor_get(L.v[a.strm], dv, (size_t) a.cells[0]*L.v_row, n*kp*L.v_row); }
+            return;
+        }
+        GGML_ASSERT(n == 1);
+        for (uint32_t k = 0; k < kp; ++k) {
+            if (dk) { ggml_backend_tensor_get(L.k[a.strm], dk + k*L.k_row, (size_t) a.cells[k]*L.k_row, L.k_row); }
+            if (dv) { ggml_backend_tensor_get(L.v[a.strm], dv + k*L.v_row, (size_t) a.cells[k]*L.v_row, L.v_row); }
+        }
+        return;
+    }
+    // the card cache: each block from the slot the device gave it when it was made (no block has moved since: a step that moves
+    // blocks waits for the store first); neighbouring slots of one place in one read
+    for (size_t i = 0; i < n; ) {
+        const int32_t w = L.where[a.block + i];
+        if (w == INT32_MIN) {
+            GGML_ABORT("the KV store: block %u of layer %d was never placed by the card cache", a.block + (uint32_t) i, L.il);
+        }
+        const int32_t step = w >= 0 ? 1 : -1;   // (RAM slot r is -1 - r: the next slot is one lower)
+        size_t m = 1;
+        while (i + m < n && L.where[a.block + i + m] == w + step*(int32_t) m) {
+            m++;
+        }
+        for (int kv = 0; kv < 2; ++kv) {
+            uint8_t * d = kv == 0 ? dk : dv;
+            if (!d) {
+                continue;
+            }
+            const size_t row = kv == 0 ? L.k_row : L.v_row;
+            if (w >= 0) {
+                ggml_backend_tensor_get(kv == 0 ? L.pool_k : L.pool_v, d + i*kp*row, (L.pool_row0 + (size_t) w*kp)*row, m*kp*row);
+            } else {
+                memcpy(d + i*kp*row, (kv == 0 ? L.ram_k : L.ram_v) + (size_t) (-1 - w)*kp*row, m*kp*row);
+            }
+        }
+        i += m;
     }
 }
 
@@ -568,14 +621,57 @@ bool llama_kv_store::read_segment(llama_seq_id seq, uint32_t iseg, uint8_t * dst
     return llama_os_file_pread(ss.fd, dst, seg_bytes_, (uint64_t) iseg*seg_bytes_);
 }
 
-bool llama_kv_store::check(std::string & why) {
+bool llama_kv_store::check(std::string & why, const std::function<bool(size_t, std::vector<uint8_t> &, std::vector<uint8_t> &)> & truth) {
     barrier();
     const uint32_t B  = p_.seg_blocks;
     const uint32_t kp = p_.kpool;
     std::vector<uint8_t> seg(seg_bytes_ + align_), dev;
     uint8_t * tmp = (uint8_t *) kvs_pad((uintptr_t) seg.data(), align_);
     uint64_t n_blocks = 0;
-    for (uint32_t s = 0; s < p_.n_seq; ++s) {
+    if (card()) {   // one sequence; a layer at a time (a layer's rows where they are now, from truth), each segment's strips
+        if (!truth) {
+            why = "no rows to compare with";
+            return false;
+        }
+        auto & ss = seqs_[0];
+        std::vector<uint8_t> tk, tv;
+        for (size_t il = 0; il < layers_.size(); ++il) {
+            const auto & L = layers_[il];
+            if (!truth(il, tk, tv)) {
+                why = "the rows of layer " + std::to_string(L.il) + " could not be read";
+                return false;
+            }
+            for (uint32_t iseg = 0; iseg < ss.segs.size(); ++iseg) {
+                const auto & sg = ss.segs[iseg];
+                if (sg.n_present == 0) {
+                    continue;
+                }
+                const uint8_t * src = sg.slot >= 0 ? slot_ptr(sg.slot) : (read_segment(0, iseg, tmp) ? tmp : nullptr);
+                if (!src) {
+                    why = "segment " + std::to_string(iseg) + " is neither in RAM nor readable";
+                    return false;
+                }
+                for (uint32_t ib = 0; ib < B; ++ib) {
+                    if (!sg.present[ib]) {
+                        continue;
+                    }
+                    const size_t blk = (size_t) iseg*B + ib;
+                    for (int kv = 0; kv < 2; ++kv) {
+                        const size_t row = kv == 0 ? L.k_row : L.v_row;
+                        const auto & t = kv == 0 ? tk : tv;
+                        const uint8_t * got = src + (kv == 0 ? k_off(il) : v_off(il)) + (size_t) ib*kp*row;
+                        if ((blk + 1)*kp*row > t.size() || memcmp(got, t.data() + blk*kp*row, kp*row) != 0) {
+                            why = "block " + std::to_string(blk) + " layer " + std::to_string(L.il) + (kv == 0 ? " K" : " V") +
+                                  " differs from its slot" + (sg.slot >= 0 ? " (RAM)" : " (file)");
+                            return false;
+                        }
+                    }
+                    n_blocks += il == 0;
+                }
+            }
+        }
+    }
+    for (uint32_t s = 0; s < p_.n_seq && !card(); ++s) {
         auto & ss = seqs_[s];
         for (uint32_t iseg = 0; iseg < ss.segs.size(); ++iseg) {
             const auto & sg = ss.segs[iseg];

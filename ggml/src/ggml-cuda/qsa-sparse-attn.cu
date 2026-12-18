@@ -579,7 +579,7 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // of threads
 static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc_state m, const int32_t * __restrict__ info,
         char * __restrict__ ram_k, char * __restrict__ ram_v, char * __restrict__ pool_k, char * __restrict__ pool_v, int64_t k_row,
-        int64_t v_row, int32_t kpool, int32_t ring, int32_t base) {
+        int64_t v_row, int32_t kpool, int32_t ring, int32_t base, int32_t * __restrict__ where) {
     __shared__ int s_free;
     const int32_t b0 = info[4] / kpool, b1 = info[5] / kpool;
     const int     nb = b1 - b0;
@@ -595,6 +595,9 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
         const int32_t b = b0 + i, r = m.ram_free[s_free - 1 - i];
         m.ram_page[b]  = r;
         m.ram_block[r] = b;
+        if (where) {
+            where[b] = -1 - r;   // (host memory the KV store reads after the step: the slot a block got when it was made)
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -616,6 +619,9 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
             m.slot_ref[hand]   = 1;
             m.slot_stamp[hand] = -1;
             m.page[b]          = hand;
+            if (where) {
+                where[b] = hand;
+            }
             hand = (hand + 1) % m.n_slots;
         }
         m.ctl[15] = hand;
@@ -649,9 +655,11 @@ void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * state = dst->src[4], * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7];
     const ggml_tensor * pool_k = dst->src[8], * pool_v = dst->src[9];
     const qsa_kvc_state m = qsa_kvc_state_of(state, dst);
+    int32_t * where = nullptr;   // (op params 8-9: the page-locked table of where each block was placed, or null)
+    memcpy(&where, &dst->op_params[8], sizeof(where));
     qsa_kvc_home_kernel<<<1, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) info->data, (char *) ram_k->data, (char *) ram_v->data,
         (char *) pool_k->data, (char *) pool_v->data, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 7),
-        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6));
+        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6), where);
     CUDA_CHECK(cudaGetLastError());
 }
 

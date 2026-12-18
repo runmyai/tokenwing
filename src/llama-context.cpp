@@ -2683,8 +2683,12 @@ void llama_context::lm_signal_done(int il_from, int il_to) {
         }
         ms->lm_layer_done(il, ev);
     }
-    // the memory's copy of the KV (the sparse-attention KV store) takes this group's layers now: an event on every GPU
-    // backend marks when the group's work there has completed (CPU work has, when its graph returned)
+    kvs_hand_over(il_from, il_to);
+}
+
+// the memory's copy of the KV (the sparse-attention KV store) takes layers [il_from, il_to) now: an event on every GPU backend
+// marks when the work launched so far has completed there (CPU work has, when its graph returned)
+void llama_context::kvs_hand_over(int il_from, int il_to) {
     if (memory && memory->wants_layer_events()) {
         std::vector<ggml_backend_event_t> evs;
         size_t ib = 0;
@@ -3936,6 +3940,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mstream->set_prompt_end(!mstream->is_decode() && n_tokens_all > 1 && n_outputs > 0 &&
                     n_tokens_prev + (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all &&
                     (pe_all || n_tokens_all < cparams.n_batch));
+        }
+
+        // blocks the earlier ubatches of this call made, which a step of this one may move (the KV card cache): handed over now
+        if (!lm_on && memory && memory->device_pending()) {
+            kvs_hand_over(0, (int) model.hparams.n_layer());
         }
 
         ggml_status status;

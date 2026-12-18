@@ -455,7 +455,8 @@ private:
     std::vector<ggml_backend_event_t> lm_evs;
     std::vector<ggml_backend_event_t> kvs_evs;   // per layer group and GPU backend: the KV store's 'group done' marks
     ggml_backend_t                    lm_ev_be = nullptr;
-    void lm_signal_done(int il_from, int il_to);   // lm_layer_done for the streamed layers of [il_from, il_to)
+    void lm_signal_done(int il_from, int il_to);
+    void kvs_hand_over(int il_from, int il_to);   // the KV store takes those layers of the blocks committed so far (with events)   // lm_layer_done for the streamed layers of [il_from, il_to)
 
     // This context's backend of the VRAM pool's GPU (--moe-stream-vram-device, else the first GPU); null = no such backend
     ggml_backend_t ms_pool_backend() const;

@@ -33,6 +33,15 @@ public:
         std::vector<ggml_tensor *> v;
         size_t                     k_row = 0; // bytes per cell
         size_t                     v_row = 0;
+        // the KV card cache instead of cells (k / v empty): a block's rows live in a slot - on the card (pool_k / pool_v, slot c
+        // at row pool_row0 + c*kpool) or in RAM (ram_k / ram_v, host memory, slot r at row r*kpool). where[block] is the home the
+        // device gave the block when it was made: >= 0 a card slot, -1 - r RAM slot r, INT32_MIN none
+        const int32_t *            where  = nullptr;
+        ggml_tensor *              pool_k = nullptr;
+        ggml_tensor *              pool_v = nullptr;
+        size_t                     pool_row0 = 0;
+        const uint8_t *            ram_k  = nullptr;
+        const uint8_t *            ram_v  = nullptr;
     };
 
     struct params {
@@ -60,14 +69,19 @@ public:
     void layers_done(uint64_t lmask, const std::vector<ggml_backend_event *> & evs);
     uint64_t layer_mask(int32_t il_from, int32_t il_to) const;
 
+    // the blocks live in the KV card cache's slots (not in cells); main thread: blocks committed and not handed over yet
+    bool card() const { return !layers_.empty() && layers_[0].where != nullptr; }
+    bool has_pending() const { return !pending_.empty(); }
+
     // main thread: wait until every block handed over is copied (before cells change: an edit, a restore); blocks committed
     // and not handed over stay pending
     void barrier();
     // after barrier(): forget blocks >= block_from of seq, pending ones too (they are committed again when they come back)
     void seq_drop_from(llama_seq_id seq, uint32_t block_from);
 
-    // test: every block held compared with its cells on the device (RAM slot or file); false with the first difference
-    bool check(std::string & why);
+    // test: every block held compared with its cells on the device (RAM slot or file); false with the first difference. With the
+    // card cache, truth(i, k, v) gives layers[i]'s K and V rows of sequence 0 in block order (where they are now)
+    bool check(std::string & why, const std::function<bool(size_t, std::vector<uint8_t> &, std::vector<uint8_t> &)> & truth = nullptr);
 
     struct stats {
         uint64_t blocks_copied  = 0;
@@ -78,6 +92,8 @@ public:
         int64_t  t_copy_us      = 0;
         int64_t  t_write_us     = 0;
         int64_t  t_wait_io_us   = 0;   // waiting for the expert reader to have nothing in flight
+        uint64_t n_barrier      = 0;   // the main thread waited for the copies (barrier) - how often and how long
+        int64_t  t_barrier_us   = 0;
     };
     stats get_stats() const;
 
@@ -120,6 +136,7 @@ private:
 
     void worker();
     void process(batch & b);
+    void copy_rows(size_t il, const job & a, size_t n, bool run, uint8_t * dk, uint8_t * dv);   // n blocks of layers_[il] from a on
     int32_t slot_for(llama_seq_id seq, uint32_t iseg);     // a slot holding the segment (read back from the file if needed)
     bool write_segment(llama_seq_id seq, uint32_t iseg);    // whole segment, in 1 MiB pieces, while the reader is idle
     bool write_bytes(llama_seq_id seq, const uint8_t * src, size_t n, uint64_t off);   // (the pieces and the wait)

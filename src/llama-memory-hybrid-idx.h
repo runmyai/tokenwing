@@ -25,6 +25,8 @@ struct llama_kvc_layer {
     ggml_tensor * ram_v  = nullptr;
     ggml_tensor * k_full = nullptr;   // the attention cache's own K / V, kept only for a test that compares (else null)
     ggml_tensor * v_full = nullptr;
+    int32_t *     where  = nullptr;   // per block, page-locked RAM the device writes: the slot it gave the block when it was made
+                                      // (>= 0 card slot, -1 - r RAM slot r, INT32_MIN none) - what the KV store copies from
 };
 
 // The card cache's memory, made before the memory is built (llama_model::create_memory): the sparse-attention layers leave the
@@ -133,6 +135,10 @@ public:
     bool wants_layer_events() const override { return kv_store != nullptr; }
     void device_wait() override { if (kv_store) { kv_store->barrier(); } }
     void device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) override;
+    bool device_pending() const override { return kv_store && kv_store->card() && kv_store->has_pending(); }
+    // before a step that may move the card cache's blocks (one that reads through the cache): the KV store's copies of the blocks
+    // handed over so far are done
+    void kv_store_wait() const { if (kv_store) { kv_store->barrier(); } }
 
     //
     // llama_memory_hybrid_idx specific API
@@ -392,6 +398,7 @@ public:
     // (fill_each: every ubatch fills the image - a graph of all layers, whose layers share it - not only a layer-by-layer
     // call's first one)
     void set_input_kvc(ggml_tensor * stage_rows, ggml_tensor * info, const llama_ubatch * ubatch, bool fill_each) const;
+    void kv_store_wait() const { mem->kv_store_wait(); }
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

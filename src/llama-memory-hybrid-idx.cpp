@@ -153,9 +153,24 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kl.push_back(std::move(l));
         }
         if (kvc_parts) {
-            // (its copy after the hand-off would race the card cache moving blocks between the card and RAM)
-            why = "the KV card cache is on (its blocks move between the card and RAM)";
-        } else if (get_mem_attn()->get_v_trans()) {
+            // the card cache's slots: each block copied from the slot the device gave it (a step that moves blocks waits for the
+            // store's copies first: kv_store_wait)
+            kl.clear();
+            for (const auto & [il, x] : kvc_parts->layers) {
+                llama_kv_store::layer l;
+                l.il        = il;
+                l.k_row     = x.k_pool->nb[1];
+                l.v_row     = x.v_pool->nb[1];
+                l.where     = x.where;
+                l.pool_k    = x.k_pool;
+                l.pool_v    = x.v_pool;
+                l.pool_row0 = st.raw_rows;
+                l.ram_k     = (const uint8_t *) x.ram_k->data;
+                l.ram_v     = (const uint8_t *) x.ram_v->data;
+                kl.push_back(std::move(l));
+            }
+        }
+        if (get_mem_attn()->get_v_trans() && !kvc_parts) {
             why = "its V rows are transposed (flash attention off)";
         } else {
             llama_kv_store::params kp;
@@ -163,8 +178,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             kp.kpool   = kpool;
             kp.n_seq   = n_seq_max;
             kp.io_busy = std::move(kv_store_io_busy);
-            if (!kl.empty() && kl[0].k[0]->buffer) {
-                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kl[0].k[0]->buffer));
+            const ggml_tensor * t0 = kl.empty() ? nullptr : kl[0].where ? kl[0].pool_k : kl[0].k[0];
+            if (t0 && t0->buffer) {
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t0->buffer));
                 if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
                     kp.host_buft = ggml_backend_dev_host_buffer_type(dev);
                 }
@@ -662,6 +678,10 @@ void llama_memory_hybrid_idx::kvc_put(const kvc_layer & x, llama_seq_id s, uint3
     }
     st[1] = n_in_card < lay.n_slots ? (int32_t) n_in_card : 0;
     ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
+    // the KV store copies the restored blocks from these slots (they are committed again all at once)
+    for (uint32_t b = 0; b < lay.n_blk; ++b) {
+        x.where[b] = b < n_in_ram ? -1 - (int32_t) b : b < nb ? (int32_t) (b - n_in_ram) : INT32_MIN;
+    }
 }
 
 void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
@@ -821,15 +841,33 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     static const bool test_check = getenv("MOE_STREAM_TEST_KV_STORE_CHECK") && atoi(getenv("MOE_STREAM_TEST_KV_STORE_CHECK")) != 0;
     if (test_check) {
         std::string why;
-        const bool ok = kv_store->check(why);
+        // the card cache: each layer's K and V rows of sequence 0's complete blocks where they are now
+        const uint32_t kp = get_kpool();
+        const uint32_t n_full = kvc.empty() ? 0 : (uint32_t) get_mem_attn()->get_cells(0).seq_pos_get(0).size()/kp*kp;
+        const auto truth = [&](size_t i, std::vector<uint8_t> & k, std::vector<uint8_t> & v) {
+            if (i >= kvc.size()) {
+                return false;
+            }
+            auto it = kvc.begin();
+            std::advance(it, i);
+            const size_t kb = (size_t) n_full*it->second.ram_k->nb[1];
+            k.clear();
+            v.clear();
+            kvc_rows(it->second, 0, n_full, [&](const void * p, size_t sz) {
+                auto & d = k.size() < kb ? k : v;
+                d.insert(d.end(), (const uint8_t *) p, (const uint8_t *) p + sz);
+            });
+            return true;
+        };
+        const bool ok = kvc.empty() ? kv_store->check(why) : kv_store->check(why, truth);
         fprintf(stderr, "llama_kv_store: check %s: %s\n", ok ? "passed" : "FAILED", why.c_str());
     }
     kv_store->barrier();
     const auto s = kv_store->get_stats();
     fprintf(stderr, "llama_kv_store: %" PRIu64 " blocks copied (%.1f MiB, %.1f ms), %" PRIu64 " segments written (%.1f MiB, %.1f ms; "
-            "%.1f ms waiting for the expert reader), %" PRIu64 " read back\n", s.blocks_copied, s.bytes_copied/1024.0/1024.0,
-            s.t_copy_us/1000.0, s.segs_written, s.bytes_written/1024.0/1024.0, s.t_write_us/1000.0, s.t_wait_io_us/1000.0,
-            s.segs_read_back);
+            "%.1f ms waiting for the expert reader), %" PRIu64 " read back; the engine waited for its copies %" PRIu64 " times, %.1f ms\n",
+            s.blocks_copied, s.bytes_copied/1024.0/1024.0, s.t_copy_us/1000.0, s.segs_written, s.bytes_written/1024.0/1024.0,
+            s.t_write_us/1000.0, s.t_wait_io_us/1000.0, s.segs_read_back, s.n_barrier, s.t_barrier_us/1000.0);
     kv_store.reset();
 }
 
@@ -1810,7 +1848,7 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     size_t ram_bytes = 0;
     for (int32_t il : ls) {
         const size_t rows = std::max<size_t>(1, (size_t) n_ram_slots*kpool);
-        ram_bytes += GGML_PAD(rows*row_k(il), 256) + GGML_PAD(rows*row_v(il), 256);
+        ram_bytes += GGML_PAD(rows*row_k(il), 256) + GGML_PAD(rows*row_v(il), 256) + GGML_PAD((size_t) n_blk*sizeof(int32_t), 256);
     }
     ggml_backend_buffer_ptr host(ggml_backend_buft_alloc_buffer(host_buft, ram_bytes));
     if (!host || ggml_backend_buffer_get_type(host.get()) != host_buft) {
@@ -1844,6 +1882,9 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
         off += GGML_PAD(ggml_nbytes(x.ram_k), 256);
         ggml_backend_tensor_alloc(view.get(), x.ram_v, base + off);
         off += GGML_PAD(ggml_nbytes(x.ram_v), 256);
+        x.where = (int32_t *) (base + off);   // (the device writes it through the same address: the buffer is mapped)
+        std::fill(x.where, x.where + n_blk, INT32_MIN);
+        off += GGML_PAD((size_t) n_blk*sizeof(int32_t), 256);
         p->layers[il] = x;
     }
     // one layer image for a long prompt's layer-by-layer call (the layers' rows alike, as Qwen4's are)

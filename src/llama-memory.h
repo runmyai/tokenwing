@@ -162,6 +162,10 @@ struct llama_memory_i {
     virtual void device_layers_done(int32_t il_from, int32_t il_to, const std::vector<ggml_backend_event_t> & evs) {
         GGML_UNUSED(il_from); GGML_UNUSED(il_to); GGML_UNUSED(evs);
     }
+    // inside a call (not a layer-by-layer one), before a ubatch: the memory holds data of earlier ubatches that it copies off the
+    // device and that a later step may move (the KV card cache's blocks) - the caller hands them over with device_layers_done
+    // for every layer
+    virtual bool device_pending() const { return false; }
 
     // prepare for any pending memory updates, such as shifts, copies, etc.
     // status == LLAMA_MEMORY_STATUS_NO_UPDATE if there is nothing to update

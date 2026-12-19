@@ -1043,11 +1043,16 @@ public:
                               new_pool_rep, ubatch, new_pool_pos, tab_vals, tab_rows, kvc_mode);
         if (kvc_info) {
             const int64_t t0 = ggml_time_us();
-            if (kvc_mode == 1) {
-                mctx->kv_store_wait();   // (this step may move blocks between the card and RAM: the store's copies first)
+            const bool ssd_img = kvc_mode == 2 && mctx->get_mem_idx()->kv_ssd();   // (a layer image that reads its picks)
+            static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
+            if (check) {
+                fflush(stdout);   // (test: the check's device lines of the steps before, kept if the process is stopped)
+            }
+            if (kvc_mode == 1 || ssd_img) {
+                mctx->kv_store_wait();   // (this step may move blocks between the card and RAM / read the store: its copies first)
             }
             const int64_t t1 = ggml_time_us();
-            if (kvc_mode == 1) {
+            if (kvc_mode == 1 || ssd_img) {
                 mctx->kvc_step_begin();  // (the KV on the SSD: the reader watches the mailboxes)
             }
             const int64_t t2 = ggml_time_us();
@@ -1443,6 +1448,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     static const bool qsa_force = std::getenv("GGML_CUDA_QSA_FUSED") && std::atoi(std::getenv("GGML_CUDA_QSA_FUSED")) > 1;
     // (the card cache's resolved reads take the fused selection at any size: its blocks without a slot come from RAM)
     const bool qsa_regime_ok = qsa_force || n_tokens <= 32 || inp_kpool->n_kv >= 64 * inp_kpool->n_sel || inp_kpool->kvc_mode == 1;
+    // the KV on the SSD, a layer image: the picked blocks it lacks read now (TOP_K_MASK mode 8), before the attention reads it
+    if (inp_kpool->kvc_mode == 2 && mctx_hyb->get_mem_idx()->kv_ssd() && mctx_hyb->get_kvc(il)) {
+        const auto * kvc = mctx_hyb->get_kvc(il);
+        const auto * mem = mctx_hyb->get_mem_idx();
+        ggml_tensor * f = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+        f->op     = GGML_OP_TOP_K_MASK;
+        f->src[0] = top_k;
+        f->src[1] = score;
+        f->src[2] = mem->get_kvc_stage_have();
+        f->src[4] = kvc->state;
+        f->src[5] = inp_kpool->kvc_info;
+        f->src[6] = kvc->ram_k;
+        f->src[7] = kvc->ram_v;
+        f->src[8] = mem->get_kvc_stage_k();
+        f->src[9] = mem->get_kvc_stage_v();
+        qwen4exp_kvc_params(f, mem, 8);
+        qwen4exp_kvc_mail(f, kvc);
+        ggml_format_name(f, "kvc_image_fill-%d", il);
+        ggml_build_forward_expand(gf, f);
+    }
     // a layer image's cells of each block are its ranks
     ggml_tensor * blocks = inp_kpool->kvc_mode == 2 ? inp_kpool->kvc_ident : inp_kpool->pool_idxs;
     if (qsa_regime_ok && qsa_fused_ok(mctx_hyb, il, n_top_pool)) {
@@ -1617,6 +1642,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     fill->src[7] = kvc->ram_v;
                     fill->src[8] = mem->get_kvc_stage_k();
                     fill->src[9] = mem->get_kvc_stage_v();
+                    fill->src[2] = mem->kv_ssd() ? mem->get_kvc_stage_have() : nullptr;   // (the KV on the SSD: the marks)
                     qwen4exp_kvc_params(fill, mem, 3);
                     qwen4exp_kvc_mail(fill, kvc);
                     cb(fill, "kvc_stage_fill", il);
@@ -1649,7 +1675,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         static const bool check = getenv("MOE_STREAM_TEST_KVC_CHECK") != nullptr;
         if (check && inp_kpool->kvc_mode == 2 && inp_kpool->pool_seq >= 0 && kvc->k_full) {
             // test: the layer image's complete blocks against the attention cache's own cells (the block table), counted in
-            // the cache state's control word 14
+            // the cache state's control word 14 (here: after the layer's picked blocks are read and its rows written; the KV
+            // on the SSD: only the older blocks the image holds - one never picked is never read)
             const auto * mem = inp_kpool->mctx->get_mem_idx();
             ggml_tensor * chk = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
             chk->op     = GGML_OP_TOP_K_MASK;
@@ -1658,8 +1685,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             chk->src[5] = inp_kpool->kvc_info;
             chk->src[8] = mem->get_kvc_stage_k();
             chk->src[9] = mem->get_kvc_stage_v();
+            chk->src[3] = mem->kv_ssd() ? mem->get_kvc_stage_have() : nullptr;
             chk->op_params[1] = 4;
             chk->op_params[2] = (int32_t) mem->get_idx_raw_rows();
+            chk->op_params[4] = (int32_t) mem->get_kvc_blocks();
             const void * pk = kvc->k_full->data, * pv = kvc->v_full->data;
             memcpy(&chk->op_params[8],  &pk, sizeof(pk));
             memcpy(&chk->op_params[10], &pv, sizeof(pv));

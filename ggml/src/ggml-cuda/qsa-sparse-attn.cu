@@ -654,7 +654,11 @@ static __global__ void qsa_kvc_check_kernel(
             same = rv[x] == full_v[cell * v_row + x];
         }
         if (!same) {
-            atomicAdd(&m.ctl[14], 1);
+            if (atomicAdd(&m.ctl[14], 1) < 4) {
+                const int32_t c = m.page[b], r = m.ram_page[b];
+                printf("kvc pick check: block %d row %d differs (%s); card slot %d (holds %d), RAM slot %d (holds %d), ranks done %d\n",
+                        b, j, rk ? "rows" : "found nowhere", c, c >= 0 ? m.slot_block[c] : -9, r, r >= 0 ? m.ram_block[r] : -9, info[1]);
+            }
         }
     }
 }
@@ -663,9 +667,18 @@ static __global__ void qsa_kvc_check_kernel(
 // incomplete block's ranks from the ring - at the layer's first ubatch; the call's own rows are written by its ubatches
 static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __restrict__ info, const char * __restrict__ ram_k,
         const char * __restrict__ ram_v, const char * __restrict__ pool_k, const char * __restrict__ pool_v, char * __restrict__ stage_k,
-        char * __restrict__ stage_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t base) {
+        char * __restrict__ stage_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t base, int32_t * __restrict__ have) {
     const int64_t n = info[3];
     const int64_t n_blk_done = n / kpool;
+    if (have && n > 0) {   // (the KV on the SSD: which blocks the image holds - the card's now; the rest is read when picked)
+        for (int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; b < n_blk_done; b += (int64_t) gridDim.x * blockDim.x) {
+            const int32_t c = m.page[b];
+            have[b] = c >= 0 && m.slot_block[c] == b ? 1 : 0;
+        }
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            have[m.n_blk] = (int32_t) n_blk_done;   // (the blocks complete before the call; later ones are written by it)
+        }
+    }
     for (int a = 0; a < 2; ++a) {
         const int64_t row = a == 0 ? k_row : v_row;
         const char *  ram = a == 0 ? ram_k : ram_v;
@@ -704,11 +717,16 @@ static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __r
 // cache's cells of the block table; the rows that differ are counted in the cache state's control word 14
 static __global__ void qsa_kvc_stage_check_kernel(const int32_t * __restrict__ info, const int32_t * __restrict__ tab, int64_t stab,
         int64_t n_tab, const char * __restrict__ stage_k, const char * __restrict__ stage_v, const char * __restrict__ full_k,
-        const char * __restrict__ full_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t * __restrict__ ctl) {
+        const char * __restrict__ full_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t * __restrict__ ctl,
+        const int32_t * __restrict__ have, int32_t hv_n) {
     const int64_t r_end = (int64_t) info[1] + ring;
     const int64_t n_blk = min(n_tab, r_end / kpool);
+    const int32_t hv_done = have ? have[hv_n] : 0;   // (the KV on the SSD: an older block the image does not hold is never read)
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_blk * kpool; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t b = i / kpool, j = i % kpool;
+        if (have && b < hv_done && have[b] == 0) {
+            continue;
+        }
         const int64_t cell = tab[b * stab + j];
         bool same = true;
         for (int64_t x = 0; same && x < k_row; ++x) {
@@ -718,7 +736,10 @@ static __global__ void qsa_kvc_stage_check_kernel(const int32_t * __restrict__ i
             same = stage_v[i * v_row + x] == full_v[cell * v_row + x];
         }
         if (!same) {
-            atomicAdd(&ctl[14], 1);
+            if (atomicAdd(&ctl[14], 1) < 4) {
+                printf("kvc stage check: block %lld (rank %lld) differs; mark %d, blocks before the call %d, ranks [.., %lld)\n",
+                        (long long) b, (long long) i, have ? have[b] : -9, hv_done, (long long) r_end);
+            }
         }
     }
 }
@@ -729,7 +750,8 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     qsa_kvc_stage_check_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>((const int32_t *) info->data,
         (const int32_t *) tab->data, (int64_t) (tab->nb[1] / sizeof(int32_t)), tab->ne[1], (const char *) sk->data, (const char *) sv->data,
         (const char *) full[0], (const char *) full[1], (int64_t) sk->nb[1], (int64_t) sv->nb[1], (int32_t) tab->ne[0],
-        ggml_get_op_params_i32(dst, 2), (int32_t *) state->data);
+        ggml_get_op_params_i32(dst, 2), (int32_t *) state->data, dst->src[3] ? (const int32_t *) dst->src[3]->data : nullptr,
+        ggml_get_op_params_i32(dst, 4));   // (src 3: the image's marks with the KV on the SSD; op param 4: the blocks)
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -753,7 +775,6 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
     // block it evicts is on the SSD. A prompt's blocks are copied to the drive from its layer image (a card slot may be taken
     // again by a later ubatch before the copy)
     if (ssd != 0) {
-        __shared__ int s_slot[QSA_KVC_RT];
         __shared__ int warp_sums[32];
         __shared__ int s_cut, s_hand;
         const int n = m.n_slots, width = min(n, QSA_KVC_RT);
@@ -780,8 +801,19 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
                 }
                 __syncthreads();
                 const int cut = s_cut;
-                if (cand && rank < want) {
-                    s_slot[got + rank] = j;
+                if (cand && rank < want) {   // (taken at once: a sweep that wraps around must not take it twice)
+                    const int32_t b = b0 + c0 + got + rank, old = m.slot_block[j];
+                    if (old >= 0 && m.page[old] == j) {
+                        m.page[old] = -1;
+                    }
+                    m.slot_block[j] = b;
+                    m.slot_ref[j]   = 1;
+                    m.slot_stamp[j] = -1;
+                    m.page[b]       = j;
+                    m.ram_page[b]   = -1;
+                    if (where) {
+                        where[b] = ssd == 2 ? INT32_MIN + 1 : j;
+                    }
                 } else if (in && (int) threadIdx.x < cut) {
                     m.slot_ref[j] = 0;
                 }
@@ -789,22 +821,6 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
                 hand = (int) (((int64_t) hand + cut) % n);
                 __syncthreads();
             }
-            for (int i = threadIdx.x; i < min(got, need); i += blockDim.x) {
-                const int32_t b = b0 + c0 + i, sl = s_slot[i];
-                const int32_t old = m.slot_block[sl];
-                if (old >= 0 && m.page[old] == sl) {
-                    m.page[old] = -1;
-                }
-                m.slot_block[sl] = b;
-                m.slot_ref[sl]   = 1;
-                m.slot_stamp[sl] = -1;
-                m.page[b]        = sl;
-                m.ram_page[b]    = -1;
-                if (where) {
-                    where[b] = ssd == 2 ? INT32_MIN + 1 : sl;
-                }
-            }
-            __syncthreads();
             if (threadIdx.x == 0) {
                 s_hand = hand;
             }
@@ -969,10 +985,123 @@ void ggml_cuda_kvc_stage_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const ggml_tensor * state = dst->src[4], * info = dst->src[5], * ram_k = dst->src[6], * ram_v = dst->src[7];
     const ggml_tensor * stage_k = dst->src[8], * stage_v = dst->src[9], * pool_k = dst->src[0], * pool_v = dst->src[1];
     const qsa_kvc_state m = qsa_kvc_state_of(state, dst);
+    int32_t * have = dst->src[2] ? (int32_t *) dst->src[2]->data : nullptr;   // (the KV on the SSD: the image's marks)
     qsa_kvc_stage_kernel<<<4 * ggml_cuda_info().devices[ctx.device].nsm, 256, 0, ctx.stream()>>>(m, (const int32_t *) info->data,
         (const char *) ram_k->data, (const char *) ram_v->data, (const char *) pool_k->data, (const char *) pool_v->data,
         (char *) stage_k->data, (char *) stage_v->data, (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1],
-        ggml_get_op_params_i32(dst, 7), ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6));
+        ggml_get_op_params_i32(dst, 7), ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 6), have);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// the KV on the SSD, a layer image of a prompt: the blocks this layer's tokens picked that the image does not hold (not on the
+// card, not read yet this call) read from the drive - listed for the host's reader in rounds of at most the free RAM slots,
+// waited for, copied from their RAM slots into the image's rows, the slots given back. One block of threads, after the pick,
+// before the attention reads the image. A read that never comes ends the run (a trap: never a wrong answer)
+static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_image_fill_kernel(qsa_kvc_state m, const int32_t * __restrict__ top_k,
+        const float * __restrict__ score, int32_t * __restrict__ have, const char * __restrict__ ram_k, const char * __restrict__ ram_v,
+        char * __restrict__ stage_k, char * __restrict__ stage_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t n_top,
+        int32_t nt, int32_t n_pool, int64_t stk1, int64_t ssc1) {
+    __shared__ int s_n;
+    volatile int32_t * vm  = m.mail;
+    volatile int32_t * arr = m.arr;
+    int32_t * ent = m.mail + QSA_KVC_MAIL_HDR;
+    const int32_t nb_done = have[m.n_blk];
+    for (;;) {
+        if (threadIdx.x == 0) {
+            s_n = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < n_top * nt; i += blockDim.x) {
+            const int t = i / n_top, k = i % n_top;
+            const int32_t b = top_k[(int64_t) t * stk1 + k];
+            if (b < 0 || b >= n_pool || b >= nb_done || !(score[(int64_t) t * ssc1 + b] > -INFINITY) || have[b] != 0 ||
+                    atomicCAS(&have[b], 0, 2) != 0) {
+                continue;
+            }
+            const int j = atomicAdd(&s_n, 1);
+            const int top = j < m.n_miss ? atomicSub(&m.ctl[13], 1) - 1 : -1;
+            if (top < 0) {   // (the list full or no RAM slot left: the next round)
+                if (j < m.n_miss) {
+                    atomicAdd(&m.ctl[13], 1);
+                    ent[2*j] = -1;
+                    ent[2*j + 1] = -1;
+                }
+                have[b] = 0;
+                continue;
+            }
+            const int32_t r = m.ram_free[top];
+            arr[r] = 0;
+            ent[2*j]     = b;
+            ent[2*j + 1] = r;
+            __threadfence_system();   // (this entry and its mark seen before the list is posted)
+        }
+        __syncthreads();
+        const int n = min(s_n, m.n_miss);
+        if (n == 0) {
+            if (threadIdx.x == 0) {
+                vm[1] = 0;   // (the lookup's length: a reply step gives back the RAM slots of the list it names)
+            }
+            break;
+        }
+        if (threadIdx.x == 0) {
+            vm[1] = n;
+            vm[4] = n;
+            __threadfence_system();
+            vm[0] = vm[0] + 1;
+        }
+        unsigned long long t0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        for (int j = threadIdx.x; j < n; j += blockDim.x) {
+            const int32_t r = ent[2*j + 1];
+            while (r >= 0 && arr[r] == 0) {
+                __nanosleep(128);
+                unsigned long long t;
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+                if (t - t0 > 10000000000ull) {   // 10 s
+                    vm[3] = 1;
+                    __trap();
+                }
+            }
+        }
+        __threadfence_system();
+        __syncthreads();
+        for (int a = 0; a < 2; ++a) {   // the rows from the RAM slots into the image
+            const int64_t row = a == 0 ? k_row : v_row;
+            const char *  src = a == 0 ? ram_k : ram_v;
+            char *        dst = a == 0 ? stage_k : stage_v;
+            const int64_t per = (int64_t) kpool * row;
+            for (int64_t x = threadIdx.x; x < (int64_t) n * per; x += blockDim.x) {
+                const int j = (int) (x / per);
+                const int32_t b = ent[2*j], r = ent[2*j + 1];
+                if (b >= 0 && r >= 0) {
+                    const int64_t o = x % per;
+                    dst[(int64_t) b * per + o] = __ldcv(src + (int64_t) r * per + o);
+                }
+            }
+        }
+        __syncthreads();
+        for (int j = threadIdx.x; j < n; j += blockDim.x) {
+            const int32_t b = ent[2*j], r = ent[2*j + 1];
+            if (b >= 0 && r >= 0) {
+                have[b] = 3;   // (held, read from the drive; 1: copied from the card)
+                m.ram_free[atomicAdd(&m.ctl[13], 1)] = r;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void ggml_cuda_kvc_image_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * top_k = dst->src[0], * score = dst->src[1], * have = dst->src[2], * state = dst->src[4];
+    const ggml_tensor * ram_k = dst->src[6], * ram_v = dst->src[7], * stage_k = dst->src[8], * stage_v = dst->src[9];
+    const qsa_kvc_state m = qsa_kvc_state_of(state, dst);
+    if (!m.mail || !have) {
+        return;
+    }
+    qsa_kvc_image_fill_kernel<<<1, QSA_KVC_RT, 0, ctx.stream()>>>(m, (const int32_t *) top_k->data, (const float *) score->data,
+        (int32_t *) have->data, (const char *) ram_k->data, (const char *) ram_v->data, (char *) stage_k->data, (char *) stage_v->data,
+        (int64_t) ram_k->nb[1], (int64_t) ram_v->nb[1], ggml_get_op_params_i32(dst, 7), (int32_t) top_k->ne[0], (int32_t) top_k->ne[1],
+        (int32_t) score->ne[0], (int64_t) (top_k->nb[1] / sizeof(int32_t)), (int64_t) (score->nb[1] / sizeof(float)));
     CUDA_CHECK(cudaGetLastError());
 }
 

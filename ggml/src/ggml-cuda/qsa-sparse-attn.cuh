@@ -23,6 +23,7 @@ void ggml_cuda_kvc_stage_check(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // a ubatch's K / V rows from the card cache's ring into its RAM (op_params[1] == 5)
 void ggml_cuda_kvc_spill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_kvc_prefetch(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+void ggml_cuda_kvc_image_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_qsa_build_cells(
         ggml_backend_cuda_context & ctx,

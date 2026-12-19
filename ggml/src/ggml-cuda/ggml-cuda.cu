@@ -2846,6 +2846,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 ggml_cuda_kvc_spill(ctx, dst);
             } else if (dst->type == GGML_TYPE_I32 && ggml_get_op_params_i32(dst, 1) == 6) {
                 ggml_cuda_kvc_prefetch(ctx, dst);
+            } else if (dst->type == GGML_TYPE_I32 && ggml_get_op_params_i32(dst, 1) == 8) {
+                ggml_cuda_kvc_image_fill(ctx, dst);
             } else if (dst->type == GGML_TYPE_I32) {
                 ggml_cuda_qsa_build_cells(ctx, dst->src[0], dst->src[1], dst->src[2], dst->src[3], ggml_get_op_params_i32(dst, 0), dst);
             } else {

@@ -171,8 +171,10 @@ struct llama_memory_i {
     virtual bool device_pending() const { return false; }
     // the KV on the SSD (llama-memory-hybrid-idx)
     virtual bool kv_ssd() const { return false; }
-    // ... and a call adding n_new tokens has blocks only on the drive (more blocks than the card holds): a prompt of several
-    // tokens must then run layer by layer (its layer image filled from the drive between layers)
+
+
+    // ... and a call adding n_new tokens has blocks only on the drive (more blocks than the card holds): a call of several tokens
+    // then runs layer by layer, through the layer image (the reply's lookup is built for one token's picks)
     virtual bool kv_ssd_drive(uint32_t n_new) const { GGML_UNUSED(n_new); return false; }
 
     // the KV store's files of a saved sequence kept by links in dir / brought back from dir before a restore (llama.h)

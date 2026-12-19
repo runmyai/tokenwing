@@ -45,6 +45,7 @@ struct llama_kvc_parts {
     std::map<int32_t, llama_kvc_layer>   layers;
     ggml_tensor *                        stage_k = nullptr;
     ggml_tensor *                        stage_v = nullptr;
+    ggml_tensor *                        stage_have = nullptr;   // the KV on the SSD: the image's marks (n_blk + 1 ints)
     std::vector<ggml_context_ptr>        ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
     uint32_t                             n_slots  = 0;   // card slots
@@ -202,6 +203,7 @@ public:
     // on the device, filled from RAM at the layer's first chunk (nullptr: none - the layers' rows differ)
     ggml_tensor * get_kvc_stage_k() const { return kvc_stage_k; }
     ggml_tensor * get_kvc_stage_v() const { return kvc_stage_v; }
+    ggml_tensor * get_kvc_stage_have() const { return kvc_stage_have; }
     uint32_t get_kvc_slots()    const { return kvc_slots; }
     // the card cache holds the sparse-attention layers' only K / V (their attention cache has none)
     bool get_kvc_owns() const { return kvc_owns; }
@@ -265,6 +267,7 @@ private:
     bool                                kvc_owns = false;   // the sparse-attention layers have no attention cache K / V
     ggml_tensor *                       kvc_stage_k  = nullptr;
     ggml_tensor *                       kvc_stage_v  = nullptr;
+    ggml_tensor *                       kvc_stage_have = nullptr;
     uint32_t                            kvc_ram_slots = 0;
     std::function<void()>               kvc_sync;   // waits for the device (the context's synchronize): edits change its tables
     uint32_t                            kvc_slots    = 0;
@@ -295,7 +298,7 @@ private:
     // The KV on the SSD (kvc_ssd): every complete block is on the drive (the store), the card holds a small cache, RAM slots
     // only carry blocks on their way in. A reply step's lookup lists the blocks it found on neither (the layer's mailbox,
     // llama_kvc_layer::mail) and waits on the card; the reader thread reads them into their RAM slots (worker threads in
-    // parallel) and answers. A prompt's layer image is filled from the drive before its layer's graph (kvc_host_fill)
+    // parallel) and answers. A prompt's layer image reads the blocks its layer picked through the same mailboxes
     bool                     kvc_ssd = false;
     uint32_t                 kvc_ssd_card_from = 0;   // a restore: the first block placed in the card (the ones before stay on the drive)
     std::atomic<bool>        kvc_rd_on   { false };   // a reply step is running: the reader watches the mailboxes
@@ -341,7 +344,6 @@ public:
         return (uint64_t) (n + n_new) / get_kpool() > kvc_slots;
     }
     void kvc_step(bool on);                                  // a reply step starts (true) / the device is done (false)
-    void kvc_host_fill(int32_t il, uint32_t n_ranks);         // a prompt's layer image: ranks [0, n_ranks) from the drive
 private:
 
     // drop seq_id's grouping (every sequence's if seq_id < 0), so the next update groups its cells from scratch without

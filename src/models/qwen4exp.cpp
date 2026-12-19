@@ -654,7 +654,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
         // the KV on the SSD: the next layer's picks guessed from this state, read ahead while this layer computes
         if (inp_kpool && n_tokens == 1 && mctx_hyb && mctx_hyb->get_mem_idx()->kv_ssd()) {
-            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_OFF") ? 0 : getenv("MOE_STREAM_TEST_KVC_RA_ONE") ? 1 : 2;   // TEST ONLY
+            // one guess, one layer early: more often right than two layers early, and two lists read more for no gain (measured).
+            // TEST ONLY: MOE_STREAM_TEST_KVC_RA_OFF (none), _RA_TWO (also two layers early)
+            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_OFF") ? 0 : getenv("MOE_STREAM_TEST_KVC_RA_TWO") ? 2 : 1;
             for (int d = d_max; d >= 1; --d) {   // (two layers early: more time for the reads; one: the closer guess adds what it missed)
                 if (il + d < lm_e) {
                     build_qsa_readahead(mctx_hyb, inp_kpool, res_hc, inp_pos, sections, il + d, d);
@@ -674,16 +676,23 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             }
             return v;
         }();
-        static thread_local std::vector<ggml_tensor *> res_at;
+        static thread_local std::vector<ggml_tensor *> res_at, attn_in_at;
         if (!kvc_guess_k.empty()) {
             if (il == lm_b) {
                 res_at.assign(n_layer, nullptr);
+                attn_in_at.assign(n_layer, nullptr);
             }
             res_at[il] = res_hc;
             qsa_guess_in.clear();
             if (!hparams.is_recr(il) && n_tokens <= 32) {
                 const auto & LX = model.layers[il];
                 for (const int k : kvc_guess_k) {
+                    if (k == 98) {   // (98: the layer before's own attention input, no mix with this layer's weights)
+                        if (il - 1 >= lm_b && attn_in_at[il - 1]) {
+                            qsa_guess_in.push_back({ 98, attn_in_at[il - 1] });
+                        }
+                        continue;
+                    }
                     if (il - k >= lm_b && res_at[il - k]) {
                         qsa_guess_in.push_back({ k, build_hc_mix(res_at[il - k], LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr,
                                                                  LX.hc_attn_down_inject, -1).cur });
@@ -700,6 +709,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 model.layers[il].hc_attn_down_inject,
                 il);
         ggml_tensor * cur = attn_mix.cur;
+        if (!kvc_guess_k.empty()) {
+            attn_in_at[il] = cur;
+        }
 
         ggml_build_forward_expand(gf, cur);
 

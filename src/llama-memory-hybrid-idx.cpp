@@ -2216,7 +2216,8 @@ llama_kvc_layout::llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_
     miss_slot   = miss_block + n_miss;
     miss_ram    = miss_slot  + n_miss;
     miss_victim = miss_ram   + n_miss;
-    n           = miss_victim + n_miss;
+    pre         = miss_victim + n_miss;   // (the KV on the SSD: the read-ahead lists' card-side copy - 2 lengths, then 2 lists)
+    n           = pre + 2 + 4*(int64_t) LLAMA_KVC_PRE_CAP;
 }
 
 uint32_t llama_kvc_card_slots(uint32_t n_blk) {

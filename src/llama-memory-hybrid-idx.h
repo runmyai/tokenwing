@@ -59,7 +59,7 @@ struct llama_kvc_parts {
 // The card cache's state per layer (I32, on the device): where each block of the context is - a card slot or a RAM slot,
 // never both (the newest ranks are also in the ring) - and the per-call lists of the swaps. Offsets in int32 words
 struct llama_kvc_layout {
-    int64_t page, slot_block, slot_stamp, slot_ref, ram_page, ram_block, ram_free, miss_block, miss_slot, miss_ram, miss_victim, n;
+    int64_t page, slot_block, slot_stamp, slot_ref, ram_page, ram_block, ram_free, miss_block, miss_slot, miss_ram, miss_victim, pre, n;
     uint32_t n_blk, n_slots, n_ram_slots, n_miss;
     llama_kvc_layout(uint32_t n_blk, uint32_t n_slots, uint32_t n_ram_slots);
 };

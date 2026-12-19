@@ -226,6 +226,8 @@ struct qsa_kvc_state {
     int32_t * miss_slot;
     int32_t * miss_ram;      // the miss's RAM slot, which its card slot's evicted block takes
     int32_t * miss_victim;   // that evicted block (-1: the card slot was empty)
+    int32_t * pre;           // the KV on the SSD: the read-ahead lists' copy on the card ([0..1] lengths, < 0 = none; then list
+                             // s's (block, RAM slot) pairs at 2 + 2 * QSA_KVC_PRE_CAP * s): what the list step gives back reads here
     // the KV on the SSD (null: off): a layer's mailbox in page-locked RAM the host's reader watches - [0] the lookup's sequence
     // number, [1] its list's length, [2] the sequence the reader has finished, [3] error, [4] blocks to read, then per list entry
     // (block, RAM slot), block -1 = nothing to read. A block in neither the card nor RAM is on the SSD only; a card victim is
@@ -259,6 +261,7 @@ static qsa_kvc_state qsa_kvc_state_of(const ggml_tensor * state, const ggml_tens
     m.miss_slot   = m.miss_block + m.n_miss;
     m.miss_ram    = m.miss_slot  + m.n_miss;
     m.miss_victim = m.miss_ram   + m.n_miss;
+    m.pre         = m.miss_victim + m.n_miss;
     memcpy(&m.mail, &op->op_params[13], sizeof(m.mail));   // (op params 13-14)
     m.arr = m.mail ? m.mail + QSA_KVC_MAIL_HDR + 2 * m.n_miss + 4 * QSA_KVC_PRE_CAP : nullptr;
     return m;
@@ -525,16 +528,21 @@ static __global__ void qsa_kvc_wait_kernel(qsa_kvc_state m) {
     __threadfence_system();
 }
 
-// list s's RAM slots that no card slot took given back (the blocks are on the SSD): RAM only carries. s 0 / 1: a read-ahead list
-// the reader is done with (so a slot is never given back under a read); 2: the lookup's list at its layer's end (its reads are
-// done: the wait covered every pick)
+// RAM slots that no card slot took given back (the blocks are on the SSD): RAM only carries. s 0 / 1: read-ahead list s, which
+// the reader is done with (so a slot is never given back under a read), from its copy on the card; 2: the lookup's picks at its
+// layer's end (their reads are done: the wait covered every pick), from the lookup's own arrays. Only the lookup's length is read
+// from the mailbox (host memory)
 static __device__ void qsa_kvc_release(qsa_kvc_state m, int s) {
     volatile int32_t * vm = m.mail;
-    const int32_t * e = s < 2 ? m.mail + QSA_KVC_MAIL_HDR + 2 * m.n_miss + 2 * QSA_KVC_PRE_CAP * s : m.mail + QSA_KVC_MAIL_HDR;
-    const int n = s < 2 ? min(vm[7 + 3*s], QSA_KVC_PRE_CAP) : min(vm[1], m.n_miss);
+    const int n = s < 2 ? max(0, min(m.pre[s], QSA_KVC_PRE_CAP)) : min(vm[1], m.n_miss);
+    const int32_t * e = m.pre + 2 + 2 * QSA_KVC_PRE_CAP * s;
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        const int32_t b = e[2*j], r = e[2*j + 1];
-        if (b >= 0 && r >= 0 && m.ram_page[b] == r && m.page[b] < 0) {
+        const int32_t b = s < 2 ? e[2*j] : m.miss_block[j];
+        if (b < 0) {
+            continue;
+        }
+        const int32_t r = s < 2 ? e[2*j + 1] : m.ram_page[b];
+        if (r >= 0 && m.ram_page[b] == r && m.page[b] < 0) {
             m.ram_page[b]  = -1;
             m.ram_block[r] = -1;
             m.ram_free[atomicAdd(&m.ctl[13], 1)] = r;
@@ -542,7 +550,11 @@ static __device__ void qsa_kvc_release(qsa_kvc_state m, int s) {
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        vm[s < 2 ? 7 + 3*s : 1] = 0;
+        if (s < 2) {
+            m.pre[s] = 0;
+        } else {
+            vm[1] = 0;
+        }
     }
     __syncthreads();
 }
@@ -875,15 +887,18 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_prefetch_kernel(qsa
         m.ram_page[b]  = r;
         m.ram_block[r] = b;
         ((volatile int32_t *) m.arr)[r] = 0;
-        pre[2*j]     = b;
+        pre[2*j]     = b;   // (the reader's copy, host memory: written, never read back)
         pre[2*j + 1] = r;
+        int32_t * pd = m.pre + 2 + 2 * QSA_KVC_PRE_CAP * s;
+        pd[2*j]      = b;
+        pd[2*j + 1]  = r;
     }
     __syncthreads();
     if (threadIdx.x == 0 && s_n > 0) {   // (an empty list is not posted: nothing for the reader to do)
+        m.pre[s]    = min(s_n, QSA_KVC_PRE_CAP);
         vm[7 + 3*s] = min(s_n, QSA_KVC_PRE_CAP);
-        __threadfence_system();
+        __threadfence_system();   // (the entries and the length before the sequence number)
         vm[5 + 3*s] = vm[5 + 3*s] + 1;
-        __threadfence_system();
     }
 }
 

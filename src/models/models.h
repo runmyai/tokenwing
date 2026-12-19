@@ -2442,7 +2442,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
-                            int   il);
+                            int   il,
+                            bool  fused_unregistered = false);   // il < 0: the fused gate + mean all the same (a guess's mix)
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
@@ -2485,6 +2486,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::vector<std::pair<int, ggml_tensor *>> qsa_guess_in;
         // the KV on the SSD, a reply step: sparse layer X's picks guessed from the state of the layer before it (its own weights),
         // and the guessed blocks the card cache lacks listed for the reader (TOP_K_MASK mode 6) while that layer computes
+        ggml_tensor * ra_weights = nullptr;   // (the read-ahead guesses' head weights: one per graph)
         void build_qsa_readahead(const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool,
                 ggml_tensor * res_hc, ggml_tensor * inp_pos, int * sections, int X, int d);
         bool qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const;

@@ -2299,9 +2299,11 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
         n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, (uint32_t) ssd_slots));   // (at least four steps' picks)
     }
     // (the KV on the SSD: RAM slots carry only blocks off the card on their way in - never more than the blocks the card cannot
-    // hold, none when it holds them all; else a step's lists and the read-ahead's)
-    const uint32_t n_ram_slots = ssd ? std::min<uint32_t>(n_blk - n_slots, std::min(n_slots, LLAMA_KVC_MISS_CAP) + 2*LLAMA_KVC_PRE_CAP + 512) :
-                                       n_blk - n_slots;
+    // hold, none when it holds them all. A reply step has at most its picks missing (a call of several tokens runs through the
+    // cache only when the card holds every block) and the read-ahead's lists of the same width (one, two with the test switch
+    // for a second guess); a list's slots go back before the next one is made)
+    const uint32_t n_pick      = std::max<uint32_t>(1, hp.indexer_top_k / kpool);
+    const uint32_t n_ram_slots = ssd ? std::min<uint32_t>(n_blk - n_slots, 3*n_pick + 512) : n_blk - n_slots;
     p->ssd = ssd;
     const llama_kvc_layout lay(n_blk, n_slots, n_ram_slots);
 

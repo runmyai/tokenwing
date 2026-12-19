@@ -379,7 +379,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  w_up,
         ggml_tensor *  w_inject,
         ggml_tensor *  w_down_inject,
-        int            il) {
+        int            il,
+        bool           fused_unregistered) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
@@ -433,12 +434,15 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
-        // sigmoid gate and mean over the streams in one op
+    if (cparams.fused_dsv4_hc_pre && (il >= 0 || fused_unregistered)) {
+        // sigmoid gate and mean over the streams in one op (a read-ahead guess's mix too: not registered - the start-up probe
+        // that decided the op is supported looks at the layers' own nodes)
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
@@ -652,17 +656,6 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         if (hparams.is_ple(il)) {
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
-        // the KV on the SSD: the next layer's picks guessed from this state, read ahead while this layer computes
-        if (inp_kpool && n_tokens == 1 && mctx_hyb && mctx_hyb->get_mem_idx()->kv_ssd()) {
-            // one guess, one layer early: more often right than two layers early, and two lists read more for no gain (measured).
-            // TEST ONLY: MOE_STREAM_TEST_KVC_RA_OFF (none), _RA_TWO (also two layers early)
-            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_OFF") ? 0 : getenv("MOE_STREAM_TEST_KVC_RA_TWO") ? 2 : 1;
-            for (int d = d_max; d >= 1; --d) {   // (two layers early: more time for the reads; one: the closer guess adds what it missed)
-                if (il + d < lm_e) {
-                    build_qsa_readahead(mctx_hyb, inp_kpool, res_hc, inp_pos, sections, il + d, d);
-                }
-            }
-        }
         // TEST ONLY: guesses of a sparse layer's picks from the states of the layers before it (measures a read-ahead's reach)
         static const std::vector<int> kvc_guess_k = [] {
             std::vector<int> v;
@@ -676,11 +669,13 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             }
             return v;
         }();
-        static thread_local std::vector<ggml_tensor *> res_at, attn_in_at;
+        static thread_local std::vector<ggml_tensor *> res_at, attn_in_at, mid_at, base_at;
         if (!kvc_guess_k.empty()) {
             if (il == lm_b) {
                 res_at.assign(n_layer, nullptr);
                 attn_in_at.assign(n_layer, nullptr);
+                mid_at.assign(n_layer, nullptr);
+                base_at.assign(n_layer, nullptr);
             }
             res_at[il] = res_hc;
             qsa_guess_in.clear();
@@ -690,6 +685,14 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                     if (k == 98) {   // (98: the layer before's own attention input, no mix with this layer's weights)
                         if (il - 1 >= lm_b && attn_in_at[il - 1]) {
                             qsa_guess_in.push_back({ 98, attn_in_at[il - 1] });
+                        }
+                        continue;
+                    }
+                    if (k == 97 || k == 96) {   // (97: the layer before's state after its attention; 96: and its shared expert)
+                        ggml_tensor * src = il - 1 >= lm_b ? (k == 97 ? mid_at[il - 1] : base_at[il - 1]) : nullptr;
+                        if (src) {
+                            qsa_guess_in.push_back({ k, build_hc_mix(src, LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr,
+                                                                    LX.hc_attn_down_inject, -1).cur });
                         }
                         continue;
                     }
@@ -732,6 +735,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+        if (!kvc_guess_k.empty()) {
+            mid_at[il] = res_hc;
+        }
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -754,6 +760,22 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             shexp = build_layer_shexp(cur, il);
             // il -1: the plain ops (no fused node registered for a tensor the graph may not use)
             base  = shexp ? build_hc_combine(res_hc, shexp, ffn_mix.inject, -1) : res_hc;
+            if (!kvc_guess_k.empty()) {
+                base_at[il] = base;
+            }
+        }
+        // the KV on the SSD: the next sparse layer's picks guessed from this layer's state after its attention and shared
+        // expert (without --moe-stream-pred-shared: after its attention) - much closer to that layer's own input than this
+        // layer's start (misses caught 86 % / 82 % against 71 %, measured) - read ahead while the routed experts run (here,
+        // before the router: in the MoE's window after it, the reads start later and more of them arrive late - measured)
+        if (inp_kpool && n_tokens == 1 && mctx_hyb && mctx_hyb->get_mem_idx()->kv_ssd()) {
+            // TEST ONLY: MOE_STREAM_TEST_KVC_RA_OFF (none), _RA_TWO (also the layer after next)
+            static const int d_max = getenv("MOE_STREAM_TEST_KVC_RA_OFF") ? 0 : getenv("MOE_STREAM_TEST_KVC_RA_TWO") ? 2 : 1;
+            for (int d = d_max; d >= 1; --d) {
+                if (il + d < lm_e) {
+                    build_qsa_readahead(mctx_hyb, inp_kpool, base ? base : res_hc, inp_pos, sections, il + d, d);
+                }
+            }
         }
         static const bool guess_attn_mix = getenv("MOE_STREAM_TEST_GUESS_IN_ATTN") && atoi(getenv("MOE_STREAM_TEST_GUESS_IN_ATTN")) != 0;
         const llm_graph_guess_in_fn guess_in = [&, base](int X) {
@@ -1276,7 +1298,7 @@ void llama_model_qwen4exp::graph::build_qsa_readahead(const llama_memory_hybrid_
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t n_pool  = inp_kpool->n_pool;
     const auto &  LX      = model.layers[X];
-    ggml_tensor * gin = build_hc_mix(res_hc, LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr, LX.hc_attn_down_inject, -1).cur;
+    ggml_tensor * gin = build_hc_mix(res_hc, LX.hc_attn_norm, LX.hc_attn_down, LX.hc_attn_up, nullptr, LX.hc_attn_down_inject, -1, true).cur;
     ggml_tensor * qg  = build_lora_mm(LX.index_q_proj, gin);
     qg = ggml_reshape_3d(ctx0, qg, idx_dim, n_idx_h, n_tokens);
     qg = build_norm(qg, LX.index_q_norm, nullptr, LLM_NORM_RMS, -1);
@@ -1288,13 +1310,15 @@ void llama_model_qwen4exp::graph::build_qsa_readahead(const llama_memory_hybrid_
     // X's stored pooled keys as they are before X runs (its own new pooled key, if this token completes a block, is in the ring)
     auto acc = mctx_hyb->get_kpool_access(ctx0, X);
     ggml_tensor * pooled  = acc.stored_region(inp_kpool->pool_seq, n_pool);
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    const auto * kvc = mctx_hyb->get_kvc(X);
     ggml_format_name(qg, "kvc_ra_q-%d", X);
-    ggml_tensor * score   = ggml_lightning_indexer(ctx0, qg, pooled, weights, inp_kpool->pool_mask);
+    if (!ra_weights) {   // (the head weights, one constant shared by the graph's guesses)
+        ra_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    }
+    ggml_tensor * score   = ggml_lightning_indexer(ctx0, qg, pooled, ra_weights, inp_kpool->pool_mask);
     ggml_format_name(score, "kvc_ra_score-%d", X);
     ggml_tensor * top_k   = ggml_top_k(ctx0, score, std::min<int64_t>(n_pool, hparams.indexer_top_k / inp_kpool->kpool));
     ggml_format_name(top_k, "kvc_ra_top-%d", X);
-    const auto * kvc = mctx_hyb->get_kvc(X);
     ggml_tensor * pre = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
     pre->op     = GGML_OP_TOP_K_MASK;
     pre->src[0] = top_k;

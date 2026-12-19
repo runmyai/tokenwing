@@ -742,39 +742,77 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_home_kernel(qsa_kvc
     __shared__ int s_free;
     const int32_t b0 = info[4] / kpool, b1 = info[5] / kpool;
     const int     nb = b1 - b0;
+    if (ssd == 1 && m.mail) {
+        qsa_kvc_release(m, 2);   // (every reply step: the lookup's RAM slots no card slot took)
+    }
     if (nb <= 0) {
         return;
     }
-    if (ssd == 1 && m.mail) {
-        qsa_kvc_release(m, 2);
-    }
-    // the KV on the SSD: a new block goes onto the card (a clock sweep; the block it evicts is on the SSD). A prompt's blocks are
-    // copied to the drive from its layer image (a card slot may be taken again by a later ubatch before the copy)
-    if (ssd != 0 && threadIdx.x == 0) {
-        int hand = m.ctl[15];
-        for (int i = 0; i < nb; ++i) {
-            const int32_t b = b0 + i;
-            int scanned = 0;
-            while (scanned < 2 * m.n_slots && m.slot_block[hand] >= 0 && m.slot_ref[hand] != 0) {
-                m.slot_ref[hand] = 0;
-                hand = (hand + 1) % m.n_slots;
-                ++scanned;
-            }
-            const int32_t old = m.slot_block[hand];
-            if (old >= 0 && m.page[old] == hand) {
-                m.page[old] = -1;
-            }
-            m.slot_block[hand] = b;
-            m.slot_ref[hand]   = 1;
-            m.slot_stamp[hand] = -1;
-            m.page[b]          = hand;
-            m.ram_page[b]      = -1;
-            if (where) {
-                where[b] = ssd == 2 ? INT32_MIN + 1 : hand;
-            }
-            hand = (hand + 1) % m.n_slots;
+    // the KV on the SSD: a new block goes onto the card - a clock sweep by the whole block of threads (a free slot or one
+    // whose reference bit is clear is taken; a referenced one loses its bit as the hand passes, as the lookup's sweep); the
+    // block it evicts is on the SSD. A prompt's blocks are copied to the drive from its layer image (a card slot may be taken
+    // again by a later ubatch before the copy)
+    if (ssd != 0) {
+        __shared__ int s_slot[QSA_KVC_RT];
+        __shared__ int warp_sums[32];
+        __shared__ int s_cut, s_hand;
+        const int n = m.n_slots, width = min(n, QSA_KVC_RT);
+        if (threadIdx.x == 0) {
+            s_hand = m.ctl[15];
         }
-        m.ctl[15] = hand;
+        __syncthreads();
+        for (int c0 = 0; c0 < nb; c0 += QSA_KVC_RT) {
+            const int need = min(QSA_KVC_RT, nb - c0);
+            int hand = s_hand, got = 0;
+            for (int scanned = 0; got < need && scanned < 3 * n; scanned += width) {
+                const int  j    = (int) (((int64_t) hand + threadIdx.x) % n);
+                const bool in   = (int) threadIdx.x < width;
+                const bool cand = in && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+                int total = 0;
+                const int rank = qsa_kvc_scan(cand ? 1 : 0, warp_sums, total);
+                const int want = need - got;
+                if (threadIdx.x == 0) {
+                    s_cut = width;
+                }
+                __syncthreads();
+                if (cand && rank == want - 1) {
+                    s_cut = threadIdx.x + 1;   // the hand stops just past the last slot taken
+                }
+                __syncthreads();
+                const int cut = s_cut;
+                if (cand && rank < want) {
+                    s_slot[got + rank] = j;
+                } else if (in && (int) threadIdx.x < cut) {
+                    m.slot_ref[j] = 0;
+                }
+                got += min(total, want);
+                hand = (int) (((int64_t) hand + cut) % n);
+                __syncthreads();
+            }
+            for (int i = threadIdx.x; i < min(got, need); i += blockDim.x) {
+                const int32_t b = b0 + c0 + i, sl = s_slot[i];
+                const int32_t old = m.slot_block[sl];
+                if (old >= 0 && m.page[old] == sl) {
+                    m.page[old] = -1;
+                }
+                m.slot_block[sl] = b;
+                m.slot_ref[sl]   = 1;
+                m.slot_stamp[sl] = -1;
+                m.page[b]        = sl;
+                m.ram_page[b]    = -1;
+                if (where) {
+                    where[b] = ssd == 2 ? INT32_MIN + 1 : sl;
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                s_hand = hand;
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            m.ctl[15] = s_hand;
+        }
     }
     if (ssd != 0) {
         __syncthreads();

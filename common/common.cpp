@@ -2063,6 +2063,10 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
     cparams.kv_store_dir      = params.kv_store_dir.empty() ? nullptr : params.kv_store_dir.c_str();
+    cparams.kv_card_share     = params.kv_card_share;
+    if (params.kv_card_share >= 10 && params.kv_card_share < 100 && params.kv_store_dir.empty()) {
+        LOG_WRN("%s: --kv-card-share needs --kv-store-dir: all of the KV stays in memory\n", __func__);
+    }
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;

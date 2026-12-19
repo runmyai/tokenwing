@@ -4834,7 +4834,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         std::unique_ptr<llama_kvc_parts> kvc_parts = filter_idx && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP ?
                             llama_kvc_prepare(*this, params.type_k, params.type_v, cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
                                     cparams.n_rs_seq, cparams.offload_kqv, cparams.flash_attn, params.no_alloc, params.device_sync,
-                                    !params.kv_store_dir.empty()) : nullptr;
+                                    params.kv_store_dir.empty() ? -1 : params.kv_card_share) : nullptr;
                         if (kvc_parts && !kvc_parts->keep_full) {
                             std::set<int32_t> qsa;
                             for (const auto & [il, x] : kvc_parts->layers) {

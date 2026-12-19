@@ -2271,6 +2271,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_KV_STORE_DIR"));
     add_opt(common_arg(
+        {"--kv-card-share"}, "N",
+        "with --kv-store-dir: the percent (10-100, in steps of 5) of the sparse-attention layers' KV cache kept on the GPU; the "
+        "rest stays on the drive and is read when a step picks it, the GPU memory it frees goes to the experts. Replies get "
+        "slower as the share falls (Qwen4-type models; default: 100 = all of it in memory)",
+        [](common_params & params, int value) {
+            if (value < 10 || value > 100) {
+                throw std::invalid_argument("--kv-card-share: a percent from 10 to 100");
+            }
+            params.kv_card_share = value;
+        }
+    ).set_env("LLAMA_ARG_KV_CARD_SHARE"));
+    add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
         "save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)",

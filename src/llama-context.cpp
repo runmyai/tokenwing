@@ -497,6 +497,7 @@ llama_context::llama_context(
             /*.kv_store_dir =*/ params.kv_store_dir ? std::string(params.kv_store_dir) : std::string(),
             /*.io_busy      =*/ nullptr,
             /*.device_sync  =*/ [this]() { synchronize(); },
+            /*.kv_card_share =*/ params.kv_card_share,
         };
         if (auto * ms = ctx_moe_stream()) {
             params_mem.io_busy = [ms]() {
@@ -6897,6 +6898,7 @@ llama_context_params llama_context_default_params() {
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
         /*.kv_store_dir                =*/ nullptr,
+        /*.kv_card_share               =*/ 0,
     };
 
     return result;

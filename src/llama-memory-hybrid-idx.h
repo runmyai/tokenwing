@@ -73,7 +73,7 @@ uint32_t llama_kvc_card_slots(uint32_t n_blk);
 // several sequences, page-locked RAM or device memory not to be had (the layers then keep their attention cache)
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
         uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
-        std::function<void()> sync, bool ssd_ok = false);
+        std::function<void()> sync, int32_t card_share = -1);   // card_share: -1 no KV store; 10-99 the KV on the SSD
 
 class llama_memory_hybrid_idx : public llama_memory_hybrid {
 public:

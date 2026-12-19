@@ -38,6 +38,9 @@ struct llama_memory_params {
 
     // waits until the device has finished the context's work (the KV card cache's edits change its tables), may be empty
     std::function<void()> device_sync;
+
+    // the percent of the sparse-attention KV kept on the card with the KV store (llama_context_params::kv_card_share)
+    int32_t kv_card_share = 0;
 };
 
 // Whether the last failed allocation of a context's memory (KV cache, recurrent state, compute buffers) was in device memory, not host

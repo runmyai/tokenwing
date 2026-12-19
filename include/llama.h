@@ -733,6 +733,10 @@ extern "C" {
         // a directory for the sparse-attention KV store (a copy of those layers' finished KV blocks in RAM and in a file
         // per sequence); NULL = no store
         const char * kv_store_dir;
+
+        // with kv_store_dir: the percent (10-99) of the sparse-attention layers' KV kept on the card, the rest read from the
+        // drive when needed (the card memory it frees goes to the model's experts); 0 or 100 = all of it in memory
+        int32_t      kv_card_share;
     };
 
     struct llama_model_tensor_override {

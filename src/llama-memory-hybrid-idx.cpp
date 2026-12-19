@@ -2239,7 +2239,7 @@ static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay) 
 
 std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, ggml_type type_k, ggml_type type_v, uint32_t kv_size,
         uint32_t n_seq_max, uint32_t n_ubatch, uint32_t n_rs_seq, bool offload, bool flash_attn, bool no_alloc,
-        std::function<void()> sync, bool ssd_ok) {
+        std::function<void()> sync, int32_t card_share) {
     static const bool test_off = getenv("MOE_STREAM_TEST_NO_KV_CACHE") && atoi(getenv("MOE_STREAM_TEST_NO_KV_CACHE")) != 0;
     const auto & hp = model.hparams;
     if (test_off || no_alloc || !offload || !flash_attn || n_seq_max != 1 || !sync || model.arch != LLM_ARCH_QWEN4EXP ||
@@ -2290,13 +2290,16 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     if (const char * e = getenv("MOE_STREAM_TEST_KV_SLOTS")) {
         n_slots = std::min<uint32_t>(n_blk, std::max(1, atoi(e)));
     }
-    // every block lives in one place: the card holds n_slots of them, RAM the rest. The KV on the SSD (it needs the KV store,
-    // which keeps every block on the drive): the card holds a few of them, RAM slots only carry the blocks on their way in
-    // (a step's list and more), the rest is on the drive. TEST ONLY for now: MOE_STREAM_TEST_KV_SSD_SLOTS=<card slots per layer>
+    // every block lives in one place: the card holds n_slots of them, RAM the rest. The KV on the SSD (card_share 10-99, with the
+    // KV store, which keeps every block on the drive): the card holds that share of them, RAM slots only carry the blocks on
+    // their way in, the rest is on the drive. TEST ONLY: MOE_STREAM_TEST_KV_SSD_SLOTS=<card slots per layer> (with the store)
     static const int ssd_slots = getenv("MOE_STREAM_TEST_KV_SSD_SLOTS") ? atoi(getenv("MOE_STREAM_TEST_KV_SSD_SLOTS")) : 0;
-    const bool ssd = ssd_ok && ssd_slots > 0;
+    const bool ssd = card_share >= 0 && (ssd_slots > 0 || (card_share >= 10 && card_share < 100));
     if (ssd) {
-        n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, (uint32_t) ssd_slots));   // (at least four steps' picks)
+        const uint32_t want = ssd_slots > 0 ? (uint32_t) ssd_slots : (uint32_t) (((uint64_t) n_blk*card_share + 99)/100);
+        n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, want));   // (at least four steps' picks)
+        fprintf(stderr, "llama_kvc: the KV on the SSD: %u of %u blocks per sparse layer on the card (%.0f %%), the rest read from the "
+                "KV store's drive when a step picks them\n", n_slots, n_blk, 100.0*n_slots/std::max<uint32_t>(1, n_blk));
     }
     // (the KV on the SSD: RAM slots carry only blocks off the card on their way in - never more than the blocks the card cannot
     // hold, none when it holds them all. A reply step has at most its picks missing (a call of several tokens runs through the

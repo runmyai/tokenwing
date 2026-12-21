@@ -1243,6 +1243,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
                 (int32_t) params.lazy_mode,
                 params.moe_stream_correction.empty() ? NULL : params.moe_stream_correction.c_str(),
                 params.moe_stream_pred_shared,
+                params.moe_stream_corr_q8,
                 params.moe_stream_prompt_split == 1 && params.moe_stream_gpu_waves > 1 ? params.moe_stream_gpu_waves - 1 : 0,
                 params.moe_stream_nonpool_set ? &params.moe_stream_nonpool : NULL,
                 &p);
@@ -1808,6 +1809,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.progress_callback_user_data = params.load_progress_callback_user_data;
     mparams.no_alloc                    = params.no_alloc;
     mparams.moe_stream                  = params.moe_stream.empty() ? NULL : params.moe_stream.c_str();
+    mparams.moe_stream_raw              = params.moe_stream_raw;
     mparams.moe_stream_slots            = params.moe_stream_slots;
     mparams.moe_stream_log              = params.moe_stream_log.empty() ? NULL : params.moe_stream_log.c_str();
     mparams.moe_stream_io_threads       = params.moe_stream_io_threads;
@@ -1889,6 +1891,8 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_vram_scratch     = params.moe_stream_vram_scratch;
     mparams.moe_stream_vram_growth      = params.moe_stream_vram_growth;
     mparams.moe_stream_correction       = params.moe_stream_correction.empty() ? NULL : params.moe_stream_correction.c_str();
+    mparams.moe_stream_correction_words = params.moe_stream_correction_words;
+    mparams.moe_stream_corr_q8          = params.moe_stream_corr_q8;
     mparams.moe_stream_idle_load        = params.moe_stream_idle_load;
     mparams.moe_stream_usage_file       = params.moe_stream_usage_file.empty() ? NULL : params.moe_stream_usage_file.c_str();
     mparams.moe_stream_idle_pause_ms    = params.moe_stream_idle_pause_ms;
@@ -1976,6 +1980,16 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_oracle_lead      = params.moe_stream_oracle_lead;
     mparams.quant_plugin                = params.quant_plugin.empty() ? NULL : params.quant_plugin.c_str();
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // the -md MTP draft file, so a --moe-stream target load can reserve its VRAM before sizing the pools
+    // (the draft's own load sees n_layer_nextn > 0 in its file and keeps the embedded accounting instead)
+    mparams.mtp_draft_file              = mparams.load_mtp && params.speculative.has_dft() && !params.speculative.draft.mparams.path.empty()
+                                        ? params.speculative.draft.mparams.path.c_str() : nullptr;
+    if (mparams.mtp_draft_file) {
+        mparams.mtp_draft_tensor_buft_overrides = params.speculative.draft.tensor_buft_overrides.empty()
+                ? nullptr : params.speculative.draft.tensor_buft_overrides.data();
+        mparams.mtp_draft_n_ubatch = params.speculative.draft.n_ubatch > 0
+                ? params.speculative.draft.n_ubatch : (int32_t) COMMON_MTP_DRAFT_UBATCH_DEFAULT;
+    }
 
     return mparams;
 }

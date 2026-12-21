@@ -2770,6 +2770,12 @@ bool llama_context::lm_remove_call() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // the correction builder: when the run just fitted and wrote its file, load it here, between calls - the graphs of
+    // the next call read the corrected matrices, the scheduler rebuilds the ones whose guess tensors changed
+    if (auto * ms_cb = ctx_moe_stream(); ms_cb && ms_cb->cb) {
+        ms_cb->cb->poll_enable();
+    }
+
     // TEST ONLY: one TT line per step of a prompt call, the process_ubatch sums at its end (after end_call: declared first)
     struct tt_call_t {
         bool on;
@@ -3211,8 +3217,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // prompt as their own call: 5,476 + 2,048 + 4) asks for one - so such a piece is a prompt call and its end is marked
         // (before, set_prompt_end never fired in llama-server: no prompt-end wave order, weights or end fill there)
         const bool cont = b.pos[0] > 0;
+        // A speculative verify batch after a partial acceptance starts a few positions behind the
+        // end of the previous verify batch (the rejected tail is rolled back), so the strict
+        // continuation test sent it to the prompt bucket and reset decode_next_pos; allow a small
+        // rollback (n_max is <= 8 here) so every verify call is counted and handled as decode.
         const bool dec  = cont && (n_tokens_all == 1 ||
-                        (n_tokens_all <= 8 && b.pos[0] >= mstream->decode_next_pos && n_outputs_all == n_tokens_all));
+                        (n_tokens_all <= 8 && n_outputs_all == n_tokens_all &&
+                         b.pos[0] >= mstream->decode_next_pos - 8));
         tm_call.kind = dec ? 1 : 0;   // (the call's timing goes where the engine's counters of prompt and decode go)
 
         mstream->vf_word_ctx = cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP;   // VRAM follow's reply words
@@ -3902,7 +3913,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // A streamed model's output is checked for non-finite values (--moe-stream-out-check N: every prompt call and every Nth reply
         // call; 0 = never), on 256 logits of the last output row: a wrong expert byte becomes NaN in every later row, and the call fails
         // here with one line (its sequences' memory dropped, so nothing reuses it) instead of giving a wrong answer
-        if (auto * ms_o = ctx_moe_stream(); ms_o && t_logits && n_outputs > 0 && ms_o->out_check_due(ubatch.n_tokens > 1)) {
+        // A multi-token decode call (speculative / MTP verify) is a reply call, not a prompt: its 4 rows would
+        // otherwise take the prompt branch of the check (every call, 5.3 ms of device wait each). Decode calls count
+        // as replies and are checked every Nth, as single-token decode is; the check changes no value.
+        const auto * ms_c = ctx_moe_stream();
+        const bool out_check_prompt = !(ms_c && ms_c->is_decode()) && ubatch.n_tokens > 1;
+        if (auto * ms_o = ctx_moe_stream(); ms_o && t_logits && n_outputs > 0 && ms_o->out_check_due(out_check_prompt)) {
             ggml_backend_t be_o = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             const int64_t  nv   = t_logits->ne[0];
             const int64_t  nr   = std::min<int64_t>(256, nv);
@@ -5079,11 +5095,17 @@ void llama_context::lend_clear() {
     if (!lend_bufs.empty()) {
         ms->lend_free_pieces(lend_bufs_old);
         lend_bufs_old = std::move(lend_bufs);
+        lend_bufs.clear();
+        lend_U.clear();
+        lend_start.clear();
+        // The graphs carry the pieces they were allocated in, so giving up a real lend invalidates them. The
+        // grow/no-grow flag flip alone does not: it steers allocations, and a reused graph allocates nothing - it
+        // only gets its inputs written. Before this, a reply word's give-back and the next prompt call's
+        // plain_no_grow each bumped the generation, so every speculative-decoding verify call (a prompt call
+        // between words) rebuilt its graphs: measured on qwen4exp + draft-mtp at 9.5 ms of build per 4-row
+        // verify call, reused=0 on all 42 of them, while the shape-identical words reuse at ~0.2 ms
+        lend_gen += 1;
     }
-    lend_bufs.clear();
-    lend_U.clear();
-    lend_start.clear();
-    lend_gen += 1;
 }
 
 // VRAM lending, decode: a reply word gives the places back (before set_decode: the fills refill them); a prompt call of at most
@@ -5105,10 +5127,11 @@ void llama_context::lend_call_start(bool dec, int64_t T, int64_t kv) {
         if (lend_no_grow && lend_bufs.empty()) {
             return;   // (already so: no re-plan)
         }
-        lend_clear();
+        lend_clear();   // (bumped the generation if it gave up a real lend)
         ggml_backend_sched_set_fixed_chunks(sched.get(), backend_ptrs[(size_t) lend_be], nullptr, 0, false);
         lend_no_grow = true;
-        lend_gen += 1;
+        // (no bump for the flag itself: it steers allocations, and a reused graph allocates nothing - the
+        //  per-round bump here rebuilt every speculative-decoding verify call, see lend_clear)
     };
     const int64_t need = ms->lend_need(T, kv);
     if (T <= ms->p1.vram_lend_short || need <= ms->lend_real) {
@@ -7817,7 +7840,7 @@ void llama_moe_stream_print_stats(const llama_context * ctx) {
     if (ctx && ctx->ctx_moe_stream()) {
         ctx->ctx_moe_stream()->print_stats();
 
-        if (ctx->ctx_moe_stream()->rec_on()) {
+        if (ctx->ctx_moe_stream()->rec_active()) {
             ctx->ctx_moe_stream()->rec_write(moe_stream_router_json(ctx->get_model(), *ctx->ctx_moe_stream()));
         }
     }

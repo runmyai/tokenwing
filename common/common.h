@@ -788,6 +788,7 @@ struct common_params {
     int32_t moe_trace_routing_topk = 0;
     std::string moe_stream = "";      // sidecar metadata path, empty = disabled
     std::string moe_stream_log = "";  // per-token miss log path
+    int32_t     moe_stream_raw = -1;  // with --moe-stream model on a GGUF that is not a TokenWing model file: -1 auto, 0 off, 1 on
     // The defaults (gpu-layers auto, gpu-waves 512) have to
     // live here: a tool that sets nothing but --moe-stream used to get neither feature
     int32_t     moe_stream_slots = 0;  // expert slots per MoE layer, 0 = follow the RAM budget
@@ -895,7 +896,9 @@ struct common_params {
     int64_t     moe_stream_vram_free = 0;           // end-state keep-free that sizes the pool's N, bytes, 0 = off
     int64_t     moe_stream_vram_scratch = -1;       // the op scratch pool mapped before the VRAM check, bytes; -1 = derived from the model, 0 = not mapped
     int64_t     moe_stream_vram_growth = 0;         // what the CUDA runtime adds lazily after the load-time check, bytes, 0 = derived
-    std::string moe_stream_correction = "";         // the trained correction file of the router-trick guess, "" = off
+    std::string moe_stream_correction = "";         // the trained correction file of the router-trick guess, "" = off; the words `model` and `auto`
+    int32_t     moe_stream_correction_words = 0;    // decode words the correction builder samples, 0 = the default
+    int32_t     moe_stream_corr_q8 = 0;             // 1 = the folded correction matrices as Q8_0, 0 = F32 (the old behaviour)
     int32_t     moe_stream_idle_load = 0;           // 1 = idle-time loading of empty RAM slots from the usage table; 2 = also every RAM slot filled before the model counts as loaded
     std::string moe_stream_usage_file = "";         // the usage table's path, "" = <sidecar>.usage.json
     int32_t     moe_stream_idle_pause_ms = 0;       // no call for this long = idle, 0 = 500
@@ -944,7 +947,7 @@ struct common_params {
     bool        moe_stream_srv_set = false;       //   engine's RAM plan); other tools leave it unset
     int64_t     moe_stream_other_rest = 0;        // llama-server, the measured rest of the process in bytes, 0 = default
     int32_t     moe_stream_guess_top      = 0;    // with plan 1, ranks 1..K of a decode word's 1-ahead guess on the list (0 = off)
-    int32_t     moe_stream_lookahead      = 2;    // guesses for the layers 1..N ahead (1 = the 1-ahead guess only)
+    int32_t     moe_stream_lookahead      = 1;    // guesses for the layers 1..N ahead (1 = the 1-ahead guess only; 2 cost ~2 ms/token of GPU guess work on the RX 7900 XTX reference decode without lowering the SSD stall)
     bool        moe_stream_lookahead_set  = false; // given on the command line: a default that cannot run falls back without a line
     int32_t     moe_stream_guess_pace     = 1;    // new entries per far guess and target
     int32_t     moe_stream_plan_old_order = 0;    // test only - the list's old order

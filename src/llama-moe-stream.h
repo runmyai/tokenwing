@@ -101,6 +101,11 @@ struct moe_stream_block {
         // was recorded, and then the read-back check compares the slot against the sidecar only.
         size_t      src_off  = 0;
         int32_t     src_shard = 0;
+        // the shard whose bytes the reads of this projection use: 0 = the file the engine opened as the sidecar
+        // (the only file of a plain model, the first of a split one), k>0 = model_shard_path(path, k). Set for the
+        // model-file reads of --moe-stream (a raw split GGUF keeps its expert tensors in any of its files); a
+        // sidecar's projections always read from the sidecar itself and leave it 0
+        int32_t     rshard = 0;
         // false when the metadata does not say where the tensor is in the model, and also when it does
         // not say which *shard*: a sidecar of a split GGUF built before the shard was recorded
         // would otherwise be compared against the wrong file (which the check reported on the IQ4_XS
@@ -141,6 +146,7 @@ struct llama_moe_stream_p1 {
     bool        prompt_values  = false;   // policy "decay": a prompt's expert uses count as decode words would
     float       prompt_end_halflife = 128.0f;   // tokens
     std::string chance_model;             // probability table for the 1-ahead reads, "" = off
+    int32_t     raw_model = -1;           // --moe-stream-raw with the `model` word: -1 auto (a GGUF that is not a TokenWing model file is streamed from itself), 0 off, 1 on
     float       read_threshold = 0.3f;    // read a 1-ahead candidate when its probability is at least this
     bool        cpu_skip_zero  = false;   // the CPU expert matmul writes 0 for the zero slices instead of computing them
     int         cpu_x4         = 0;       // 4-row MXFP4 kernel (same bits): 0 off, 1 256-bit, 2 512-bit registers
@@ -190,8 +196,17 @@ struct llama_moe_stream_p1 {
     int64_t     vram_growth = 0;    // --moe-stream-vram-growth: the fit's reserve for lazy allocations; 0 = derived
     bool        mtp_on_pool_dev = false;   // --spec-type draft-mtp loads NextN on the pool's GPU; ctx_dft is created after vx_setup
     int64_t     mtp_ctx_bytes   = 0;       // NextN KV/recurrent bytes ctx_dft allocates on the pool's GPU after vx_setup
+    int64_t     mtp_draft_weights = 0;     // the -md standalone MTP draft: its device weight bytes (0 = the embedded case
+                                           // or an all-CPU draft); the weight walk already counted the embedded case
+    bool        mtp_draft_standalone = false; // a separate -md model, as opposed to the target's embedded NextN block
+    bool        mtp_draft_cpu = false;     // at least one draft tensor is overridden to a CPU buffer
+    int32_t     mtp_draft_n_ubatch = 0;    // effective draft ubatch used by the compute/growth reserve
     std::string correction_file;   // --moe-stream-correction FILE: the trained correction of the router-trick guess, "" = off
+    bool        corr_q8 = false;   // --moe-stream-corr-q8 1: the folded W' tensors are built as Q8_0 (needs n_embd a multiple of 32); false = F32
     uint64_t    correction_base = 0, correction_size = 0;   // the file is the `size` bytes at `base` of correction_file (the word `model`: data appended to the model file); 0 = the whole file
+    bool        correction_build = false;      // the correction resolved to nothing and can be fitted by the run (a raw model file, or the word `auto`): llama_moe_stream gets a builder
+    std::string correction_build_out;          // where the built file goes (the model file's name + ".correction")
+    int64_t     correction_words = 0;          // decode words the builder samples, 0 = the default
     bool        idle_load      = false;   // --moe-stream-idle-load 1 or 2 (idle-time loading)
     bool        fill_start     = false;   // --moe-stream-idle-load 2: every RAM slot filled before the model counts as loaded
     std::string usage_file;               // --moe-stream-usage-file, "" = <sidecar>.usage.json
@@ -335,6 +350,7 @@ struct llama_moe_stream_layer {
     bool   repacked   = false;  // the sidecar stores this layer's experts already repacked
     bool   by_proj    = false;  // the experts are read from the model file: each projection has its own place (file_off)
     size_t file_off[3] = { 0, 0, 0 };  // by_proj: file offset of expert 0 of gate, up, down; expert e is at file_off[p] + e*weights[p].size
+    int32_t file_shard[3] = { 0, 0, 0 };  // by_proj: the shard file_off[p] belongs to (0 = the file the engine opened; mgr->shard_fd)
 
     std::vector<llama_moe_stream_weight> weights;  // gate, up, down
 
@@ -1272,6 +1288,7 @@ struct llama_moe_stream {
     // This call is a one-token decode call (a reply word: the counts' clock and the ticks); the device
     // waits before a tick, outside the engine lock, and their time; calls that needed the room the marks take (drained first)
     bool    vf_call_one = false;
+    bool    vf_call_adapt = false;   // this call's experts count for the follower (also a verify call of several tokens)
     bool    vf_word_ctx = true;   // llama-context says whether this call's context counts reply words (an MTP
                                   // draft context does not: its one-token drafts would otherwise drive the ticks)
     bool    vf_old_waves = false;   // MOE_STREAM_TEST_VF_OLD_WAVES (test only): the old n_waves()
@@ -1843,6 +1860,7 @@ struct llama_moe_stream {
     void     el_short(int64_t bytes, int reason, int64_t allowed = -1);   // elastic RAM thread, no lock: `bytes` go back - our empty slots first, then our filled ones
     int64_t  el_n_refill_val = 0;                  // idle refills by the decayed value (after the dropped list)
     bool     el_give_empty = false;                // mtx: el_give / el_drop_layer take switched-on EMPTY slots only (empties first)
+    int64_t  el_ram_growth_slots();                // mtx: slots the pools may still switch on within the live room (footprint - plan vs room-swap-margin)
     // The safety net: the engine never gives back below min= (opts min=SIZE; auto: an eighth of a layer's experts, at most 35 % of the
     // start size, and never under the built-in floor 2k + 4 per layer)
     int64_t  el_min_opt = -1;                      // -1 = auto
@@ -2051,6 +2069,8 @@ struct llama_moe_stream {
     std::atomic<int64_t> vf_cb_seen{0};   // copy-backs copied so far (the uploader / the sync path; for the failure test's N)
     // counters (engine-wide; decode = reply words)
     int64_t vf_words = 0, vf_ticks = 0, vf_swaps = 0, vf_switches = 0, vf_skip_loading = 0, vf_skip_notram = 0, vf_skip_marks = 0;
+    int32_t vf_word_inc = 1;   // token rows of the current adapt call: a multi-token decode call advances the follower's
+                               // word clock by its rows (its experts count per pick, the decay and tick clock per token)
     int64_t vf_switch_wait = 0, vf_mark_mismatch = 0, vf_marked_prompt = 0, vf_src_ram = 0, vf_src_ssd = 0, vf_src_waited = 0;
     int64_t vf_verified = 0, vf_hysteresis_stop = 0;
     // copy-backs (taken, skipped: no slot / value not above the pool's lowest / the room cap), copied-back experts
@@ -2489,7 +2509,11 @@ struct llama_moe_stream {
     int64_t               ps_ubatches = 0, ps_splits = 0;
     bool                  ps_unfit_said = false;
     bool ps_wants(int64_t n_tok) const {            // the graph builder and ps_ubatch: the same rule
-        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && !decode_phase && n_tok > 1 && n_tok <= ps_rows && !waves_on_gpu(n_tok);
+        // Multi-token decode (a verify call of 2..8 rows) uses the same CPU-wave prompt split as a prompt ubatch:
+        // the router mark hands its CPU split ids / input / guess / weights and its VRAM pass runs in the GPU launch
+        const bool multi_dec = decode_phase && n_tok > 1 && n_tok <= 8;
+        return ps_slot != nullptr && ne_gpu && vp_on() && vp_n_launch > 0 && n_tok > 1 && n_tok <= ps_rows &&
+            (multi_dec || !decode_phase) && !waves_on_gpu(n_tok);
     }
     // --moe-stream-gpu-wave-skip-zero: n_zero when the LAST n_zero experts of this weight tensor (a GPU wave's tail tensor or
     // g1-ahead set view, a layer's pool or its start-size view, the VRAM pool) are the all-zero slices, else 0 (then the matmul is not marked)
@@ -2501,7 +2525,9 @@ struct llama_moe_stream {
         if (ps_ub) {
             ps_ubatches += 1;
             ne_call_start();
-            psplit_ubatch_start();
+            if (!decode_phase) {                    // a multi-token decode call uses the mark and the GPU-launch VRAM pass only:
+                psplit_ubatch_start();              // no borrowed tail / guess uploader (the VRAM follower owns those in decode)
+            }
         }
     }
     // In a prompt-split ubatch, at layer L's remap op the next streamed layer's
@@ -2555,6 +2581,16 @@ struct llama_moe_stream {
     // (no CUDA call) / after the event wait, the time in the hook, the splits that took the plain path because an input was not in
     // the slot; the helper's waits on "guess done" by the same rule
     int64_t               n_rd_split = 0, n_rd_ready = 0, n_rd_event = 0, t_rd_us = 0, n_rd_uncovered = 0;
+    // the scheduler asks the hook twice per CPU split: a probe (cpys == NULL) and the fill. The fill of the
+    // same split re-walks the same inputs against the same mark sources; that scan is memoized on the probe.
+    // Keyed by (inputs array, n_inputs, call number) - the split's array is stable between the two calls, and
+    // a different split of the same call has a different array. The wait and the copies are NOT memoized.
+    static constexpr int  RD_MEMO_MAX = 96;                    // same cap as the hook's which[] array
+    struct ggml_tensor ** rd_memo_inputs = nullptr;
+    int32_t               rd_memo_n = 0;
+    uint32_t              rd_memo_seq = 0;
+    int32_t               rd_memo_il = -1;
+    int32_t               rd_memo_cov[RD_MEMO_MAX] = {};       // per input: the mark source's byte offset in the slot
     int64_t               n_ne_ready = 0, n_ne_event = 0;
     bool                  rd_uncovered_said = false;
     // Graph builds that left a layer without the router mark because its inputs do not fit the slot (not contiguous,
@@ -2672,6 +2708,10 @@ struct llama_moe_stream {
     // gain in that guess (built at model load by corr.load; nullptr = the plain guess). A corrected pair's guess is
     // W' . rms_norm(base) with no gain, or W' . guess_in(X) on a hyper-connection model
     llama_moe_correction corr;
+
+    // the correction builder, when the run has nothing to load and can fit its own (model.cpp creates it; the remap ops feed words to it)
+    std::unique_ptr<llama_moe_corr_builder> cb;
+    bool corr_build_wanted = false;
     ggml_tensor * corr_gate(int32_t X, int32_t d) const { return corr.gate(X, d); }
     ggml_tensor * corr_unit(int32_t X, int32_t d) const { return corr.gate(X, d) != nullptr ? corr.unit(X) : nullptr; }
     bool    ws_on() const { return ws_D > 0; }
@@ -2842,7 +2882,11 @@ struct llama_moe_stream {
     // above), the residency of the next four layers' pools, and timestamps. Nothing here is passed to the
     // prefetcher or changes what is read, moved or evicted.
     static constexpr int32_t REC_LEADS = 4;
-    bool          rec_on() const { return rec_logit_t != nullptr; }
+    bool          rec_on() const { return rec_logit_t != nullptr; }   // capture tensors exist (the graph copies into them)
+    bool          rec_active() const { return !rec_dir.empty(); }     // a file recording: staging, events, appends (the builder captures without this)
+    // how many leads the graph's logit-capture loop builds: all REC_LEADS for a file recording, only the lookahead the
+    // correction builder fits for capture-only mode (else every streamed layer runs 3 extra routers per word for nothing)
+    int           rec_capture_leads() const { return rec_active() ? (int) REC_LEADS : (int) std::min<uint32_t>(REC_LEADS, std::max<uint32_t>(1, lookahead)); }
     ggml_tensor * rec_logits_tensor() const { return rec_logit_t; }
     // lead d (1..REC_LEADS) of SOURCE layer il: [n_expert] floats of the router of il+d on il's guess input
     size_t        rec_logits_offset(int32_t il, int32_t d) const { return ((size_t) il*REC_LEADS + (size_t) (d - 1))*n_expert_total; }
@@ -3001,6 +3045,14 @@ struct llama_moe_stream {
     std::deque<llama_moe_stream_job> q_refill; // elastic RAM's refill reads: after every needed and guessed read, el_refill_io at a time
     std::vector<std::thread>    io_threads;
     std::vector<std::unique_ptr<llama_file>> io_files;
+    // the further files of a split GGUF streamed as `model`: expert slices lie in them (a raw GGUF keeps each whole
+    // tensor in one file); index = shard, [0] unused (the engine's own `file`). Opened once at load, read by preadv
+    std::vector<std::unique_ptr<llama_file>> shard_files;
+    int shard_fd(int shard) const {
+        return shard > 0 && (size_t) shard < shard_files.size() && shard_files[(size_t) shard]
+            ? shard_files[(size_t) shard]->file_id()
+            : -1;
+    }
     int io_fd(int ith) const {
         return ith >= 0 && (size_t) ith < io_files.size() && io_files[(size_t) ith]
             ? io_files[(size_t) ith]->file_id()
@@ -3619,6 +3671,9 @@ std::string llama_moe_stream_sidecar_arg(const std::string & moe_stream, const s
 // where the named data appended to a TokenWing model file is (correction, vram_experts, usage_seed, layer_order); false
 // when the file is not one or has no such data
 bool llama_moe_model_file_blob(const std::string & model_path, const char * name, uint64_t & offset, uint64_t & size);
+
+// whether the GGUF at `path` is a TokenWing model file (the format key in its metadata); false for a plain GGUF
+bool llama_moe_model_file_is_tokenwing(const std::string & path);
 
 // the plan of --moe-stream for a model and a sidecar, without loading or allocating anything
 bool llama_moe_stream_print_plan(

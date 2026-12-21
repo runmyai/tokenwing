@@ -6,6 +6,8 @@
 //     W'(X, d) = W_X * g_X[None, :] + Bt          (when X has ffn_norm; one tensor on the buffer type of X's router, plus a tensor of ones on X's ffn_norm buffer type)
 //     W'(X, d) = W_X + Bt                         (on a hyper-connection model with hc_ffn_norm and no ffn_norm, applied to the model's own guess input for X)
 // On a model with ffn_norm, the guess for (X, d) is W' . rms_norm(base) with the ones replacing the gain; on a hyper-connection model it is W' . guess_in(X).
+// --moe-stream-corr-q8 1 keeps the folded W' tensors as Q8_0 instead of F32 (a quarter of the bytes; the guess matvec reads them with an F32 activation,
+// the supported combination). Guess-only: the folded matrix scores candidates for prefetching, the real routing of every layer stays the model's own F32 router.
 // A pair absent from the file, or any refusal, keeps the plain guess. Nothing here changes the real routing of any layer.
 
 #include "ggml.h"
@@ -13,13 +15,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 struct llama_model;
 struct llama_moe_stream;
+struct llama_moe_stream_layer;
+struct llama_moe_stream_wave;
 
 // The memory plan's view (the load-time weight walk and --moe-stream-plan-only): the bytes the file's tensors would take, per TARGET layer (the matrices of its pairs
 // plus the ones tensor), for a run whose settings let the guess use them. Reads the header only (no payload). An upper bound: a pair is counted when its target is a
@@ -32,6 +45,7 @@ struct llama_moe_correction_plan_in {
     int64_t     n_embd = 0, n_expert = 0;
     uint32_t    n_layer_all = 0, n_layer_dense = 0, n_layer_nextn = 0;
     int32_t     lookahead = 1;
+    int32_t     corr_q8 = 0;    // --moe-stream-corr-q8: the W' tensors would be Q8_0, not F32 (only when n_embd % 32 == 0)
 };
 std::vector<std::pair<int32_t, int64_t>> llama_moe_correction_plan(const llama_moe_correction_plan_in & in);
 
@@ -70,3 +84,68 @@ private:
 
     void clear();
 };
+
+// ---- the correction builder --------------------------------------------------------------------------------
+// (llama-moe-corr-build.cpp: the maths and the file writing; llama_moe_stream owns one when --moe-stream-correction
+// resolves to nothing for a streamable plain GGUF, or when the value is the word `auto`)
+
+struct llama_moe_stream;
+
+struct llama_moe_corr_builder {
+    llama_moe_corr_builder(llama_moe_stream & ms, const llama_model & model, std::string out_path, int64_t words);
+    ~llama_moe_corr_builder();
+
+    bool start();                 // allocates the rows and the ring, launches the worker; false with one line (nothing to fit)
+    bool poll_enable();           // main thread, between calls: true when the built file was loaded and is now in use
+    void stop_worker();           // joins the worker (the destructor does it)
+
+    std::function<void()> enable_fn;   // set by the model: loads the written file into the live run
+
+    struct xslot;
+    struct pair_fit;
+    struct block;
+
+    void word(const llama_moe_stream_layer * sl, const llama_moe_stream_wave * w, int64_t n_tok);
+
+private:
+    void run();
+    void transpose_block(block & b, int64_t at);
+    void solve();
+    bool write_file(std::string & err);
+
+    llama_moe_stream * ms;
+    const llama_model * model;
+    std::string out_path;
+    size_t words_target = 6144;
+
+    int64_t n_embd = 0, n_expert = 0;
+    bool hc_norm = true;
+    int32_t lead_cap = 1;
+    int64_t rows_cap = 0;
+
+    std::vector<xslot> xs;
+    std::vector<pair_fit> pairs;
+    std::vector<float> gain;         // non-hc models: the x0 = vec / g_{L+1} rows, read once
+
+    std::vector<float>   X;          // [xslot][rows_cap][n_embd]
+    std::vector<float>   Dl;         // [pair][rows_cap][n_expert]
+    std::vector<uint8_t> valid;      // [pair][rows_cap]: the pair made a guess at that word
+
+    std::vector<block> ring;
+    std::deque<block *> free_blocks;
+    std::deque<block *> ready_blocks;
+    block * cur_blk = nullptr;
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::thread worker;
+
+    std::atomic<int64_t> nsamp{ 0 };
+    std::atomic<bool> started{ false }, stop{ false }, sampling_closed{ false }, done_flag{ false }, enable_ready{ false };
+    std::atomic<bool> enabled{ false };
+    int32_t last_il = -1;
+    size_t n_written = 0;
+    int64_t n_ring_dropped = 0;
+};
+
+// the RAM the builder holds during calibration (counted into --moe-stream-ram's non-pool memory)
+size_t llama_moe_corr_build_bytes(int64_t n_moe_streamed, int64_t n_embd, int64_t n_expert, int32_t lead_max, int64_t words);

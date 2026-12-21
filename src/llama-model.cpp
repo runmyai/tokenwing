@@ -8,6 +8,7 @@
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 #include "llama-moe-stream.h"
+#include "llama-moe-corr-file.h"
 #include "llama-arch.h"
 
 #include "llama-kv-cache.h"
@@ -1671,9 +1672,13 @@ static int64_t llama_moe_stream_srv_extra(const llama_moe_stream_srv_terms & t, 
 // the fixed reserve's numbers. The same function for the load and the plan
 // --moe-stream-correction FILE: where the correction file is. The word `model` is the correction appended to the model file (a TokenWing
 // model file made with a correction); a model file without one gives an empty path (no correction) and, when `say`, one line.
+// The word `auto` (and `model` on a plain GGUF, which carries none by definition) also looks for the built file next to the model
+// (<model>.correction) and, when there is nothing to load, asks the run to fit one (llama_moe_corr_builder).
 struct llama_moe_corr_ref {
     std::string path;
     uint64_t    base = 0, size = 0;
+    bool        build = false;      // nothing was found and the run should fit it
+    std::string build_out;          // where the built file goes (first model file + ".correction")
 };
 
 static llama_moe_corr_ref llama_moe_correction_ref(const char * value, const std::string & model_path, bool say) {
@@ -1681,14 +1686,31 @@ static llama_moe_corr_ref llama_moe_correction_ref(const char * value, const std
 
     ref.path = value ? value : "";
 
-    if (ref.path == MOE_STREAM_MODEL_WORD) {
+    if (ref.path == MOE_STREAM_MODEL_WORD || ref.path == "auto") {
+        const bool force = (ref.path == "auto");
         if (llama_moe_model_file_blob(model_path, "correction", ref.base, ref.size)) {
             ref.path = model_path;
         } else {
-            ref.path.clear();
-            if (say) {
-                fprintf(stderr, "llama_moe_correction: NOT used (the plain guess runs): --moe-stream-correction model, but '%s' has no "
-                        "correction data (add one with tokenwing-tools/experts/make_model_file.py --correction)\n", model_path.c_str());
+            ref.build_out = model_path + ".correction";
+
+            FILE * t = llama_moe_os_fopen_utf8(ref.build_out.c_str(), "rb");
+            if (t) {
+                fclose(t);
+                ref.path = ref.build_out;
+                ref.base = ref.size = 0;
+                if (say) {
+                    fprintf(stderr, "llama_moe_correction: using the built file '%s'\n", ref.build_out.c_str());
+                }
+            } else if (force || !llama_moe_model_file_is_tokenwing(model_path)) {
+                ref.path.clear();
+                ref.build = true;
+            } else {
+                ref.path.clear();
+                if (say) {
+                    fprintf(stderr, "llama_moe_correction: NOT used (the plain guess runs): --moe-stream-correction model, but '%s' has no "
+                            "correction data (add one with tokenwing-tools/experts/make_model_file.py --correction, or let the run build one "
+                            "with --moe-stream-correction auto)\n", model_path.c_str());
+                }
             }
         }
     }
@@ -1977,6 +1999,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // its op scratch pool (the engine's own size, ubatch x hidden size x 8 bytes) - the whole-layer check's terms, also used by "auto"
         const int64_t wl_ub = params.moe_stream_ubatch > 0 ? params.moe_stream_ubatch : 512;
         const bool offload_kv = (params.moe_stream_ctx_flags & 4) != 0;
+        // the -md MTP draft reservation, probed in the RAM-plan section below, consumed again by the p1.mtp_* setup
+        int64_t mtp_draft_w = 0, mtp_draft_ctx = 0, mtp_draft_ram = 0;
+        bool mtp_draft_cpu = false;
         int64_t wl_compute = 0, wl_prewarm = 0;
         {
             const int64_t ub = wl_ub;
@@ -2392,6 +2417,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 cin.n_embd = hparams.n_embd;  cin.n_expert = hparams.n_expert;
                 cin.n_layer_all = n_layer_all;  cin.n_layer_dense = hparams.n_layer_dense_lead;  cin.n_layer_nextn = hparams.n_layer_nextn;
                 cin.lookahead = params.moe_stream_lookahead;
+                cin.corr_q8 = params.moe_stream_corr_q8;
                 int64_t corr_gpu = 0, corr_ram = 0;
                 for (const auto & [x, b] : llama_moe_correction_plan(cin)) {
                     const bool x_gpu = x < (int) pimpl->dev_layer.size() && pimpl->dev_layer[x].dev != cpu_dev;
@@ -2399,6 +2425,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     if (x_gpu) {
                         gpu_weight_dev[pimpl->dev_layer[x].dev] += b;
                     }
+                }
+                if (cref.build) {
+                    // the rows the builder will hold while it samples (freed again when the file is written and loaded)
+                    corr_ram += (int64_t) llama_moe_corr_build_bytes(n_layer_all, hparams.n_embd, hparams.n_expert,
+                            params.moe_stream_lookahead, params.moe_stream_correction_words);
                 }
                 gpu_weight_bytes += corr_gpu;
                 other_bytes      += corr_ram;
@@ -2424,6 +2455,74 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
             LLAMA_LOG_DEBUG("%s: %zu bytes of this model's weights stay in RAM next to the expert pools\n",
                     __func__, (size_t) other_bytes);
+
+            // The -md MTP draft (a standalone --spec-draft-model file, --spec-type draft-mtp): this model's trunk has no
+            // nextn block, so the weight walk above never saw its bytes, yet llama_init loads it and creates ctx_dft
+            // AFTER this load (common_speculative_init). Read the draft's metadata once, here, and reserve it in both
+            // budgets: the host side below (its own vocab copy, host splits, the pinned ring - measured ~1 GiB, and the
+            // load gave back 1000 MiB of slots without it) and the pool GPU's growth through p1.mtp_* further down
+            // (its device weights and its own KV: the word tables stay file-mapped, the arch marks them lazy).
+            if (ml.load_mtp && hparams.n_layer_nextn == 0 && ms_pool_dev != nullptr &&
+                params.mtp_draft_file && params.mtp_draft_file[0]) {
+                struct gguf_init_params gip{ /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+                struct gguf_context * dg = gguf_init_from_file(params.mtp_draft_file, gip);
+                if (dg) {
+                    for (uint32_t it = 0; it < gguf_get_n_tensors(dg); ++it) {
+                        const char * nm = gguf_get_tensor_name(dg, it);
+                        if (strcmp(nm, "token_embd.weight") == 0 ||
+                            strcmp(nm, "per_layer_token_embd.weight") == 0) {
+                            continue;   // lazy-mapped rows, never a device buffer (same rule as this model's load)
+                        }
+                        bool cpu_tensor = false;
+                        if (params.mtp_draft_tensor_buft_overrides) {
+                            for (const auto * ov = params.mtp_draft_tensor_buft_overrides; ov->pattern; ++ov) {
+                                if (!std::regex_search(nm, std::regex(ov->pattern))) {
+                                    continue;
+                                }
+                                ggml_backend_dev_t dev = ggml_backend_buft_get_device(ov->buft);
+                                cpu_tensor = ov->buft == ggml_backend_cpu_buffer_type() ||
+                                        (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+                                break;
+                            }
+                        }
+                        if (cpu_tensor) {
+                            mtp_draft_cpu = true;
+                            continue;   // host-resident bytes do not consume the pool GPU's growth
+                        }
+                        mtp_draft_w += (int64_t) gguf_get_tensor_size(dg, it);   // the bytes its buffer really occupies
+                    }
+                    // the draft's hyperparameters through the same metadata-only pass the plan uses
+                    // (llama_moe_stream_get_plan below): no device, no tensors - enough to size ctx_dft's own memory
+                    llama_model_params mp_d = llama_model_default_params();
+                    mp_d.no_alloc = true;
+                    std::vector<std::string> d_splits;
+                    try {
+                        llama_model_loader dml(nullptr, nullptr, nullptr, params.mtp_draft_file, d_splits, nullptr,
+                                mp_d.load_mode, /* check_tensors = */ false, /* no_alloc = */ true,
+                                /* load_mtp = */ true, nullptr, nullptr);
+                        std::unique_ptr<llama_model> dm(llama_model_create(dml, mp_d));
+                        auto * dmb = dynamic_cast<llama_model_base *>(dm.get());
+                        if (dmb) {
+                            dmb->load_hparams(dml);
+                            llama_model_params p_dft = params;
+                            p_dft.moe_stream_ctx_rs_seq = 0;   // ctx_dft is created with n_rs_seq = 0
+                            const int dl_end = (int) dmb->hparams.n_layer_all - (int) dmb->hparams.n_layer_nextn;
+                            for (int il_m = dl_end; il_m < (int) dmb->hparams.n_layer_all; ++il_m) {
+                                if (offload_kv) {
+                                    mtp_draft_ctx += llama_moe_stream_layer_ctx_bytes(dmb->hparams, dmb->arch, (uint32_t) il_m, p_dft);
+                                }
+                            }
+                        }
+                    } catch (...) {
+                        // metadata unreadable in this probe: reserve the weights alone, the margin still applies
+                    }
+                    gguf_free(dg);
+                }
+                if (mtp_draft_w > 0 || mtp_draft_cpu) {
+                    mtp_draft_ram = (int64_t) 1024 << 20;
+                    other_bytes += mtp_draft_ram;
+                }
+            }
 
             // The pools are sized before the loader reads any weight, so the rest of the process
             // cannot be measured yet - the KV cache, the compute buffers and the staging buffers are
@@ -2502,12 +2601,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             // "moe profile" is printed with fprintf), and this is the number that decides the pool size
             fprintf(stderr, "%s: non-pool memory: %.2f GiB of model weights stay in RAM, %.2f GiB reserved for "
                     "the KV cache, the compute buffers and the CUDA host allocations (the measured worst "
-                    "case of 36 runs + 0.25 GiB)%s, %.2f MiB for the wave plan's tables (%u tokens), %.2f GiB in total. The pools get "
+                    "case of 36 runs + 0.25 GiB)%s%s, %.2f MiB for the wave plan's tables (%u tokens), %.2f GiB in total. The pools get "
                     "MemAvailable minus that minus --moe-stream-ram-free\n",
-                    __func__, (other_bytes - np_delta - llama_moe_stream_other_reserve() - record_bytes - srv_bytes - ne_bytes - wp_bytes)/1024.0/1024.0/1024.0,
+                    __func__, (other_bytes - np_delta - llama_moe_stream_other_reserve() - record_bytes - srv_bytes - ne_bytes - wp_bytes - mtp_draft_ram)/1024.0/1024.0/1024.0,
                     (double) (llama_moe_stream_other_reserve() + np_delta)/1024.0/1024.0/1024.0,
                     // The server's term beyond the reserve is named, not counted as weights
                     srv_bytes > 0 ? format(", %.2f GiB more for the server's snapshots / restore buffer", srv_bytes/1024.0/1024.0/1024.0).c_str() : "",
+                    mtp_draft_ram > 0 ? format(", %.2f GiB more for the -md MTP draft's host side", mtp_draft_ram/1024.0/1024.0/1024.0).c_str() : "",
                     wp_bytes/1024.0/1024.0, hparams.n_ctx_train,
                     (double) other_bytes/1024.0/1024.0/1024.0);
             // The same to the byte, with the guess helper's slot buffer named (0 unless --moe-stream-needed-early 1)
@@ -2736,6 +2836,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
             p1.mtp_on_pool_dev = any_on_pool;
             p1.mtp_ctx_bytes   = mtp_ctx;
+        } else if (params.mtp_draft_file && params.mtp_draft_file[0]) {
+            // the -md MTP draft, probed above in the RAM-plan section: its device weights and its own KV are
+            // reserved in this device's end-state growth (vx_growth_bytes's mtp_dft), the same term the embedded
+            // nextn block uses; the compute-buffer floor there follows the draft's placement and physical ubatch
+            p1.mtp_on_pool_dev   = true;
+            p1.mtp_ctx_bytes     = mtp_draft_ctx;
+            p1.mtp_draft_weights = mtp_draft_w;
+            p1.mtp_draft_standalone = true;
+            p1.mtp_draft_cpu = mtp_draft_cpu;
+            p1.mtp_draft_n_ubatch = params.mtp_draft_n_ubatch;
+            fprintf(stderr, "%s: the -md MTP draft '%s' reserves %.2f GiB on %s (its device weights %.2f GiB + its own context %.2f GiB, "
+                    "plus compute/graphs in the derived growth and %.2f GiB host already counted in the RAM plan): "
+                    "the pool and the whole layers are sized after it, --moe-stream-vram-free stays yours\n", __func__,
+                    params.mtp_draft_file,
+                    (mtp_draft_w + mtp_draft_ctx)/1073741824.0, ggml_backend_dev_name(ms_pool_dev),
+                    mtp_draft_w/1073741824.0, mtp_draft_ctx/1073741824.0,
+                    mtp_draft_ram/1073741824.0);
         }
         {
             const llama_moe_corr_ref cref = llama_moe_correction_ref(params.moe_stream_correction, ml.file_paths[0],
@@ -2743,6 +2860,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             p1.correction_file     = cref.path;
             p1.correction_base     = cref.base;
             p1.correction_size     = cref.size;
+            p1.correction_build    = cref.build;
+            p1.correction_build_out = cref.build_out;
+            p1.correction_words    = params.moe_stream_correction_words;
+            p1.corr_q8             = params.moe_stream_corr_q8 != 0;
         }
         p1.idle_load           = params.moe_stream_idle_load >= 1;
         p1.fill_start          = params.moe_stream_idle_load == 2;
@@ -2855,6 +2976,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         p1.timing               = params.moe_stream_timing == 1;
+        p1.raw_model            = params.moe_stream_raw;
         p1.out_check            = std::max(0, params.moe_stream_out_check);
         p1.nonpool              = params.moe_stream_nonpool != nullptr;
         p1.wl_devs              = std::move(wl_devs);
@@ -3417,6 +3539,18 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (!pimpl->moe_stream->p1.correction_file.empty()) {
             pimpl->moe_stream->corr.load(*this, *pimpl->moe_stream, pimpl->moe_stream->p1.correction_file,
                     pimpl->moe_stream->p1.correction_base, pimpl->moe_stream->p1.correction_size);
+        }
+        // the builder: nothing was found and the run may fit its own (llama-moe-corr-build.cpp). It samples decode
+        // words through the recorder's and the pred-input path's fixed host slots (the stream constructor allocated them
+        // for it), writes the file next to the model, and llama_context loads it between calls
+        if (pimpl->moe_stream->corr_build_wanted) {
+            llama_moe_stream & ms = *pimpl->moe_stream;
+            ms.cb = std::make_unique<llama_moe_corr_builder>(ms, *this, ms.p1.correction_build_out, ms.p1.correction_words);
+            ms.cb->enable_fn = [this] {
+                llama_moe_stream & s = *pimpl->moe_stream;
+                s.corr.load(*this, s, s.p1.correction_build_out, 0, 0);
+            };
+            ms.cb->start();
         }
         if (pimpl->moe_stream->la_comb) {
             llama_moe_stream & ms = *pimpl->moe_stream;
@@ -4033,6 +4167,7 @@ bool llama_moe_stream_get_plan(
         int32_t     lazy_mode,
         const char * correction,
         int32_t     pred_shared,
+        int32_t     corr_q8,   // the folded W' would be Q8_0 (only counted so when n_embd % 32 == 0)
         int32_t     ps_rows,
         const struct llama_moe_stream_nonpool * nonpool,
         struct llama_moe_stream_plan * out) {
@@ -4178,6 +4313,7 @@ bool llama_moe_stream_get_plan(
                 cin.arch = arch;  cin.n_embd = (int64_t) mi.n_embd;  cin.n_expert = (int64_t) mi.n_expert;
                 cin.n_layer_all = mi.n_layer_all;  cin.n_layer_dense = mi.n_layer_dense;  cin.n_layer_nextn = mi.n_layer_nextn;
                 cin.lookahead = lookahead > 1 ? lookahead : 1;
+                cin.corr_q8 = corr_q8;
                 for (const auto & [x, b] : llama_moe_correction_plan(cin)) {
                     plan_corr_bytes += b;
                 }
@@ -4866,6 +5002,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.moe_stream                  =*/ nullptr,
+        /*.moe_stream_raw              =*/ -1,
         /*.moe_stream_slots            =*/ 0,
         /*.moe_stream_log              =*/ nullptr,
         /*.moe_stream_io_threads       =*/ 0,
@@ -4959,6 +5096,8 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_vram_scratch     =*/ -1,  // derived from the model
         /*.moe_stream_vram_growth      =*/ 0,   // derived
         /*.moe_stream_correction       =*/ nullptr,   // the plain guess
+        /*.moe_stream_correction_words =*/ 0,         // the builder's default
+        /*.moe_stream_corr_q8          =*/ 0,           // the folded W' are F32
         /*.moe_stream_idle_load        =*/ 0,         // off
         /*.moe_stream_usage_file       =*/ nullptr,   // next to the sidecar
         /*.moe_stream_idle_pause_ms    =*/ 0,         // 500 ms
@@ -5046,6 +5185,9 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.mtp_draft_file              =*/ nullptr,
+        /*.mtp_draft_tensor_buft_overrides =*/ nullptr,
+        /*.mtp_draft_n_ubatch          =*/ 0,
     };
 
     return result;

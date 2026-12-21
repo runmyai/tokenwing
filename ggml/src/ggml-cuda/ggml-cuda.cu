@@ -3483,6 +3483,13 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
     return true;
 }
 
+// true when the rope of an rms_norm+mul+rope chain uses the multi-section modes of qwen4exp (mrope/imrope)
+static bool ggml_cuda_rms_norm_mul_rope_mrope(const ggml_tensor * /*rms_norm*/, const ggml_tensor * /*mul*/,
+                                              const ggml_tensor * rope) {
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    return mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE;
+}
+
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
                                                     const ggml_tensor * rope) {
@@ -3515,14 +3522,31 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // the fused kernel handles the norm/neox rope modes only
+    // the fused kernel handles the norm/neox rope modes and the multi-section rope modes of qwen4exp
+    // (rope_multi with the mrope sections in op_params: the same section -> position row as the plain kernel)
     const int mode = ((const int32_t *) rope->op_params)[2];
-    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX) {
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
+    }
+    if (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) {
+        const int32_t * sec = (const int32_t *) rope->op_params + 11;
+        if (sec[0] <= 0 && sec[1] <= 0 && sec[2] <= 0) {
+            return false;   // the plain kernel asserts here; no sections, nothing to map
+        }
+        if (ggml_nelements(rope->src[1]) < 4 * rms_norm->src[0]->ne[2]) {
+            return false;   // the section rows of pos (t/h/w/extra) must all be there
+        }
     }
 
     const int n_dims = ((const int32_t *) rope->op_params)[1];
     if (n_dims % 2 != 0 || rope->src[0]->ne[0] % 2 != 0) {
+        return false;
+    }
+
+    // the float4 norm mirror covers rows of up to 4096 floats; wider mrope rows keep the plain kernels
+    if ((mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE) &&
+            rms_norm->src[0]->ne[0] % 4 == 0 && rms_norm->src[0]->ne[0] / 4 > 1024) {
         return false;
     }
 
@@ -4020,6 +4044,10 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
+            // qwen4exp's K streams the rope into a set_rows cache write: that chain stays on the
+            // pair + rope_fused path (the triple matches the unfused bits in static graphs but the
+            // streaming engine's split waves order the shared rope slot differently - under investigation)
+            !ggml_cuda_rms_norm_mul_rope_mrope(rms_norm, mul, rope) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows)) {
             int out_nodes[] = { node_idx + 4 };
@@ -4032,7 +4060,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
         const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
 
-        if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
+        // the K stream case again: a set_rows consumer behind the rope belongs to the 5-node chain above
+        const bool k_stream = node_idx + 4 < cgraph->n_nodes &&
+                              cgraph->nodes[node_idx + 3]->op == GGML_OP_VIEW &&
+                              cgraph->nodes[node_idx + 4]->op == GGML_OP_SET_ROWS;
+        if (!(k_stream && ggml_cuda_rms_norm_mul_rope_mrope(rms_norm, mul, rope)) &&
+                ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
             int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
@@ -4197,6 +4230,29 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         return true;
+    }
+
+    // SIGMOID and the SCALE reading it (qwen4exp's hc combine weight w = 2*sigmoid(inject) when the
+    // SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST chain does not line up): one kernel, the same float steps
+    if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SCALE
+     && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID) {
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * scale   = cgraph->nodes[node_idx+1];
+
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+
+        // the fused kernel is F32 and reads / writes dense
+        if (sigmoid->src[0]->type != GGML_TYPE_F32 || sigmoid->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (!ggml_is_contiguous(sigmoid->src[0]) || !ggml_is_contiguous(sigmoid) || !ggml_is_contiguous(scale)) {
+            return false;
+        }
+
+        // with no bias, scale*x is the whole scale step and its rounding cannot differ from the separate kernel
+        return ggml_get_op_params_f32(scale, 1) == 0.0f;
     }
 
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_SQR
@@ -5244,7 +5300,31 @@ static int ggml_cuda_try_fuse(
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
-        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        // a gated UNARY the model's builder tagged (GGML_FUSE_TAG_Q8_1, qwen4exp's attention / linear-attention output
+        // gate): when the MUL's output row feeds a quantized matvec within the next nodes (wo / ssm_out), the fused kernel
+        // also writes that matvec's shared q8_1 copy (the float output as before: every other reader keeps it)
+        const ggml_tensor * mm_src1 = nullptr;
+        if ((node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_MASK) == GGML_FUSE_TAG_MAGIC &&
+                (node->op_params[GGML_FUSE_TAG_PARAM] & GGML_FUSE_TAG_Q8_1) && cuda_ctx->q8_1_share.active &&
+                cuda_ctx->curr_stream_no == 0) {
+            const ggml_tensor * out = cgraph->nodes[i + 1];
+            for (int j = i + 2; j < cgraph->n_nodes && j < i + 18 && mm_src1 == nullptr; j++) {
+                const ggml_tensor * t = cgraph->nodes[j];
+                if (t->op == GGML_OP_MUL_MAT && t->src[1] != nullptr && ggml_is_quantized(t->src[0]->type) &&
+                        !ggml_cuda_is_ext_type(t->src[0]->type) &&
+                        (t->src[1] == out || t->src[1]->view_src == out) &&
+                        ggml_cuda_unary_mul_q8_shape_ok(node, out, t->src[1])) {
+                    mm_src1 = t->src[1];
+                }
+            }
+        }
+        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1], mm_src1);
+        return 1;
+    }
+
+    // a SIGMOID and the SCALE reading it, in one kernel (same float steps; the rule is in ggml_cuda_can_fuse)
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_scale(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
     }
 

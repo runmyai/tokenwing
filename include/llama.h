@@ -353,6 +353,8 @@ extern "C" {
         // being read from the model file. moe_stream points at the sidecar metadata
         // ("<sidecar>.json" of tokenwing-tools/experts/expert_repack.py) and is checked against the model file.
         const char * moe_stream;           // sidecar metadata path, NULL = disabled
+        int32_t      moe_stream_raw;       // with the word `model`: -1 = auto, a GGUF that is not a TokenWing model file is streamed from
+                                           //       itself (its expert slices, read in place, from the file that holds each tensor); 0 = refused as before; 1 = the same as -1
         int32_t      moe_stream_slots;     // expert slots per MoE layer, must be >= 3*moe_expert_used
         const char * moe_stream_log;       // optional path for a per-token miss log
         int32_t      moe_stream_io_threads; // threads that read the sidecar, 0 = 8
@@ -487,6 +489,9 @@ extern "C" {
         int64_t      moe_stream_vram_scratch;   // the op scratch pool mapped before the VRAM check, bytes; -1 = derived from the model, 0 = not mapped
         int64_t      moe_stream_vram_growth;    // VRAM the CUDA runtime still adds after the load-time check, bytes, 0 = derived
         const char * moe_stream_correction;     // the trained correction file of the router-trick guess, NULL = none
+                                            // the words `model` (the data appended to a TokenWing model file) and `auto` (file, built file, or fit one)
+        int32_t      moe_stream_correction_words; // decode words the correction builder samples, 0 = the default
+        int32_t      moe_stream_corr_q8;         // 1 = the folded correction matrices W' are kept as Q8_0 (a quarter of the bytes and of the guess matvec's weight traffic; the guess reads them with its own F32 activation), 0 = F32 as before. Guess-only: no layer's real routing is touched.
         int32_t      moe_stream_idle_load;      // 1 = idle-time loading (empty RAM slots filled from the usage table), 2 = 1 + every RAM slot filled before the model counts as loaded, 0 = off
         const char * moe_stream_usage_file;     // the usage table's path, NULL = next to the sidecar (<sidecar>.usage.json)
         int32_t      moe_stream_idle_pause_ms;  // no call for this long = idle, 0 = 500
@@ -629,6 +634,12 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        const char * mtp_draft_file; // the -md MTP draft GGUF: --moe-stream's VRAM fit reserves its weights and
+                                     // its draft-context bytes up front, so the streamed pools and the whole-layer
+                                     // budget are sized AFTER the draft (NULL = none; the embedded-nextn case needs
+                                     // nothing here - its block is part of this model's own weight walk)
+        const struct llama_model_tensor_buft_override * mtp_draft_tensor_buft_overrides; // draft placement, NULL = default
+        int32_t mtp_draft_n_ubatch; // effective draft physical ubatch, 0 = use the engine default
     };
 
     // What a server keeps in RAM next to the engine, for the engine's RAM plan: its context snapshots
@@ -2372,6 +2383,7 @@ extern "C" {
             int32_t     lazy_mode,       // -lzm (enum llama_lazy_mode); the word table counts as RAM of ours only with OFF
             const char * correction,     // --moe-stream-correction FILE (its tensors count as RAM when no discrete GPU is registered), NULL = none
             int32_t     pred_shared,     // --moe-stream-pred-shared (the file is used only with 1)
+            int32_t     corr_q8,           // --moe-stream-corr-q8 (the plan's W' bytes are Q8_0 with 1, only when n_embd % 32 == 0)
             int32_t     ps_rows,         // --moe-stream-prompt-split's shared slot rows (gpu-waves - 1), 0 = off
             const struct llama_moe_stream_nonpool * nonpool,   // NULL = the fixed reserve
             struct llama_moe_stream_plan * out);

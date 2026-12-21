@@ -3939,6 +3939,8 @@ struct ggml_cplan ggml_graph_plan(
                         cur += n_as * sizeof(int64_t) + sizeof(int64_t);
                         // matrix_rows
                         cur += n_as*ids->ne[0]*ids->ne[1]*sizeof(struct mmid_row_mapping) + sizeof(int64_t);
+                        // the expert-split dispatch's pair groups (multi-token verify calls)
+                        cur += ((size_t) 6*ids->ne[0]*ids->ne[1] + 8)*sizeof(int32_t) + 64;
                         // atomic_current_chunk
                         cur += CACHE_LINE_SIZE*n_as + CACHE_LINE_SIZE;
                         // Workspace for tiled (see tiled.h)
@@ -4224,17 +4226,24 @@ static GGML_HO_INLINE bool ggml_cpu_moe_up_gate_match(const struct ggml_cgraph *
 // Each row is computed by the same kernel as in mul_mat_id (vec_dot, or the 4-row kernel on 4-row groups that start
 // at a 16-row boundary), so the output has the same bits. ik_llama.cpp: Copyright (c) 2024-2025 The ik_llama.cpp authors,
 // MIT license (SPDX-License-Identifier: MIT).
+// The expert-split dispatch: one token (k pairs) or a speculative / MTP verify call of up to 8 tokens
+// (k x n_tok pairs; the same parallel schedule over all pairs, ready experts first).
+#define GGML_CPU_MMID_DISPATCH_MAX_PAIRS 512
 static bool ggml_cpu_mmid_one_token_ok(const struct ggml_tensor * dst, int nth) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
     const enum ggml_type vdt = type_traits_cpu[src0->type].vec_dot_type;
     GGML_UNUSED(nth);
-    return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == 1 && ids->ne[0] <= 64 &&
-        src1->type == GGML_TYPE_F32 && vdt != GGML_TYPE_F32 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(src1) &&
+    const int64_t n_tok = ids->ne[1];
+    return ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && n_tok >= 1 && n_tok <= 8 &&
+        ids->ne[0] <= 64 && ids->ne[0]*n_tok <= GGML_CPU_MMID_DISPATCH_MAX_PAIRS &&
+        src1->type == GGML_TYPE_F32 && vdt != GGML_TYPE_F32 && src1->ne[1] == 1 && src1->ne[2] == n_tok && src1->ne[3] == 1 &&
+        ggml_is_contiguous(src1) && src1->nb[2] == src1->nb[1] &&
         src0->ne[3] == 1 && !src0->extra && src0->nb[0] == ggml_type_size(src0->type) && type_traits_cpu[src0->type].vec_dot != NULL &&
         src0->ne[1] % 16 == 0 && src0->ne[0] % ggml_blck_size(vdt) == 0 &&
-        dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[0] == src0->ne[1] && dst->ne[1] == ids->ne[0] && dst->ne[2] == 1;
+        dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float) && dst->ne[0] == src0->ne[1] && dst->ne[1] == ids->ne[0] &&
+        dst->ne[2] == n_tok && dst->ne[3] == 1;
 }
 
 static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
@@ -4256,7 +4265,8 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
     const size_t  nb01  = src0->nb[1];
     const size_t  nb02  = src0->nb[2];
     const int     n_ids = (int) ids->ne[0];
-    const int64_t ne11  = src1->ne[1];
+    const int     n_tok = (int) ids->ne[1];
+    const int     n_pairs = n_ids*n_tok;
 
     const size_t row_size = ggml_row_size(vec_dot_type, ne00);
 
@@ -4267,56 +4277,101 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
         const int64_t bs = ggml_blck_size(vec_dot_type);
         const int64_t nb = ne00/bs;
         // --moe-stream-cpu-conv1: whole rows, one thread per row (one token's single row: thread 0 alone)
-        const bool    whole = ne11 >= nth || params->threadpool->moe_conv1;
-        for (int64_t i11 = 0; i11 < ne11; i11++) {
+        const bool    whole = n_tok >= nth || params->threadpool->moe_conv1;
+        for (int64_t t = 0; t < n_tok; t++) {
             int64_t b0 = 0, b1 = nb;
             if (whole) {
-                if (i11 % nth != ith) {
+                if (t % nth != ith) {
                     continue;
                 }
             } else {
                 b0 = (ith*nb)/nth;
                 b1 = ((ith + 1)*nb)/nth;
             }
-            const float * x = (const float *) ((const char *) src1->data + i11*src1->nb[1]);
+            const float * x = (const float *) ((const char *) src1->data + t*src1->nb[2]);
             if (b1 > b0) {
-                from_float(x + b0*bs, wdata + i11*row_size + b0*ggml_type_size(vec_dot_type), (b1 - b0)*bs);
+                from_float(x + b0*bs, wdata + t*row_size + b0*ggml_type_size(vec_dot_type), (b1 - b0)*bs);
             }
         }
     }
-    int * order = (int *) (wdata + GGML_PAD(ne11*row_size, 64));   // [n_ids]: id positions, ready experts first
+    // the pairs grouped by expert (same expert on several rows reads its weight rows once, all rows of the group
+    // in the inner loop): ready experts first; a pair whose expert is an all-zero slice is its own group
+    // (g_ex == -2). Each group's rows keep their own vec_dot / x4 call, so every output is the same bits.
+    char * meta = wdata + GGML_PAD((size_t) n_tok*row_size, 64);
+    int * g_ex   = (int *) meta;                 // [n_pairs]: expert id, -2 for a zero slice pair
+    int * g_cnt  = g_ex + n_pairs;               // [n_pairs]
+    int * g_start= g_cnt + n_pairs;              // [n_pairs]
+    int * g_cur  = g_start + n_pairs;            // [n_pairs]
+    int * g_pair = g_cur + n_pairs;              // [n_pairs]: pair indices of every group, contiguous
+    int * pair_grp = g_pair + n_pairs;           // [n_pairs]: pair -> group
+    int * g_n    = pair_grp + n_pairs;           // [1]: number of groups (written by thread 0 before the barrier)
 
     int s0 = 0;
     const struct ggml_moe_pool_slots * e = ggml_moe_pool_find(src0->data, &s0);
     const bool wait   = e && e->ready;
     const int  zero_a = e && e->first_zero >= 0 ? MAX(0, e->first_zero - s0) : n_as;
 
-    const int32_t * id = (const int32_t *) ids->data;
+#define MMID_ID_AT(t, k) (*(const int32_t *) ((const char *) ids->data + (size_t) (t)*ids->nb[1] + (size_t) (k)*ids->nb[0]))
     // ik: chunks_per_expert = nth; --moe-stream-cpu-pieces P: P times as many, on 16-row boundaries (P = 1: as before)
     const int     npc = nth*MAX(1, params->threadpool->moe_pieces);
     const int64_t dr  = GGML_PAD((nr0 + npc - 1) / npc, 16);
     const int     cpi = (int) ((nr0 + dr - 1) / dr);
 
     if (ith == 0) {
-        bool rdy[64];
-        for (int k = 0; k < n_ids; k++) {
-            const int a = id[k];
+        bool rdy[GGML_CPU_MMID_DISPATCH_MAX_PAIRS];
+        for (int p = 0; p < n_pairs; p++) {
+            const int t = p / n_ids, k = p - t*n_ids;
+            const int a = MMID_ID_AT(t, k);
             GGML_ASSERT(a >= 0 && a < n_as);
-            rdy[k] = a >= zero_a || !wait || s0 + a >= e->n_as ||
+            rdy[p] = a >= zero_a || !wait || s0 + a >= e->n_as ||
                 atomic_load_explicit((const _Atomic uint32_t *) &e->ready[s0 + a], memory_order_acquire);   // read once
         }
-        int n = 0;
+        int ng = 0;
         for (int pass = 0; pass < 2; pass++) {
-            for (int k = 0; k < n_ids; k++) {
-                if (rdy[k] == (pass == 0)) {
-                    order[n++] = k;
+            for (int p = 0; p < n_pairs; p++) {
+                const int t = p / n_ids, k = p - t*n_ids;
+                const int a = MMID_ID_AT(t, k);
+                if (a >= zero_a) {
+                    if (pass != 0) {
+                        continue;
+                    }
+                    const int g = ng++;
+                    g_ex[g] = -2; g_cnt[g] = 1; pair_grp[p] = g;
+                    continue;
                 }
+                if (rdy[p] != (pass == 0)) {
+                    continue;
+                }
+                int g = -1;
+                for (int gg = 0; gg < ng; gg++) {
+                    if (g_ex[gg] == a) {
+                        g = gg;
+                        break;
+                    }
+                }
+                if (g < 0) {
+                    g = ng++;
+                    g_ex[g] = a; g_cnt[g] = 0;
+                }
+                g_cnt[g]++;
+                pair_grp[p] = g;
             }
         }
-        GGML_ASSERT(n == n_ids);
+        int off = 0;
+        for (int g = 0; g < ng; g++) {
+            g_start[g] = off;
+            g_cur[g]   = off;
+            off += g_cnt[g];
+        }
+        GGML_ASSERT(off == n_pairs);
+        for (int p = 0; p < n_pairs; p++) {
+            const int g = pair_grp[p];
+            g_pair[g_cur[g]++] = p;
+        }
+        *g_n = ng;
         ggml_threadpool_chunk_set(params->threadpool, nth);
         atomic_fetch_add_explicit(&g_ggml_cpu_moe_dispatch_count, 1, memory_order_relaxed);
-        if (g_m11_cur.fused_seen && ggml_m11_flag() && strncmp(dst->name, "ffn_moe_down", 12) == 0) {   // the down op of the layer just started
+        if (n_tok == 1 && g_m11_cur.fused_seen && ggml_m11_flag() && strncmp(dst->name, "ffn_moe_down", 12) == 0) {   // the down op of the layer just started
             g_m11_cur.fused_seen = 0;
             g_m11_cur.d_t0 = ggml_time_us();
             g_m11_cur.pending  = 1;
@@ -4330,16 +4385,20 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
     const ggml_vec_dot_x4_t x4fn = x4 ? ggml_cpu_vec_dot_x4(type) : NULL;   // MXFP4, IQ4_XS, Q3_K, Q4_0 and Q2_0
 #endif
     int64_t waited = 0, waited_cb = 0;   // (the copy-back waits apart)
-    const int n_chunks = n_ids * cpi;
+    const int n_grp = *g_n;
+    const int n_chunks = n_grp * cpi;
 
     for (int c = ith; c < n_chunks; c = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-        const int k  = order[c / cpi];
-        const int a  = id[k];
+        const int g  = c / cpi;
+        const int a  = g_ex[g];
         const int64_t r0 = (int64_t) (c % cpi) * dr;
         const int64_t r1 = MIN(r0 + dr, nr0);
-        float * y = (float *) ((char *) dst->data + (size_t) k*dst->nb[1]);
-        if (a >= zero_a) {
-            memset(y + r0, 0, (size_t) (r1 - r0)*sizeof(float));   // an all-zero slice
+        if (a < 0) {   // an all-zero slice
+            const int pair = g_pair[g_start[g]];
+            const int t  = pair / n_ids;
+            const int k  = pair - t*n_ids;
+            float * y = (float *) ((char *) dst->data + (size_t) k*dst->nb[1] + (size_t) t*dst->nb[2]);
+            memset(y + r0, 0, (size_t) (r1 - r0)*sizeof(float));
             continue;
         }
         if (wait && s0 + a < e->n_as) {
@@ -4349,20 +4408,48 @@ static void ggml_compute_forward_mul_mat_id_one_token(const struct ggml_compute_
             }
         }
         const char * p = (const char *) src0->data + (size_t) a*nb02;
-        const char * q = wdata + (k % ne11)*row_size;
+        const int gs = g_start[g], gc = g_cnt[g];
+        GGML_ASSERT(gc <= 8 && gc <= GGML_CPU_MMID_DISPATCH_MAX_PAIRS);
+        float *       ys[8];
+        const char *  qs[8];
+        for (int i = 0; i < gc; i++) {
+            const int pair = g_pair[gs + i];
+            const int t = pair / n_ids, k = pair - t*n_ids;
+            ys[i] = (float *) ((char *) dst->data + (size_t) k*dst->nb[1] + (size_t) t*dst->nb[2]);
+            qs[i] = wdata + (size_t) t*row_size;
+        }
         int64_t r = r0;
 #ifdef GGML_CPU_HAVE_MXFP4_X4
         if (x4fn) {
             for (; r + 3 < r1; r += 4) {
-                x4fn((int) ne00, y + r, p + r*nb01, nb01, q, x4, x4_pf);
+                for (int i = 0; i < gc; i++) {
+                    x4fn((int) ne00, ys[i] + r, p + r*nb01, nb01, qs[i], x4, x4_pf);
+                }
             }
         }
 #else
         GGML_UNUSED(x4);
         GGML_UNUSED(x4_pf);
 #endif
+#ifdef GGML_CPU_HAVE_MXFP4_X4
+        if (type == GGML_TYPE_IQ3_XXS && gc > 1) {
+            // the weight row's grid decode once for the group's rows (same bits, see ggml_vec_dot_iq3_xxs_q8_K_rows)
+            for (; r < r1; r++) {
+                float * ss[8];
+                const void * vys[8];
+                for (int i = 0; i < gc; i++) {
+                    ss[i]  = ys[i] + r;
+                    vys[i] = qs[i];
+                }
+                ggml_vec_dot_iq3_xxs_q8_K_rows((int) ne00, ss, p + r*nb01, vys, gc);
+            }
+        }
+#endif
         for (; r < r1; r++) {
-            vec_dot((int) ne00, y + r, 0, p + r*nb01, 0, q, 0, 1);
+            const char * wrow = p + r*nb01;
+            for (int i = 0; i < gc; i++) {
+                vec_dot((int) ne00, ys[i] + r, 0, wrow, 0, qs[i], 0, 1);
+            }
         }
     }
 

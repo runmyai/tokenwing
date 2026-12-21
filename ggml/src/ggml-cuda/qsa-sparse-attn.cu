@@ -212,6 +212,55 @@ static __global__ void __launch_bounds__(QSA_BUILD_THREADS) qsa_build_sorted_cel
 // kv_stream.cu, MIT.)
 #define QSA_KVC_RT 1024
 
+// the card's waits on the host's reader (the KV on the SSD): a clock in ns for the timeout and the wait counter, a short sleep
+// between looks, a load that never comes from a cached line (the host writes that memory). AMD and NVIDIA cards before Volta
+// get their own versions
+static __device__ __forceinline__ uint64_t qsa_now_ns() {
+#if defined(GGML_USE_HIP)
+    return (uint64_t) wall_clock64() * 10;   // shortcut: the 100 MHz constant clock of current AMD GPUs; only a timeout and a log counter use it
+#elif defined(GGML_USE_MUSA)
+    return (uint64_t) clock64();             // shortcut: cycles, not ns (MUSA has no %globaltimer); only a timeout and a log counter use it
+#else
+    uint64_t t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+static __device__ __forceinline__ void qsa_short_sleep() {
+#if defined(GGML_USE_HIP)
+    __builtin_amdgcn_s_sleep(2);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __nanosleep(128);
+#endif
+}
+
+template <typename T> static __device__ __forceinline__ T qsa_load_cv(const T * p) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return *(const volatile T *) p;
+#else
+    return __ldcv(p);
+#endif
+}
+
+// a load from the device's shared cache, past this multiprocessor's own (other blocks of the call write those words)
+template <typename T> static __device__ __forceinline__ T qsa_load_cg(const T * p) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return *(const volatile T *) p;
+#else
+    return __ldcg(p);
+#endif
+}
+
+static __device__ __forceinline__ uint4 qsa_load_cv(const uint4 * p) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    const volatile unsigned int * q = (const volatile unsigned int *) p;
+    return make_uint4(q[0], q[1], q[2], q[3]);
+#else
+    return __ldcv(p);
+#endif
+}
+
 struct qsa_kvc_state {
     int32_t * ctl;   // 0 epoch, 1 hand, 2 placed, 3 overflow, 4-5 misses, 6-7 lookups, 8-9 calls (u64), 10 misses now,
                      // 11 picks found nowhere (a bug), 12 arrived, 13 free RAM slots, 14 checked rows that differ, 15 card scan hand
@@ -272,7 +321,7 @@ static __device__ int qsa_kvc_scan(int v, int * warp_sums, int & total) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     int x = v;
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        const int y = __shfl_up_sync(0xffffffffu, x, o, 32);
         if (lane >= o) {
             x += y;
         }
@@ -284,7 +333,7 @@ static __device__ int qsa_kvc_scan(int v, int * warp_sums, int & total) {
     if (w == 0) {
         int t = warp_sums[lane];
         for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, t, o);
+            const int y = __shfl_up_sync(0xffffffffu, t, o, 32);
             if (lane >= o) {
                 t += y;
             }
@@ -366,14 +415,14 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
     __threadfence();
     const int n = m.n_slots, width = min(n, QSA_KVC_RT);
-    const int raw_need = __ldcg(&m.ctl[10]);
+    const int raw_need = qsa_load_cg(&m.ctl[10]);
     const int need = min(raw_need, m.n_miss);
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += width) {
         const int  j    = (int) (((int64_t) hand + threadIdx.x) % n);
         const bool in   = (int) threadIdx.x < width;
-        const bool mine = in && __ldcg(&m.slot_stamp[j]) == epoch;
-        const bool cand = in && !mine && (m.slot_block[j] < 0 || __ldcg(&m.slot_ref[j]) == 0);
+        const bool mine = in && qsa_load_cg(&m.slot_stamp[j]) == epoch;
+        const bool cand = in && !mine && (m.slot_block[j] < 0 || qsa_load_cg(&m.slot_ref[j]) == 0);
         int total = 0;
         const int rank = qsa_kvc_scan(cand ? 1 : 0, warp_sums, total);
         const int want = need - got;
@@ -403,10 +452,10 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
     __syncthreads();
     for (int k = threadIdx.x; k < need && m.mail; k += QSA_KVC_RT) {
-        const int32_t b = __ldcg(&m.miss_block[k]);
+        const int32_t b = qsa_load_cg(&m.miss_block[k]);
         {   // a block on the SSD only takes a RAM slot for its way in; the reader fills it (the wait follows)
             int32_t rb = -1, rr = -1;
-            if (__ldcg(&m.ram_page[b]) == -3) {
+            if (qsa_load_cg(&m.ram_page[b]) == -3) {
                 const int top = atomicSub(&m.ctl[13], 1) - 1;
                 if (top >= 0) {
                     rr = m.ram_free[top];
@@ -427,7 +476,7 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_resolve_kernel(
     }
     __syncthreads();   // (every RAM slot taken before any is given back below)
     for (int k = threadIdx.x; k < need; k += QSA_KVC_RT) {
-        const int32_t b = __ldcg(&m.miss_block[k]);
+        const int32_t b = qsa_load_cg(&m.miss_block[k]);
         if (k >= placed) {
             m.page[b] = -1;   // (never with enough card slots for the call's picks: read from RAM where it is)
             m.miss_ram[k] = m.ram_page[b];   // (the KV on the SSD: the wait covers its RAM slot too)
@@ -498,8 +547,7 @@ static __global__ void qsa_kvc_wait_kernel(qsa_kvc_state m) {
         s_waited = 0;
     }
     __syncthreads();
-    unsigned long long t0;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    const unsigned long long t0 = qsa_now_ns();
     for (int k = threadIdx.x; k < need; k += blockDim.x) {
         const int32_t r = m.miss_ram[k];
         if (r < 0) {
@@ -509,9 +557,8 @@ static __global__ void qsa_kvc_wait_kernel(qsa_kvc_state m) {
             atomicAdd(&s_waited, 1);
         }
         while (arr[r] == 0) {
-            __nanosleep(128);
-            unsigned long long t;
-            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            qsa_short_sleep();
+            const unsigned long long t = qsa_now_ns();
             if (t - t0 > 10000000000ull) {   // 10 s
                 vm[3] = 1;
                 __trap();
@@ -520,8 +567,7 @@ static __global__ void qsa_kvc_wait_kernel(qsa_kvc_state m) {
     }
     __syncthreads();
     if (threadIdx.x == 0 && s_waited > 0) {
-        unsigned long long t;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        const unsigned long long t = qsa_now_ns();
         vm[12] = vm[12] + s_waited;
         vm[13] = vm[13] + (int32_t) ((t - t0) / 1000);
     }
@@ -576,11 +622,11 @@ static __device__ __forceinline__ void qsa_kvc_copy_rows(char * dst, const char 
 static __device__ __forceinline__ void qsa_kvc_copy_rows_cv(char * dst, const char * src, int64_t len) {
     if (len % 16 == 0 && ((uintptr_t) dst | (uintptr_t) src) % 16 == 0) {
         for (int64_t i = threadIdx.x; i < len / 16; i += blockDim.x) {
-            ((uint4 *) dst)[i] = __ldcv((const uint4 *) src + i);
+            ((uint4 *) dst)[i] = qsa_load_cv((const uint4 *) src + i);
         }
     } else {
         for (int64_t i = threadIdx.x; i < len; i += blockDim.x) {
-            dst[i] = __ldcv(src + i);
+            dst[i] = qsa_load_cv(src + i);
         }
     }
 }
@@ -1049,14 +1095,12 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_image_fill_kernel(q
             __threadfence_system();
             vm[0] = vm[0] + 1;
         }
-        unsigned long long t0;
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        const unsigned long long t0 = qsa_now_ns();
         for (int j = threadIdx.x; j < n; j += blockDim.x) {
             const int32_t r = ent[2*j + 1];
             while (r >= 0 && arr[r] == 0) {
-                __nanosleep(128);
-                unsigned long long t;
-                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+                qsa_short_sleep();
+                const unsigned long long t = qsa_now_ns();
                 if (t - t0 > 10000000000ull) {   // 10 s
                     vm[3] = 1;
                     __trap();
@@ -1075,7 +1119,7 @@ static __global__ void __launch_bounds__(QSA_KVC_RT) qsa_kvc_image_fill_kernel(q
                 const int32_t b = ent[2*j], r = ent[2*j + 1];
                 if (b >= 0 && r >= 0) {
                     const int64_t o = x % per;
-                    dst[(int64_t) b * per + o] = __ldcv(src + (int64_t) r * per + o);
+                    dst[(int64_t) b * per + o] = qsa_load_cv(src + (int64_t) r * per + o);
                 }
             }
         }

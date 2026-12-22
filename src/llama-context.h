@@ -151,6 +151,7 @@ struct llama_context {
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
+    int decode_depth = 0;   // > 0 while a decode call runs (llama_context::synchronize)
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -174,6 +175,10 @@ struct llama_context {
     bool   set_call_cuts(llama_seq_id seq_id, const llama_pos * cuts, const bool * keep, int32_t n);
     size_t get_call_checkpoint(llama_pos pos, uint8_t * dst, size_t size);
     size_t state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags);
+
+    // the same bytes through a callback, piece_size bytes at most per call (llama_state_seq_get_data_cb / _set_data_cb)
+    size_t state_seq_get_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_write_fn fn, void * ud, size_t piece_size);
+    size_t state_seq_set_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_read_fn  fn, void * ud, size_t piece_size);
 
     bool state_load_file(
             const char * filepath,
@@ -448,8 +453,10 @@ private:
     // backend they are recorded on
     bool                              lm_complete = false;
     std::vector<ggml_backend_event_t> lm_evs;
+    std::vector<ggml_backend_event_t> kvs_evs;   // per layer group and GPU backend: the KV store's 'group done' marks
     ggml_backend_t                    lm_ev_be = nullptr;
-    void lm_signal_done(int il_from, int il_to);   // lm_layer_done for the streamed layers of [il_from, il_to)
+    void lm_signal_done(int il_from, int il_to);
+    void kvs_hand_over(int il_from, int il_to);   // the KV store takes those layers of the blocks committed so far (with events)   // lm_layer_done for the streamed layers of [il_from, il_to)
 
     // This context's backend of the VRAM pool's GPU (--moe-stream-vram-device, else the first GPU); null = no such backend
     ggml_backend_t ms_pool_backend() const;

@@ -589,9 +589,20 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
+    // A reply cut while it was written (a cancel) had already picked its next word, not yet in the memory: a request
+    // equal to these tokens, or to them without some of the reply's last words (they did not reach the client), goes
+    // on with those words and this one instead of stepping back (which a model with a running summary cannot do
+    // without re-reading everything). Valid while the tokens are next_at long; the reply starts at next_from.
+    llama_token next      = LLAMA_TOKEN_NULL;
+    int         next_at   = -1;
+    int         next_from = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
+        next      = LLAMA_TOKEN_NULL;
+        next_at   = -1;
+        next_from = -1;
     }
 
     int n_tokens() const {
@@ -602,6 +613,9 @@ struct server_prompt {
         return server_prompt {
             tokens.clone(),
             checkpoints,
+            next,
+            next_at,
+            next_from,
         };
     }
 };
@@ -730,6 +744,7 @@ struct server_cache_disk {
         uint64_t    chat_check = 0; // a second, independent hash of the chat id (cd_mix), checked at the lookup and restore
         uint64_t    lora_hash = 0;  // the slot's LoRA set (adapter + scale) when it was saved
         uint64_t    file_size = 0;
+        uint64_t    kv_bytes  = 0;  // its folder of the engine's KV pieces (<name>.kvs): each piece's size / its link count
         int64_t     t_write   = 0;  // the header's write time (us since the epoch); the file's mtime when the header is unreadable
         bool        usable    = false;
         std::string why;            // why it is not usable
@@ -839,6 +854,7 @@ struct server_cache_disk {
 
 private:
     uint64_t total_bytes(const std::string & except) const;
+    uint64_t kv_pool_bytes() const;   // the engine's own KV pieces (DIR/kv), each piece's size / its link count
     size_t   remove_snaps_of(uint64_t chat_hash, int64_t newer_than, const char * reason, uint64_t * bytes = nullptr);
     bool     remove_entry(size_t i, const char * reason);   // false = the file is still there (the entry stays); a file without
                                                              // this tier's magic is never deleted, only dropped from the index

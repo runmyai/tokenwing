@@ -109,6 +109,46 @@ def main():
             assert out.stat().st_size == off + size
 
         @case
+        def adds_new_keys():
+            out2 = WORK / "added.tw.gguf"
+            r = run(src, "-o", out2, "--jobs", 1,
+                    "--set-key", "general.sampling.min_p=f32:0.0",
+                    "--set-key", "test.count=u32:7",
+                    "--set-key", "test.offset=i32:-3",
+                    "--set-key", "test.flag=bool:true",
+                    "--set-key", "test.name=str:hello")
+            assert r.returncode == 0, r.stderr + r.stdout
+            assert "added keys present with the requested types and values" in r.stdout, r.stdout
+            rd = gguf.GGUFReader(str(out2))
+            assert list(rd.fields["general.sampling.min_p"].types) == [gguf.GGUFValueType.FLOAT32]
+            assert float(rd.fields["general.sampling.min_p"].contents()) == 0.0
+            assert list(rd.fields["test.count"].types) == [gguf.GGUFValueType.UINT32]
+            assert int(rd.fields["test.count"].contents()) == 7
+            assert list(rd.fields["test.offset"].types) == [gguf.GGUFValueType.INT32]
+            assert int(rd.fields["test.offset"].contents()) == -3
+            assert list(rd.fields["test.flag"].types) == [gguf.GGUFValueType.BOOL]
+            assert bool(rd.fields["test.flag"].contents()) is True
+            assert list(rd.fields["test.name"].types) == [gguf.GGUFValueType.STRING]
+            assert rd.fields["test.name"].contents() == "hello"
+            assert rd.fields["general.name"].contents() == "tiny test"
+
+        @case
+        def refuses_an_existing_set_key():
+            out_bad = WORK / "existing.tw.gguf"
+            r = run(src, "-o", out_bad, "--set-key", "general.name=str:other")
+            assert r.returncode == 1 and "already has this key" in r.stderr, r.stderr
+            assert not out_bad.exists() and not Path(str(out_bad) + ".tmp").exists()
+
+        @case
+        def refuses_a_bad_set_key():
+            for spec in ("test.x=f64:1.0", "test.x=f32:abc", "test.x=u32:-1", "test.x=i32:9999999999",
+                         "test.x=bool:yes", "tokenwing.format=str:x", "general.alignment=u32:32"):
+                out_bad = WORK / "badkey.tw.gguf"
+                r = run(src, "-o", out_bad, "--set-key", spec)
+                assert r.returncode == 1 and "--set-key" in r.stderr, (spec, r.stderr)
+                assert not out_bad.exists() and not Path(str(out_bad) + ".tmp").exists(), spec
+
+        @case
         def refuses_a_split_name():
             split = WORK / "x-00001-of-00002.gguf"
             shutil.copy(src, split)
@@ -234,6 +274,13 @@ def main():
                 assert list(rd.fields["tokenwing.quant_plugin.types"].contents()) == ["ext0", "", "", "", "", ""]
                 exps = [t for t in rd.tensors if t.name.endswith("_exps.weight")]
                 assert len(exps) == 9 and all(t.tensor_type == gguf.GGMLQuantizationType.EXT0 for t in exps)
+                merged_out2 = WORK / "qp_sp" / "merged2.tw.gguf"
+                r = run(p1, "-o", merged_out2, "--quant-plugin", so_path, "--jobs", 1,
+                        "--set-key", "test.plugin_added=i32:-9")
+                assert r.returncode == 0, r.stderr + r.stdout
+                rd2 = gguf.GGUFReader(str(merged_out2))
+                assert list(rd2.fields["test.plugin_added"].types) == [gguf.GGUFValueType.INT32]
+                assert int(rd2.fields["test.plugin_added"].contents()) == -9
             finally:
                 gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType.EXT0] = (1, 0)
 

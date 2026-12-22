@@ -1554,20 +1554,57 @@ struct llama_moe_stream_srv_terms {
     int64_t snap    = 0;   // one context snapshot: the memory parts that cannot be rolled back (running states, SWA window)
     int64_t kv_tok  = 0;   // the attention layers' cache bytes per token of a saved state
     int64_t ckpts   = 0;   // --ctx-checkpoints x slots x snap
-    int64_t restore = 0;   // with --cache-disk: the largest state file in RAM (a full context, its snapshots), one at a time
+    int64_t restore = 0;   // with --cache-disk: a state file's snapshots and one piece of its main state, one file at a time
     int64_t need    = 0;   // the peak of both - the restoring slot's own snapshots are freed before the file is
                            // read, so that slot holds max(its snapshots, the restore buffer), the other slots their snapshots
     int64_t stage   = 0;   // the in-call checkpoints' staging (--ctx-checkpoints + 1 snapshots), kept
 };
 
-// The bytes per token, on one attention layer, of a sparse-attention indexer's own cache (llama_memory_hybrid_idx, which
-// create_memory builds for qwen4exp: one key row of indexer_head_size x the k-pool row's slots per token, in the K cache type, no
-// V); 0 for a model without one. The KV cache sizes below add it on the layers that have it (the attention layers)
+// The bytes per token, on one attention layer, of a sparse-attention indexer's store (llama_memory_hybrid_idx, which
+// create_memory builds for qwen4exp): one pooled key of indexer_head_size per kpool tokens, in the K cache type, rounded up;
+// 0 for a model without one. The KV cache sizes below add it on the layers that have it (the attention layers). The store's
+// fixed rows per sequence (the raw-key ring and the padding, llama_moe_stream_idx_fixed) come on top
 static int64_t llama_moe_stream_idx_row(const llama_hparams & hp, llm_arch arch, ggml_type tk) {
-    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_head_size == 0) {
+    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_head_size == 0 || hp.indexer_kpool == 0) {
         return 0;
     }
-    return (int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size*(hp.indexer_kpool > 0 ? hp.indexer_kpool_row : 1));
+    return ((int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size) + hp.indexer_kpool - 1)/hp.indexer_kpool;
+}
+
+// The store's rows beside the pooled keys, per attention layer: per sequence the raw-key ring (n_ubatch + kpool + n_rs_seq rows)
+// and 64 rows of padding, plus the spare rows a ubatch's padded entries write and the zero row (llama_memory_hybrid_idx)
+static int64_t llama_moe_stream_idx_fixed(const llama_hparams & hp, llm_arch arch, ggml_type tk, uint32_t n_ubatch, uint32_t n_seq, uint32_t n_rs_seq) {
+    if (llama_moe_stream_idx_row(hp, arch, tk) == 0) {
+        return 0;
+    }
+    const int64_t kpool = hp.indexer_kpool;
+    const int64_t ring  = GGML_PAD((int64_t) n_ubatch + kpool + n_rs_seq, kpool);
+    const int64_t rows  = (int64_t) n_seq*(ring + 64) + n_ubatch/kpool + n_seq + 1;
+    return rows*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
+}
+
+// The card cache's RAM (llama_memory_hybrid_idx::get_kvc, qwen4exp with its cache on a GPU, one sequence): the sparse-attention
+// layers' K and V blocks the card does not hold, page-locked
+static int64_t llama_moe_stream_kvc_ram_bytes(const llama_hparams & hp, llm_arch arch, uint32_t n_ctx, uint32_t n_seq, bool unified,
+        ggml_type tk, ggml_type tv) {
+    if (arch != LLM_ARCH_QWEN4EXP || hp.indexer_kpool == 0) {
+        return 0;
+    }
+    if (std::max(1u, n_seq) != 1) {
+        return 0;   // (it runs with one sequence)
+    }
+    GGML_UNUSED(unified);
+    // the blocks the card does not hold, in RAM slots (llama_kvc_prepare)
+    const uint32_t n_blk = (n_ctx + hp.indexer_kpool - 1)/hp.indexer_kpool;
+    const int64_t  rows  = std::max<int64_t>(1, (int64_t) (n_blk - llama_kvc_card_slots(n_blk))*hp.indexer_kpool);
+    int64_t bytes = 0;
+    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+        if (hp.has_kv(il) && !hp.is_recr(il) && hp.dsv4_compress_ratios[il] > 0) {
+            bytes += GGML_PAD(rows*(int64_t) ggml_row_size(tk, hp.n_embd_k_gqa(il)), 256) +
+                     GGML_PAD(rows*(int64_t) ggml_row_size(tv, hp.n_embd_v_gqa(il)), 256);
+        }
+    }
+    return bytes;
 }
 
 static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hparams & hp, llm_arch arch, const llama_moe_stream_srv & srv) {
@@ -1587,7 +1624,13 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
             continue;
         }
         const int64_t kv_row = (int64_t) ggml_row_size(tk, hp.n_embd_k_gqa(il)) + (int64_t) ggml_row_size(tv, hp.n_embd_v_gqa(il)) +
-                llama_moe_stream_idx_row(hp, arch, tk);   // (the indexer's rows are saved with the state too)
+                llama_moe_stream_idx_row(hp, arch, tk);   // (the indexer's pooled rows are saved with the state too)
+        if (llama_moe_stream_idx_row(hp, arch, tk) > 0) {
+            // every state, a snapshot's too, carries the sequence's raw-key ring (llama_memory_hybrid_idx::state_write)
+            const int64_t kpool = hp.indexer_kpool;
+            const uint32_t n_ub = srv.n_ubatch > 0 ? srv.n_ubatch : 512u;
+            t.snap += GGML_PAD((int64_t) n_ub + kpool, kpool)*(int64_t) ggml_row_size(tk, (int64_t) hp.indexer_head_size);
+        }
         if (hp.is_swa(il) && !srv.swa_full) {
             // the window cannot be rolled back. A sequence's state writes only the cells inside the window
             // (llama_kv_cache::state_write skips the SWA-masked ones), n_swa per layer - not n_swa + n_ubatch, the cache's size;
@@ -1599,7 +1642,9 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
     }
     // a model whose memory can all be rolled back makes no snapshots
     t.ckpts   = t.snap > 0 ? (int64_t) std::max(0, srv.n_ctx_checkpoints) * n_seq * t.snap : 0;
-    t.restore = srv.state_files ? t.snap * (1 + std::max(0, srv.n_ctx_checkpoints)) + t.kv_tok * n_ctx_seq : 0;
+    // the server streams a state file's main state through 32 MiB pieces (CD_STATE_PIECE in tools/server/server-task.cpp,
+    // llama_state_seq_get_data_cb / _set_data_cb), so only its snapshots and one piece are in RAM, not a whole context
+    t.restore = srv.state_files ? t.snap * (1 + std::max(0, srv.n_ctx_checkpoints)) + 32ll*1024*1024 : 0;
     const int64_t per_slot = n_seq > 0 ? t.ckpts / n_seq : 0;
     t.need    = t.ckpts - per_slot + std::max(per_slot, t.restore);
     // in-call checkpoints copy recurrent rows (llama_context::call_checkpoints_ok needs the hybrid memory's recurrent part),
@@ -1607,6 +1652,16 @@ static llama_moe_stream_srv_terms llama_moe_stream_srv_compute(const llama_hpara
     t.stage   = srv.call_checkpoints && any_recr && t.snap > 0 ? (int64_t) (std::max(0, srv.n_ctx_checkpoints) + 1) * t.snap : 0;
     t.need   += t.stage;
     return t;
+}
+
+// The hybrid architectures whose main-context memory llama_model::create_memory builds with il < n_layer() filters
+// (attention and recurrent, and the indexer for qwen4exp): their MTP/nextn block gets no cache in the main context -
+// its cache belongs to the draft context, built only when MTP is loaded - so the streaming memory plan must not count
+// it either. Mirrors create_memory's hybrid filter list; keep the two in step. Other hybrid architectures (Nemotron-H)
+// have il-free filters that may really hold an MTP layer, so they are not here.
+static bool llama_moe_stream_hybrid_trunk_only(llm_arch arch) {
+    return arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ||
+           arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 || arch == LLM_ARCH_BAILINGMOE3;
 }
 
 // One layer's KV cache rows or recurrent state for the context the model is loaded for (llama_model_params' moe_stream_ctx*), at
@@ -1622,6 +1677,10 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const uint32_t n_ctx_seq = unified ? n_ctx : GGML_PAD(n_ctx/n_seq, 256);
     const uint32_t n_stream  = unified ? 1 : n_seq;
     const bool     hybrid    = llm_arch_is_hybrid(arch);
+    if (!p.load_mtp && hybrid && llama_moe_stream_hybrid_trunk_only(arch) &&
+        hp.n_layer_nextn > 0 && hp.n_layer() > 0 && hp.router_layer < 0 && il >= hp.n_layer()) {
+        return 0;   // the MTP block has no cache in the main context (llama_model::create_memory's filters above)
+    }
     if (llm_arch_is_recurrent(arch) || (hybrid && hp.is_recr(il))) {
         // the recurrent memory keeps its states in F32, max(1, n_seq) x (1 + the rollback rows) rows per layer
         const uint32_t rs_seq = llm_arch_supports_rs_rollback(arch) ? p.moe_stream_ctx_rs_seq : 0;
@@ -1641,8 +1700,25 @@ static int64_t llama_moe_stream_layer_ctx_bytes(const llama_hparams & hp, llm_ar
     const uint32_t kv_size = swa ? GGML_PAD(std::min(n_ctx_seq, hp.n_swa*(unified ? n_seq : 1) + n_ubatch), 256) : n_ctx_seq;
     const int64_t  k = (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_k, hp.n_embd_k_gqa(il));
     const int64_t  v = hp.is_mla() ? 0 : (int64_t) ggml_row_size((ggml_type) p.moe_stream_ctx_type_v, hp.n_embd_v_gqa(il));   // (MLA: V is a view of K)
-    const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, (ggml_type) p.moe_stream_ctx_type_k);   // the indexer cache: as long as the KV cache
-    return (k + v + idx)*(int64_t) kv_size*(int64_t) n_stream;
+    // the indexer store: a region of pooled rows per sequence (kv_size / kpool each, unified or not) and its fixed rows
+    const ggml_type tk_idx = (ggml_type) p.moe_stream_ctx_type_k;
+    const int64_t  idx = swa ? 0 : llama_moe_stream_idx_row(hp, arch, tk_idx)*(int64_t) kv_size*(int64_t) n_seq +
+            llama_moe_stream_idx_fixed(hp, arch, tk_idx, n_ubatch, n_seq,
+                    llm_arch_supports_rs_rollback(arch) ? p.moe_stream_ctx_rs_seq : 0);
+    // the indexer's block table (kpool F32 cell numbers per pooled row, llama_memory_hybrid_idx::get_idx_tab): once, on the
+    // first layer with a cache
+    int64_t tab = 0;
+    if (idx > 0) {
+        uint32_t il0 = 0;
+        while (il0 < hp.n_layer() && !hp.has_kv(il0)) {
+            ++il0;
+        }
+        if (il == il0) {
+            const int64_t kpool = hp.indexer_kpool;
+            tab = ((int64_t) n_seq*(kv_size/kpool + 64) + n_ubatch/kpool + n_seq + 1)*kpool*(int64_t) sizeof(float);
+        }
+    }
+    return (k + v)*(int64_t) kv_size*(int64_t) n_stream + idx + tab;
 }
 
 // the bytes to add to the non-pool memory for it (0 when it fits in the reserve's headroom), and the start-up line
@@ -2635,6 +2711,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
 
         llama_moe_stream_p1 p1;
+        p1.model_files         = ml.file_paths;
         p1.io_wake_chunk       = params.moe_stream_io_wake == 1;
         p1.promote             = params.moe_stream_promote != 0;
         p1.guess_cap           = params.moe_stream_guess_cap;
@@ -2706,7 +2783,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.ple_late            = params.moe_stream_ple_late == 1;
         p1.hc_silu             = params.moe_stream_hc_silu == 1;
         p1.hc_q8               = params.moe_stream_hc_q8 == 1;
-        p1.rs_inplace          = params.moe_stream_rs_inplace == 1;
+        p1.rs_inplace          = params.moe_stream_rs_inplace == 1 ||
+                                 (params.moe_stream_rs_inplace == 0 && arch == LLM_ARCH_QWEN4EXP);
         p1.gpu_share_q8        = params.moe_stream_gpu_share_q8 == 1;
         p1.vram_experts        = params.moe_stream_vram_experts > 0 ? (uint32_t) params.moe_stream_vram_experts : 0;
         p1.vram_experts_file   = params.moe_stream_vram_experts_file ? params.moe_stream_vram_experts_file : "";
@@ -2862,6 +2940,67 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         p1.wl_devs              = std::move(wl_devs);
         p1.wl_dev_of            = std::move(wl_dev_of);
         p1.wl_ubatch            = params.moe_stream_ubatch > 0 ? params.moe_stream_ubatch : 512;
+        // The KV card cache's inputs (llama_kvc_prepare's conditions that the plan can see: qwen4exp, the K / V on one GPU, one sequence,
+        // flash attention not off):
+        // a block's bytes, the blocks, and the card's room for them - the engine splits the blocks between the card and RAM with the pools
+        if (arch == LLM_ARCH_QWEN4EXP && hparams.indexer_kpool > 0 && hparams.indexer_head_size > 0 && (params.moe_stream_ctx_flags & 4) &&
+                !(params.moe_stream_ctx_flags & 8) && std::max(1u, params.moe_stream_ctx_seq) == 1) {
+            const uint32_t kp    = hparams.indexer_kpool;
+            const uint32_t n_ctx = GGML_PAD(params.moe_stream_ctx > 0 ? params.moe_stream_ctx : hparams.n_ctx_train, 256);
+            const uint32_t n_ub  = params.moe_stream_ubatch > 0 ? (uint32_t) params.moe_stream_ubatch : 512u;
+            const uint32_t ring  = GGML_PAD(n_ub + kp + params.moe_stream_ctx_rs_seq, kp);
+            ggml_backend_dev_t kdev = nullptr;
+            bool one_dev = true;
+            int64_t row = 0, row_max = 0, n_lay = 0;   // a token's K + V bytes over the layers, the largest layer's
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                if (hparams.is_recr(il) || !hparams.has_kv(il) || hparams.dsv4_compress_ratios[il] == 0) {
+                    continue;
+                }
+                const int64_t r = (int64_t) ggml_row_size((ggml_type) params.moe_stream_ctx_type_k, hparams.n_embd_k_gqa(il)) +
+                                  (int64_t) ggml_row_size((ggml_type) params.moe_stream_ctx_type_v, hparams.n_embd_v_gqa(il));
+                row += r;
+                row_max = std::max(row_max, r);
+                n_lay++;
+                ggml_backend_dev_t d = il < pimpl->dev_layer.size() ? pimpl->dev_layer[il].dev : nullptr;
+                one_dev = one_dev && d != nullptr && (kdev == nullptr || d == kdev);
+                kdev = d;
+            }
+            if (n_lay > 0 && one_dev && kdev && ggml_backend_dev_type(kdev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                size_t f = 0, t = 0;
+                ggml_backend_dev_memory(kdev, &f, &t);
+                int64_t whole = 0;   // the experts of whole layers on that card (the weights' sum leaves every expert tensor out)
+                for (const auto & it : ml.weights_map) {
+                    int il = -1;
+                    sscanf(it.first.c_str(), "blk.%d.", &il);
+                    if (il >= 0 && il < (int) n_layer_all && whole_dev_flag[il] == kdev && llama_moe_stream_is_exps(it.first.c_str())) {
+                        whole += (int64_t) ggml_nbytes(it.second.tensor);
+                    }
+                }
+                const uint32_t n_blk = (n_ctx + kp - 1)/kp;
+                // the cache's own parts on the card: the ring, one layer image, the tables
+                const int64_t parts = (int64_t) ring*row + (int64_t) n_ctx*row_max + n_lay*(16 + 2*(int64_t) n_blk + 7*(int64_t) n_blk)*4;
+                const int64_t weights = gpu_weight_dev.count(kdev) ? gpu_weight_dev.at(kdev) : 0;
+                // a layer-by-layer prompt call's own tensors (llama_context's lm_hid / lm_x / lm_moe / lm_inj / lm_ids / lm_w, F32 / I32)
+                // for the tokens one call takes: they live in the VRAM pool's places for the call
+                int64_t call = 0;
+                if (params.moe_stream_layer_major == 1) {
+                    const int64_t hc  = std::max<int64_t>(1, hparams.dsv4_hc_mult);
+                    const int64_t tok = 4*((int64_t) hparams.n_embd*hc + hparams.n_embd + (hc > 1 ? hparams.n_embd + hc : 0) +
+                                           2*(int64_t) hparams.n_expert_used());
+                    const int64_t n_call = params.moe_stream_layer_major_batch > 0 ? std::min<int64_t>(n_ctx, params.moe_stream_layer_major_batch)
+                                                                                   : (int64_t) n_ctx;
+                    call = tok*n_call;
+                }
+                p1.kvc_block_bytes = (int64_t) kp*row;
+                p1.kvc_n_blk       = n_blk;
+                p1.kvc_card_room   = (int64_t) f - weights - whole - wl_compute - call - wl_prewarm - vram_keep(kdev) - parts;
+                fprintf(stderr, "%s: KV card cache: %.2f GiB of K / V at %u tokens; the card's room for it %.2f GiB (%.2f free - %.2f weights "
+                        "- %.2f whole MoE layers - %.2f + %.2f a long prompt call's compute buffers and tensors - %.2f driver and scratch - "
+                        "%.2f kept free - %.2f its ring, layer image and tables)\n", __func__, (double) n_blk*p1.kvc_block_bytes/1073741824.0,
+                        n_ctx, p1.kvc_card_room/1073741824.0, f/1073741824.0, weights/1073741824.0, whole/1073741824.0,
+                        wl_compute/1073741824.0, call/1073741824.0, wl_prewarm/1073741824.0, vram_keep(kdev)/1073741824.0, parts/1073741824.0);
+            }
+        }
         p1.wl_by_device         = wl_spec || !auto_devs.empty();
         pimpl->moe_stream = std::make_unique<llama_moe_stream>(
                 params.moe_stream,
@@ -3575,6 +3714,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         pimpl->moe_stream->verify_pools();
         pimpl->moe_stream->print_repack_state();
     }
+    if (per_layer_tok_embd_s) {
+        ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
+    }
+
+
 
     return true;
 }
@@ -4144,6 +4288,10 @@ bool llama_moe_stream_get_plan(
             mb->load_hparams(ml);
             plan_srv_bytes = llama_moe_stream_srv_extra(llama_moe_stream_srv_compute(mb->hparams, mb->arch, *srv), *srv, __func__);
             plan_srv_need  = llama_moe_stream_srv_compute(mb->hparams, mb->arch, *srv).need;
+            // the card cache's RAM (the plan cannot see whether the KV is on a GPU: counted)
+            plan_srv_bytes += llama_moe_stream_kvc_ram_bytes(mb->hparams, mb->arch,
+                    GGML_PAD(srv->n_ctx > 0 ? srv->n_ctx : mb->hparams.n_ctx_train, 256), srv->n_seq, srv->kv_unified,
+                    (ggml_type) srv->type_k, (ggml_type) srv->type_v);
         }
         const int64_t plan_np_bytes = nonpool ? llama_moe_stream_np_bytes(*nonpool, llama_moe_stream_sidecar_arg(sidecar_json, model_path).c_str(), plan_srv_need, plan_srv_bytes, __func__)
                                               : llama_moe_stream_other_reserve() + plan_srv_bytes;
@@ -4681,6 +4829,19 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
                         // sparse attention over a per-token indexer cache, in its own memory type
+                        // the sparse-attention layers' K / V in the card's cache: made first, and only then do those layers
+                        // leave the attention cache (a cache that could not be made leaves them as they were)
+                        std::unique_ptr<llama_kvc_parts> kvc_parts = filter_idx && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP ?
+                            llama_kvc_prepare(*this, params.type_k, params.type_v, cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
+                                    cparams.n_rs_seq, cparams.offload_kqv, cparams.flash_attn, params.no_alloc, params.device_sync,
+                                    params.kv_store_dir.empty() ? -1 : params.kv_card_share) : nullptr;
+                        if (kvc_parts && !kvc_parts->keep_full) {
+                            std::set<int32_t> qsa;
+                            for (const auto & [il, x] : kvc_parts->layers) {
+                                qsa.insert(il);
+                            }
+                            filter_attn = [fa = std::move(filter_attn), qsa](uint32_t il) { return (!fa || fa(il)) && qsa.count((int32_t) il) == 0; };
+                        }
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
@@ -4697,9 +4858,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* n_rs_seq          */ cparams.n_rs_seq,
                             /* offload           */ cparams.offload_kqv,
                             /* unified           */ cparams.kv_unified,
+                            /* n_ubatch          */ cparams.n_ubatch,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* kv_store_dir      */ params.kv_store_dir,
+                            /* kv_store_io_busy  */ params.io_busy,
+                            /* kvc_parts         */ std::move(kvc_parts));
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

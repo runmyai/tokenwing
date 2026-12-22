@@ -245,6 +245,26 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "model_file.gguf");
 
+    {
+        auto parse_shards = [&list_str_to_char](std::vector<std::string> args) {
+            common_params shard_params;
+            args.insert(args.begin(), {"binary_name", "-m", "model_file.gguf"});
+            assert(common_params_parse(args.size(), list_str_to_char(args).data(), shard_params, LLAMA_EXAMPLE_COMMON));
+            auto paths = shard_params.model.get_paths();
+            assert(paths.front() == "model_file.gguf");
+            return std::vector<std::string>(paths.begin() + 1, paths.end());
+        };
+        assert(parse_shards({"--shard", "a.gguf"}) == std::vector<std::string>({"a.gguf"}));
+        const std::vector<std::string> two = {"a.gguf", "b.gguf"};
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf"}) == two);
+        assert(parse_shards({"--shard", "a.gguf,b.gguf"}) == two);
+        const std::vector<std::string> three = {"a.gguf", "b.gguf", "c.gguf"};
+        assert(parse_shards({"--shard", "a.gguf,b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--shard", "a.gguf", "--shard", "b.gguf", "--shard", "c.gguf"}) == three);
+        assert(parse_shards({"--ple", "p.gguf"}) == parse_shards({"--shard", "p.gguf"}));
+        assert(parse_shards({"--shard", "model_file.gguf,a.gguf,b.gguf,a.gguf"}) == two);
+    }
+
     argv = {"binary_name", "-t", "1234"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.cpuparams.n_threads == 1234);
@@ -380,11 +400,40 @@ static void test(void) {
         assert(p.n_ubatch == 1024);
     }
 
+    // No -c under --moe-stream: the context defaults to 65536 (not the trained length, 0); without
+    // --moe-stream it stays 0, and an explicit -c 0 keeps meaning the trained length
+    {
+        common_params p;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_COMMON));
+        assert(p.n_ctx == 65536);
+        assert(p.n_batch == 2048);
+        assert(p.n_ubatch == 2048);
+
+        common_params p0;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model", "-c", "0"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p0, LLAMA_EXAMPLE_COMMON));
+        assert(p0.n_ctx == 0);
+
+        common_params pn;
+        argv = {"binary_name", "-m", "m.gguf"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pn, LLAMA_EXAMPLE_COMMON));
+        assert(pn.n_ctx == 0);
+
+        common_params pb;
+        argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model", "-c", "0", "-b", "4096", "-ub", "512"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), pb, LLAMA_EXAMPLE_COMMON));
+        assert(pb.n_ctx == 0);
+        assert(pb.n_batch == 4096);
+        assert(pb.n_ubatch == 512);
+    }
+
     // Server auto-defaults under --moe-stream model (and explicit overrides)
     {
         common_params p;
         argv = {"binary_name", "-m", "m.gguf", "--moe-stream", "model"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p, LLAMA_EXAMPLE_SERVER));
+        assert(p.n_ctx == 65536);
         assert(p.n_parallel == 1);
         assert(p.cache_ram_mib == 0);
         assert(p.cache_idle_slots == false);

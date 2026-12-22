@@ -400,7 +400,7 @@ extern "C" {
         // The context the model is loaded for, for the VRAM check of a whole-layer list / count (its KV cache, recurrent state and
         // attention mask are counted from it): the size (0 = the training context), sequences (0 = 1), the KV cache types (enum ggml_type),
         // the recurrent state's extra rows per sequence, and flags: 1 = one KV buffer for all sequences, 2 = a full-size SWA cache,
-        // 4 = the KV cache on the layers' devices (the default)
+        // 4 = the KV cache on the layers' devices (the default), 8 = flash attention off
         uint32_t     moe_stream_ctx;
         uint32_t     moe_stream_ctx_seq;
         int32_t      moe_stream_ctx_type_k;
@@ -475,7 +475,8 @@ extern "C" {
         int32_t      moe_stream_hc_q8;          // 1 = hyper-connection models: a mix's grouped norm (and, with moe_stream_hc_silu,
                                                 //      its SiLU) write the q8_1 copies the CUDA matvecs read (same output), 0 = off
         int32_t      moe_stream_rs_inplace;     // 1 = qwen4exp reply graphs of one sequence: the delta step reads its recurrent
-                                                //      state from the cache row instead of a gathered copy (same output), 0 = off
+                                                //      state from the cache row instead of a gathered copy (same output);
+                                                //      0 = auto (on for qwen4exp), -1 = off (an explicit 0 on the command line)
         int32_t      moe_stream_gpu_share_q8;   // 1 = CUDA matvecs that read the same input bytes in one graph
                                                 //      share one q8_1 copy of it (same output), 0 = off
         int32_t      moe_stream_vram_experts;   // the first N experts of the list file of every streamed layer are kept in
@@ -728,6 +729,14 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // a directory for the sparse-attention KV store (a copy of those layers' finished KV blocks in RAM and in a file
+        // per sequence); NULL = no store
+        const char * kv_store_dir;
+
+        // with kv_store_dir: the percent (10-99) of the sparse-attention layers' KV kept on the card, the rest read from the
+        // drive when needed (the card memory it frees goes to the model's experts); 0 or 100 = all of it in memory
+        int32_t      kv_card_share;
     };
 
     struct llama_model_tensor_override {
@@ -1238,6 +1247,10 @@ extern "C" {
 // Getting the state for a seq_id with this flag invalidates all prior states gotten for that seq_id with this flag.
 #define LLAMA_STATE_SEQ_FLAGS_ON_DEVICE 2
 
+// A context with a KV store (--kv-store-dir): the state names the store's files for the finished parts of the KV instead of
+// holding their rows (see llama_state_seq_kv_link); only for a caller that keeps those files with the state
+#define LLAMA_STATE_SEQ_FLAGS_KV_FILES 4
+
     typedef uint32_t llama_state_seq_flags;
 
     LLAMA_API size_t llama_state_seq_get_size_ext(
@@ -1258,6 +1271,38 @@ extern "C" {
                           size_t   size,
                     llama_seq_id   dest_seq_id,
            llama_state_seq_flags   flags);
+
+    // A context with a KV store (--kv-store-dir) keeps the finished parts of the sparse-attention KV in files there, named by
+    // their contents, and a sequence's saved state names those files instead of holding their rows. kv_link: right after
+    // saving seq_id's state, keep the files it names by hard links (copies where the file system has none) in dir, made if
+    // needed. kv_adopt: before restoring a state saved that way, bring dir's files back into the store's directory. A state
+    // whose files cannot be found is refused, as a missing one. false: no KV store, or a file could not be linked.
+    LLAMA_API bool llama_state_seq_kv_link (struct llama_context * ctx, llama_seq_id seq_id, const char * dir);
+    LLAMA_API bool llama_state_kv_adopt    (struct llama_context * ctx, const char * dir);
+
+    // The same bytes as llama_state_seq_get_data_ext / set_data_ext, passed through a callback in pieces of at most
+    // piece_size bytes (tensor data is copied off / onto the device one piece at a time), so no buffer holds the whole state.
+    // A callback returns false to stop: the call then returns 0 (a failed read leaves the sequence empty, as a failed
+    // llama_state_seq_set_data_ext does). The read side must hand back exactly the bytes the write side passed.
+    // LLAMA_STATE_SEQ_FLAGS_ON_DEVICE is not supported here (returns 0).
+    typedef bool (*llama_state_write_fn)(const void * data, size_t size, void * user_data);
+    typedef bool (*llama_state_read_fn)(void * dst, size_t size, void * user_data);
+
+    LLAMA_API size_t llama_state_seq_get_data_cb(
+            struct llama_context * ctx,
+                    llama_seq_id   seq_id,
+           llama_state_seq_flags   flags,
+            llama_state_write_fn   write_fn,
+                            void * user_data,
+                          size_t   piece_size);
+
+    LLAMA_API size_t llama_state_seq_set_data_cb(
+            struct llama_context * ctx,
+                    llama_seq_id   dest_seq_id,
+           llama_state_seq_flags   flags,
+             llama_state_read_fn   read_fn,
+                            void * user_data,
+                          size_t   piece_size);
 
     // Checkpoints taken inside one decode call (llama-server's context checkpoints without cutting the
     // prompt into several calls). Only with --moe-stream-layer-major 1, one sequence per call, no recurrent rollback snapshots.
@@ -1626,6 +1671,7 @@ extern "C" {
     /// @param text The char pointer must be large enough to hold the resulting text.
     /// @return Returns the number of chars/bytes on success, no more than text_len_max.
     /// @return Returns a negative number on failure - the number of chars/bytes that would have been returned.
+    /// @return Returns INT32_MIN on overflow (e.g., detokenization result size exceeds int32_t limit)
     /// @param remove_special Allow to remove BOS and EOS tokens if model is configured to do so.
     /// @param unparse_special If true, special tokens are rendered in the output.
     LLAMA_API int32_t llama_detokenize(

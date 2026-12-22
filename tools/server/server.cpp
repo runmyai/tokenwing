@@ -15,12 +15,16 @@
 
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <sys/resource.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -50,6 +54,22 @@ void llama_server_terminate() {
     }
 }
 
+
+// A crashed server must be gone at once: with a model loaded, a core dump writes many GiB to the disk first, for minutes, and the
+// process that started it sees no exit until then. TOKENWING_CORE_DUMP=1 keeps the system's setting (to debug a crash).
+static void server_no_core_dump() {
+#ifndef _WIN32
+    const char * keep = getenv("TOKENWING_CORE_DUMP");
+    if (keep && *keep && strcmp(keep, "0") != 0) {
+        return;
+    }
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_CORE, &lim) == 0) {
+        lim.rlim_cur = 1;   // (1 byte: Linux makes no dump at all; at 0 a collecting program like systemd-coredump still gets one)
+        setrlimit(RLIMIT_CORE, &lim);
+    }
+#endif
+}
 
 // wrapper function that handles exceptions and logs errors
 // this is to make sure handler_t never throws exceptions; instead, it returns an error response
@@ -100,6 +120,8 @@ int llama_server(int argc, char ** argv) {
     // Ignore SIGPIPE so the server does not crash if a child (MCP server, tools runtime) exits while we are writing to its stdin
     signal(SIGPIPE, SIG_IGN);
 #endif
+
+    server_no_core_dump();
 
     // own arguments required by this example
     common_params params;

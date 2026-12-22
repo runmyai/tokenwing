@@ -312,6 +312,18 @@ struct common_params_model {
     std::string hf_file     = ""; // HF file
     std::string docker_repo = ""; // Docker repo
 
+    std::vector<std::string> shards;
+
+    std::vector<std::string> get_paths() const {
+        std::vector<std::string> paths = { path };
+        for (const auto & shard : shards) {
+            if (std::find(paths.begin(), paths.end(), shard) == paths.end()) {
+                paths.push_back(shard);
+            }
+        }
+        return paths;
+    }
+
     std::string get_name() const {
         if (!hf_repo.empty()) {
             return hf_repo;
@@ -600,6 +612,8 @@ struct common_params {
     bool ctx_shift         = false; // context shift on infinite text generation
     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
     bool kv_unified        = false; // enable unified KV cache
+    std::string kv_store_dir;       // the sparse-attention KV store's directory (empty = none)
+    int32_t     kv_card_share = 0;  // with kv_store_dir: the percent (10-99) of that KV kept on the card, the rest on the drive
 
     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
     bool verbose_prompt    = false; // print prompt tokens before generation
@@ -783,6 +797,7 @@ struct common_params {
     // common params
     std::string out_file; // output filename for all example programs
     bool moe_trace_dump_router_input = false; // llama-moe-trace: also dump the router input
+    bool moe_trace_attn_picks        = false; // llama-moe-trace: record the sparse-attention layers' picked blocks instead
     // llama-moe-trace: also dump the top-N router scores/ids per layer,
     // 0 = off. The selection bias is added, because that is what the router selects on.
     int32_t moe_trace_routing_topk = 0;
@@ -887,7 +902,8 @@ struct common_params {
     int32_t     moe_stream_ple_late    = 0;       // 1 = qwen4exp's n-gram rows gathered right before the layer that reads them
     int32_t     moe_stream_hc_silu     = 0;       // 1 = a hyper-connection mix's scale + SiLU as one CUDA kernel (same bits)
     int32_t     moe_stream_hc_q8       = 0;       // 1 = a hyper-connection mix's norm (and SiLU) write the matvecs' q8_1 copies
-    int32_t     moe_stream_rs_inplace  = 0;       // 1 = qwen4exp's delta step reads its state row in place (same bits)
+    int32_t     moe_stream_rs_inplace  = 0;       // 1 = qwen4exp's delta step reads its state row in place (same bits);
+                                                  //     0 = auto (on for qwen4exp), -1 = off (an explicit 0 on the command line)
     int32_t     moe_stream_gpu_share_q8 = 0;      // 1 = CUDA matvecs share one q8_1 copy of the same input (same bits)
     int32_t     moe_stream_vram_experts = 0;      // N most-picked experts per streamed layer kept in VRAM, 0 = off
     std::string moe_stream_vram_experts_file = ""; // their ranked list (tokenwing vram-experts v1)
@@ -1225,6 +1241,8 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
 
+// load a model from one path, or from several paths (the main file and its shards) when there are more than one
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 // clear LoRA adapters from context, then apply new list of adapters
 void common_set_adapter_lora(struct llama_context * ctx, std::vector<common_adapter_lora_info> & lora);
 

@@ -1,4 +1,5 @@
 #include "llama-moe-stream.h"
+#include "llama-os-file.h"
 
 // TEST ONLY: MOE_STREAM_TEST_ORACLE_LIST=1 - the oracle feeds the waiting list (chosen once in the constructor; see oracle_list_add below)
 
@@ -28,6 +29,10 @@ extern "C" bool ggml_op_can_inplace(enum ggml_op op);   // (ggml-alloc.c, GGML_A
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#include <time.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
 #endif
 #include <cinttypes>
 #include <climits>
@@ -313,6 +318,157 @@ FILE * llama_moe_os_fopen_utf8(const char * utf8_path, const char * mode) {
     return _wfopen(wp.data(), wm.data());
 #else
     return fopen(utf8_path, mode);
+#endif
+}
+
+// The OS layer: the KV store's file (llama-os-file.h). Direct I/O where the file system takes it (Linux O_DIRECT, Windows
+// FILE_FLAG_NO_BUFFERING - written from the documented API, to do: run on Windows; macOS F_NOCACHE), else buffered.
+intptr_t llama_os_file_open_rw(const char * utf8_path, bool & direct) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return -1;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    HANDLE h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    direct = h != INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return h == INVALID_HANDLE_VALUE ? -1 : (intptr_t) h;
+#else
+    int fd = -1;
+#if defined(O_DIRECT)
+    fd = open(utf8_path, O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC, 0600);
+    direct = fd >= 0;
+#endif
+    if (fd < 0) {
+        fd = open(utf8_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        direct = false;
+#if defined(__APPLE__)
+        if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) {
+            direct = true;
+        }
+#endif
+    }
+    return fd;
+#endif
+}
+
+bool llama_os_file_pwrite(intptr_t fh, const void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD put = 0;
+        if (!WriteFile((HANDLE) fh, (const char *) buf + done, chunk, &put, &ov) || put == 0) {
+            return false;
+        }
+        done += put;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pwrite((int) fh, (const char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+int64_t llama_os_thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) {
+        return 0;
+    }
+    const auto t = [](const FILETIME & f) { return ((int64_t) f.dwHighDateTime << 32 | f.dwLowDateTime) / 10; };
+    return t(k) + t(u);
+#else
+    timespec ts;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t) ts.tv_sec*1000000 + ts.tv_nsec/1000 : 0;
+#endif
+}
+
+void llama_os_short_sleep() {
+#if defined(__linux__)
+    static thread_local bool slack = prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0) == 0;   // (the default 50 us slack would round it up)
+    (void) slack;
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
+#elif defined(_WIN32)
+    SwitchToThread();
+#else
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
+#endif
+}
+
+bool llama_os_file_pread(intptr_t fh, void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD got = 0;
+        if (!ReadFile((HANDLE) fh, (char *) buf + done, chunk, &got, &ov) || got == 0) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread((int) fh, (char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+void llama_os_file_close(intptr_t fh) {
+    if (fh < 0) {
+        return;
+    }
+#ifdef _WIN32
+    CloseHandle((HANDLE) fh);
+#else
+    ::close((int) fh);
+#endif
+}
+
+bool llama_os_file_remove(const char * utf8_path) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return false;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    return DeleteFileW(wp.data()) != 0;
+#else
+    return ::unlink(utf8_path) == 0;
 #endif
 }
 
@@ -1458,39 +1614,20 @@ static size_t model_bytes_total(const std::string & path) {
         return 0;
     }
 
+    // sum the shards that are there: a shard given by path from elsewhere is not next to the first file, and
+    // the loader's own opened-file list (the real load) already counts it; here (the plan, which opens no
+    // shards) the sum of what sits next to the first file is the available approximation
     size_t total = 0;
     for (int i = 1; i <= count; i++) {
-        llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
-        if (f.size() == 0) {
-            return 0;   // a missing shard: the caller falls back to the one file it was given
+        try {
+            llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
+            total += f.size();
+        } catch (const std::runtime_error &) {
+            // not next to the first file (given by path instead): not counted here
         }
-        total += f.size();
     }
 
     return total;
-}
-
-// A split GGUF given to --moe-stream model: the number (2, 3 ...) of the first file after the first that holds a routed-expert tensor,
-// 0 when every one is in the first file (the experts are streamed from it; a table that is a file of its own - qwen4exp's n-gram
-// table - stays where it is, read by the loader), -1 when a file's header cannot be read
-static int model_shard_with_experts(const std::string & path) {
-    for (int i = 1; model_shard_path(path, i) != path; i++) {
-        const std::string sp = model_shard_path(path, i);
-        gguf_context * g = gguf_init_from_file(sp.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
-        if (!g) {
-            return -1;
-        }
-        bool found = false;
-        for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
-            const char * tn = gguf_get_tensor_name(g, t);
-            found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
-        }
-        gguf_free(g);
-        if (found) {
-            return i + 1;
-        }
-    }
-    return 0;
 }
 
 // A split GGUF is several files, so the size the sidecar recorded is the sum of the shards while
@@ -2361,14 +2498,45 @@ llama_moe_stream::llama_moe_stream(
 
     json meta;
 
+    // every file actually opened for this model (the loader's paths, shards given by path included); without
+    // them (the plan), the main file's numbered siblings that sit next to it
+    std::vector<std::string> opened_files = p1_in.model_files;
+    if (opened_files.empty()) {
+        opened_files.push_back(model_path);
+        for (int i = 1;; i++) {
+            const std::string sp = model_shard_path(model_path, i);
+            if (sp == model_path) {
+                break;
+            }
+            try {
+                llama_file f(sp.c_str(), "rb");
+                opened_files.push_back(sp);
+            } catch (const std::runtime_error &) {
+                break;
+            }
+        }
+    }
+
     if (model_file) {
-        if (model_bytes_total(model_path) > 0) {
-            const int k = model_shard_with_experts(model_path);
-            if (k != 0) {
-                throw std::runtime_error(format("'%s' is the first file of a split GGUF and %s: --moe-stream model streams the experts from "
-                            "the first file only (merge the shards with llama-gguf-split --merge, then convert it with "
-                            "tokenwing-tools/experts/make_model_file.py)", model_path.c_str(),
-                            k < 0 ? "another of its files cannot be read" : format("file %d holds routed experts too", k).c_str()));
+        // no opened file after the first may hold routed experts: --moe-stream model streams from the first only
+        for (size_t fi = 1; fi < opened_files.size(); fi++) {
+            gguf_context * g = gguf_init_from_file(opened_files[fi].c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
+            if (!g) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and another of its files cannot be read: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)", model_path.c_str()));
+            }
+            bool found = false;
+            for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
+                const char * tn = gguf_get_tensor_name(g, t);
+                found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
+            }
+            gguf_free(g);
+            if (found) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and file %zu holds routed experts too: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)",
+                            model_path.c_str(), fi + 1));
             }
         }
 
@@ -2473,7 +2641,7 @@ llama_moe_stream::llama_moe_stream(
 
     // A split GGUF is several files, and a sidecar of one has to say which file each tensor
     // is in before the read-back check can compare anything against the model
-    model_is_split = model_bytes_total(model_path) > 0;
+    model_is_split = opened_files.size() > 1;
 
     // What layout the sidecar stores, and whether that is what the pools will hold
     if (meta.contains("expert_layout") && meta.at("expert_layout").is_string()) {
@@ -3055,6 +3223,26 @@ llama_moe_stream::llama_moe_stream(
                         100.0*pt_frac, (long long) (zero_cap_room >> 20)).c_str()
                             : "no process memory cap",
                 own_cap.has && zero_cap_room < (int64_t) mem_available - ram_free ? "the process cap" : "MemAvailable");
+    }
+
+    // The KV card cache's split (the blocks llama_kvc_prepare puts on the card, kvc_card_blocks): the chat's blocks go where they cost
+    // the experts least - RAM the experts cannot use (all of them, or the pinned pools, fit beside it), then the card up to its room
+    // (the plan's: after the weights, the whole layers and what a long prompt call borrows), then RAM the experts would have used.
+    // The pools below are sized after the RAM part
+    if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0) {
+        const int64_t room_kv  = zero_cap_room >= 0 ? (mem_available > 0 ? std::min<int64_t>((int64_t) mem_available - ram_free, zero_cap_room) : zero_cap_room)
+                                                    : (mem_available > 0 ? (int64_t) mem_available - ram_free : 0);
+        const int64_t kv       = (int64_t) p1.kvc_n_blk*p1.kvc_block_bytes;
+        const int64_t experts  = (int64_t) block_total*(n_slots > 0 ? n_slots : n_expert);   // what the pools can use at most
+        const int64_t spare    = std::max<int64_t>(0, room_kv - other_bytes - experts);
+        const int64_t in_spare = std::min(kv, spare);
+        const int64_t on_card  = std::min(kv - in_spare, std::max<int64_t>(0, p1.kvc_card_room));
+        kvc_card_blocks = (uint32_t) std::clamp<int64_t>(on_card/p1.kvc_block_bytes, 1, p1.kvc_n_blk);
+        const int64_t in_ram   = (int64_t) (p1.kvc_n_blk - kvc_card_blocks)*p1.kvc_block_bytes;
+        other_bytes += in_ram;
+        fprintf(stderr, "%s: KV card cache: %u of %u blocks on the card (%.2f GiB), %.2f GiB in RAM (%.2f GiB of it RAM the experts cannot "
+                "use) - the pools are sized after it\n", __func__, kvc_card_blocks, p1.kvc_n_blk,
+                (double) kvc_card_blocks*p1.kvc_block_bytes/1073741824.0, in_ram/1073741824.0, std::min(in_ram, in_spare)/1073741824.0);
     }
 
     if (n_streamed > 0 && n_slots == 0) {

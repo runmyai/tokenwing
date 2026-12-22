@@ -97,13 +97,6 @@ static const llm_fused_op_probe llm_fused_op_gdn_ch_probe = {
     /*.name             =*/ "fused Gated Delta Net (chunked)",
     /*.n_tokens_per_seq =*/ 16,
 };
-
-static const llm_fused_op_probe llm_fused_op_lid_probe = {
-    /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER,
-    /*.name             =*/ "Lightning Indexer",
-    /*.n_tokens_per_seq =*/ 1,
-};
-
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -164,6 +157,12 @@ static int64_t lm_call_bytes_sum(const llama_hparams & hp, bool split = true) {
     }
     return s;
 }
+
+static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
+    /*.name             =*/ "direct depthwise conv",
+    /*.n_tokens_per_seq =*/ 1,
+};
 
 llama_context::llama_context(
         const llama_model & model,
@@ -320,9 +319,6 @@ llama_context::llama_context(
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = false;
 
-    cparams.fused_lid = true;
-    cparams.auto_flid = false;
-
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
@@ -331,6 +327,10 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // only the PLE conv uses it, skip the probe for the other models
+    cparams.fused_conv_2d_dw = true;
+    cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -494,7 +494,17 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_store_dir =*/ params.kv_store_dir ? std::string(params.kv_store_dir) : std::string(),
+            /*.io_busy      =*/ nullptr,
+            /*.device_sync  =*/ [this]() { synchronize(); },
+            /*.kv_card_share =*/ params.kv_card_share,
         };
+        if (auto * ms = ctx_moe_stream()) {
+            params_mem.io_busy = [ms]() {
+                std::lock_guard<std::mutex> lk(ms->mtx);
+                return ms->n_inflight > 0 || !ms->q_demand.empty();
+            };
+        }
 
         // MOE_STREAM_TEST_CTX_ALLOC_FAIL=1 (test only): with whole GPU MoE layers, the first context's memory fails as if device memory
         // were short, once per process, so the reload with one whole layer fewer (common) can be tested
@@ -857,6 +867,14 @@ llama_context::~llama_context() {
             ggml_backend_event_free(ev);
         }
     }
+    if (memory) {
+        memory->device_wait();   // the KV store's thread may still wait on its group events
+    }
+    for (auto ev : kvs_evs) {
+        if (ev) {
+            ggml_backend_event_free(ev);
+        }
+    }
 
     if (ctx_moe_stream() != nullptr && sched) {   // what the scheduler's re-plans and the VRAM lending place hook cost
         int64_t pl = 0, sy = 0, pn = 0; int nr = 0;
@@ -959,12 +977,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.auto_fgdn = false;
     }
 
-    if (cparams.auto_flid) {
-        LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
-        resolve(llm_fused_op_lid_probe, cparams.fused_lid);
-        cparams.auto_flid = false;
-    }
-
     if (cparams.auto_fhc) {
         LLAMA_LOG_INFO("%s: resolving fused DeepSeek V4 HC support:\n", func);
         resolve(llm_fused_op_dsv4_hc_pre_probe,  cparams.fused_dsv4_hc_pre);
@@ -977,6 +989,11 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fcdw) {
+        resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
+        cparams.auto_fcdw = false;
     }
 }
 
@@ -1289,6 +1306,12 @@ void llama_context::synchronize() {
     // The graph of the last recorded word is done (a no-op unless --moe-stream-record is on)
     if (auto * mstream = ctx_moe_stream()) {
         mstream->rec_word_end(ggml_time_us());
+    }
+
+    // every step launched so far is done on the device: its KV blocks can be copied off it now (not inside a decode call,
+    // whose later steps may still write the blocks it committed)
+    if (memory && decode_depth == 0) {
+        memory->device_done();
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -2661,6 +2684,36 @@ void llama_context::lm_signal_done(int il_from, int il_to) {
         }
         ms->lm_layer_done(il, ev);
     }
+    kvs_hand_over(il_from, il_to);
+}
+
+// the memory's copy of the KV (the sparse-attention KV store) takes layers [il_from, il_to) now: an event on every GPU backend
+// marks when the work launched so far has completed there (CPU work has, when its graph returned)
+void llama_context::kvs_hand_over(int il_from, int il_to) {
+    if (memory && memory->wants_layer_events()) {
+        std::vector<ggml_backend_event_t> evs;
+        size_t ib = 0;
+        for (const auto & backend : backends) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                continue;
+            }
+            const size_t key = (size_t) il_from*backends.size() + ib++;
+            if (kvs_evs.size() <= key) {
+                kvs_evs.resize(key + 1, nullptr);
+            }
+            if (kvs_evs[key] == nullptr) {
+                kvs_evs[key] = ggml_backend_event_new(dev);
+            }
+            if (kvs_evs[key] != nullptr) {
+                ggml_backend_event_record(kvs_evs[key], backend.get());
+                evs.push_back(kvs_evs[key]);
+            } else {
+                ggml_backend_synchronize(backend.get());
+            }
+        }
+        memory->device_layers_done(il_from, il_to, evs);
+    }
 }
 
 int llama_context::sched_n_gpu() const {
@@ -2686,7 +2739,10 @@ bool llama_context::lm_layer_major_ok(uint32_t n_tokens_all) {
     static const int env_g = getenv("MOE_STREAM_TEST_LM_GROUP") ? atoi(getenv("MOE_STREAM_TEST_LM_GROUP")) : -1;
     const auto * mstream = ctx_moe_stream();
     const bool want = env_g > 0 || (env_g < 0 && mstream && mstream->p1.layer_major);
-    if (!want || n_tokens_all <= cparams.n_ubatch || lm_force_off) {
+    // (the KV on the SSD with blocks only on the drive: a prompt of several tokens runs layer by layer - its layer image is filled
+    // from the drive between layers, never inside one graph of all layers. When the card holds every block it runs as without)
+    const bool ssd = memory && n_tokens_all > 1 && memory->kv_ssd_drive(n_tokens_all);
+    if (!want || (n_tokens_all <= cparams.n_ubatch && !ssd) || lm_force_off) {
         return false;   // off, or one ubatch: nothing to reorder (or this call's layer-major attempt failed)
     }
     if (!llama_arch_layer_major(model.arch) ||                      // the model builders that take a layer range (Ling-3.0, Flint, qwen4exp)
@@ -2770,6 +2826,13 @@ bool llama_context::lm_remove_call() {
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    // inside a call the device may hold blocks half-written (a layer-major prompt writes a layer at a time): the memory's
+    // device_done waits for the call's end (synchronize)
+    struct in_call_t {
+        int & d;
+        explicit in_call_t(int & d) : d(d) { ++d; }
+        ~in_call_t() { --d; }
+    } in_call(decode_depth);
     // TEST ONLY: one TT line per step of a prompt call, the process_ubatch sums at its end (after end_call: declared first)
     struct tt_call_t {
         bool on;
@@ -3323,7 +3386,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const int64_t kv0 = (int64_t) balloc->get_batch().pos[0];
         const int64_t t_fit = ms->lm_lend_max_tokens(lm_call_bytes_per_tok(model.hparams), kv0)/cparams.n_ubatch*cparams.n_ubatch;
         if (t_fit >= (int64_t) cparams.n_ubatch && t_fit < (int64_t) n_tokens_all) {
-            bool ok = true;
+            bool ok = !cparams.embeddings_nextn || cparams.embeddings_nextn_masked;   // (unmasked: a row per token, the pieces' would be apart)
             for (int64_t i = 0; i < t_fit && ok; i++) {
                 const auto & tk = batch_inp.tokens[(size_t) i];
                 ok = !tk.output && !tk.has_embd && !tk.has_state;
@@ -3345,7 +3408,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (r1 != 0) {
                     return r1;
                 }
-                return decode(b2);
+                const int r2 = decode(b2);
+                if (r2 == 0) {   // the caller asks by its own batch's positions: the second piece's start t_fit further on
+                    for (size_t i = output_ids.size(); i-- > 0; ) {
+                        output_ids[i] = i >= (size_t) t_fit ? output_ids[i - (size_t) t_fit] : -1;
+                    }
+                }
+                return r2;
             }
         }
     }
@@ -3364,6 +3433,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // window. A failed call that started later has already written its first ubatches over the window cells from before the call, and
     // seq_rm cannot bring them back: the retry would run with up to n_swa tokens missing their window - wrong text, silently. There
     // the error goes back as before, and the caller processes the prompt again)
+    // The caller's abort callback (a server's pending cancel, or a test's flag), checked host-side between a
+    // layer-major call's layer groups and between the ubatches of a multi-ubatch call: on a backend that never
+    // checks it inside a graph (CUDA) a long call still stops at the next group / ubatch instead of at its end.
+    // The checks below take the same unwinding as a graph that returned GGML_STATUS_ABORTED at that point.
+    const auto abort_requested = [&]() {
+        return abort_callback != nullptr && abort_callback(abort_callback_data);
+    };
     const auto lm_retry = [&](bool cut, ggml_status st, const char * what, int & r) -> bool {
         if (lend_again) {   // (a full card - the caller processes the prompt again, the lend doubled)
             lend_again    = false;
@@ -3637,6 +3713,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             ms->lm_pp_layers.store((int32_t) hparams.n_layer(), std::memory_order_relaxed);
         }
         for (int il0 = 0; il0 < lm_last0; il0 += lm_g) {
+            if (il0 > 0 && abort_requested()) {
+                const bool cut = lm_remove_call();
+                int r = 0;
+                if (lm_retry(cut, GGML_STATUS_ABORTED, "the call was aborted before this layer group", r)) {
+                    return r;
+                }
+                if (lm_reprocess) { lm_reprocess = false; return 3; }   // (the caller processes the prompt again)
+                return cut ? 2 : -3;
+            }
             if (auto * ms = ctx_moe_stream()) {
                 ms->lm_layer_begin(il0);
             }
@@ -3798,6 +3883,40 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     do {
         const auto & ubatch = mctx->get_ubatch();
 
+        // Aborted between ubatches (or before the last layer group of a layer-major call, whose earlier ubatches
+        // have not run it yet): the same unwinding as the aborted graph below, at this ubatch's positions
+        if ((n_tokens_prev > 0 || (lm_on && lm_last0 > 0)) && abort_requested()) {
+            if (lm_on && lm_last0 > 0) {
+                const bool cut = lm_remove_call();
+                int r = 0;
+                if (lm_retry(cut, GGML_STATUS_ABORTED, "the call was aborted before this ubatch", r)) {
+                    return r;
+                }
+                if (lm_reprocess) { lm_reprocess = false; return 3; }   // (the caller processes the prompt again)
+                return cut ? 2 : -3;
+            }
+            llama_pos pos_min[LLAMA_MAX_SEQ];
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                pos_min[s] = std::numeric_limits<llama_pos>::max();
+            }
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                const auto & seq_id = ubatch.seq_id[i][0];
+                pos_min[seq_id] = std::min(pos_min[seq_id], ubatch.pos[i]);
+            }
+            for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                    continue;
+                }
+                LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                memory->seq_rm(s, pos_min[s], -1);
+            }
+            if (lend_again) {   // (a full card - the caller processes the prompt again, the lend doubled)
+                lend_again = false;
+                return 3;
+            }
+            return 2;
+        }
+
         // The last layer group takes the hidden state of the groups before it (step 2a: its rows of lm_hid)
         const llama_ubatch * ub_run = &ubatch;
         if (lm_on && lm_last0 > 0) {
@@ -3831,6 +3950,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             mstream->set_prompt_end(!mstream->is_decode() && n_tokens_all > 1 && n_outputs > 0 &&
                     n_tokens_prev + (int64_t) ubatch.n_tokens == (int64_t) n_tokens_all &&
                     (pe_all || n_tokens_all < cparams.n_batch));
+        }
+
+        // blocks the earlier ubatches of this call made, which a step of this one may move (the KV card cache): handed over now
+        if (!lm_on && memory && memory->device_pending()) {
+            kvs_hand_over(0, (int) model.hparams.n_layer());
         }
 
         ggml_status status;
@@ -5459,6 +5583,75 @@ private:
     std::vector<read_info> rinfos;
 };
 
+// through a caller's callback, tensor data a piece at a time (llama_state_seq_get_data_cb)
+class llama_io_write_cb : public llama_io_write_i {
+public:
+    llama_io_write_cb(llama_state_write_fn fn, void * ud, size_t piece) : fn(fn), ud(ud), piece(std::max<size_t>(piece, 1)) {}
+
+    void write(const void * src, size_t size) override {
+        if (size > 0 && !fn(src, size, ud)) {
+            throw std::runtime_error("the state writer stopped");
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        for (size_t done = 0; done < size; ) {
+            const size_t n = std::min(piece, size - done);
+            temp_buffer.resize(n);
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + done, n);
+            write(temp_buffer.data(), n);
+            done += n;
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_written;
+    }
+
+private:
+    llama_state_write_fn fn;
+    void *               ud;
+    size_t               piece;
+    size_t               size_written = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
+// from a caller's callback, tensor data set a piece at a time (llama_state_seq_set_data_cb); a failure part-way leaves
+// the sequence to the memory's own failed-restore handling (it is dropped), so pieces already set do no harm
+class llama_io_read_cb : public llama_io_read_i {
+public:
+    llama_io_read_cb(llama_state_read_fn fn, void * ud, size_t piece) : fn(fn), ud(ud), piece(std::max<size_t>(piece, 1)) {}
+
+    void read(void * dst, size_t size) override {
+        if (size > 0 && !fn(dst, size, ud)) {
+            throw std::runtime_error("the state reader stopped (short or damaged source)");
+        }
+        size_read += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        for (size_t done = 0; done < size; ) {
+            const size_t n = std::min(piece, size - done);
+            temp_buffer.resize(n);
+            read(temp_buffer.data(), n);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + done, n);
+            done += n;
+        }
+    }
+
+    size_t n_bytes() override {
+        return size_read;
+    }
+
+private:
+    llama_state_read_fn  fn;
+    void *               ud;
+    size_t               piece;
+    size_t               size_read = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
 class llama_io_write_file : public llama_io_write_i {
 public:
     llama_io_write_file(llama_file * f) : file(f) {}
@@ -5917,6 +6110,46 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         io->discard();
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_get_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_write_fn fn, void * ud, size_t piece_size) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: the device-buffer state is not streamed\n", __func__);
+        return 0;
+    }
+    llama_io_write_cb io(fn, ud, piece_size);
+    try {
+        io.write(&io_magic, sizeof(io_magic));
+        io.write(&seq_id, sizeof(seq_id));
+
+        return state_seq_write_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving state: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_context::state_seq_set_data_cb(llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_read_fn fn, void * ud, size_t piece_size) {
+    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+        LLAMA_LOG_ERROR("%s: the device-buffer state is not streamed\n", __func__);
+        return 0;
+    }
+    llama_io_read_cb io(fn, ud, piece_size);
+    try {
+        uint32_t magic_read;
+        io.read(&magic_read, sizeof(magic_read));
+        if (io_magic != magic_read) {
+            throw std::runtime_error("wrong sequence state magic");
+        }
+
+        llama_seq_id seq_id_read;
+        io.read(&seq_id_read, sizeof(seq_id_read));
+
+        return state_seq_read_data(io, seq_id, flags);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading state: %s\n", __func__, err.what());
         return 0;
     }
 }
@@ -6670,6 +6903,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.kv_store_dir                =*/ nullptr,
+        /*.kv_card_share               =*/ 0,
     };
 
     return result;
@@ -7235,6 +7470,31 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+bool llama_state_seq_kv_link(llama_context * ctx, llama_seq_id seq_id, const char * dir) {
+    ctx->synchronize();
+    auto * mem = llama_get_memory(ctx);
+    return mem && dir && mem->kv_link(seq_id, dir);
+}
+
+bool llama_state_kv_adopt(llama_context * ctx, const char * dir) {
+    auto * mem = llama_get_memory(ctx);
+    return mem && dir && mem->kv_adopt(dir);
+}
+
+size_t llama_state_seq_get_data_cb(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_write_fn write_fn,
+                                   void * user_data, size_t piece_size) {
+    ctx->synchronize();
+
+    return ctx->state_seq_get_data_cb(seq_id, flags, write_fn, user_data, piece_size);
+}
+
+size_t llama_state_seq_set_data_cb(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags, llama_state_read_fn read_fn,
+                                   void * user_data, size_t piece_size) {
+    ctx->synchronize();
+
+    return ctx->state_seq_set_data_cb(seq_id, flags, read_fn, user_data, piece_size);
 }
 
 bool llama_call_checkpoints_ok(llama_context * ctx) {

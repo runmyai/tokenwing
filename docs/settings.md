@@ -350,6 +350,7 @@ These are read once at start-up. The ones under "Test only" exist for tests: mos
 | `MOE_STREAM_PROMPT_END_ALL` | When set to a non-zero number, the prompt-end wave order applies to every layer-major prompt call that has an output, not only to calls shorter than the batch size (-b). |
 | `MOE_STREAM_READ_RETRIES` | Sets how many times a failed sidecar read is retried (default 3). |
 | `MOE_STREAM_READ_RETRY_US` | Sets the wait in microseconds before each retry of a failed sidecar read (default 20). |
+| `TOKENWING_CORE_DUMP` | Any value other than empty or 0 keeps the system's core dump setting for `llama-server` (Linux, macOS), to debug a crash. Unset, a crashed server makes no core dump and ends at once: with a model loaded the dump is many GiB and takes minutes. |
 | `TOKENWING_INSTALL_ID` | 32 lowercase hex characters: the install id the usage record carries instead of the one in the state folder (an app that starts the engine passes its own); the state folder's id file is then not written. |
 | `TOKENWING_LAUNCHER` | Who started the engine, as the usage record names it (lowercase letters, digits and `-`, at most 32 characters; anything else counts as `direct`). Each value gets its own record a day. |
 | `TOKENWING_NO_STATS` | Any value other than empty or 0 turns the usage record off, like --no-stats. `DO_NOT_TRACK=1` does the same. |

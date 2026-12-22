@@ -1625,7 +1625,7 @@ json oaicompat_chat_params_parse(
     {
         std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
 
-        if (reasoning_effort.empty() && inputs.chat_template_kwargs.contains("reasoning_effort")) {
+        if (reasoning_effort.empty() && inputs.chat_template_kwargs.count("reasoning_effort")) {
             const auto kwarg = json::parse_no_throw(inputs.chat_template_kwargs.at("reasoning_effort"));
             if (!kwarg.is_discarded() && kwarg.is_string()) {
                 reasoning_effort = kwarg.get<std::string>();

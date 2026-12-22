@@ -256,7 +256,8 @@ public:
             const std::function<std::string(llama_token)> & piece,
             const std::function<bool(llama_token)> & special) const;
 
-    // The first `n` tokens of this list, then the tokens of `b` from `from` on (media included).
+    // The first `n` tokens of this list, then the tokens of `b` from `from` on (media included). Up to there both hold the same
+    // text and media (see get_common_text_prefix); the media are `b`'s, so a memory's placeholders never get into a request.
     server_tokens spliced(size_t n, const server_tokens & b, size_t from) const;
 
     // split the tokens into message spans, skipping over media chunks

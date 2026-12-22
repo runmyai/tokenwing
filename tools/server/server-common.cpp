@@ -842,8 +842,23 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
                 break;
             }
             const llama_token t = tokens[i];
+            if (t == LLAMA_TOKEN_NULL && ta.empty() && tb.empty() && j < b.tokens.size() && b.tokens[j] == LLAMA_TOKEN_NULL) {
+                // the same media in both, at a common point, is stepped over
+                const auto & ca = find_chunk(i);
+                const auto & cb = b.find_chunk(j);
+                const size_t n = mtmd_input_chunk_get_n_tokens(ca.get());
+                if (std::string(mtmd_input_chunk_get_id(ca.get())) != mtmd_input_chunk_get_id(cb.get()) ||
+                        n != mtmd_input_chunk_get_n_tokens(cb.get())) {
+                    break;
+                }
+                i += n;
+                j += n;
+                best_i = i;
+                best_j = j;
+                continue;
+            }
             if (t == LLAMA_TOKEN_NULL || special(t)) {
-                // media stop here; a special token matches only itself, at a common point
+                // a special token matches only itself, at a common point
                 if (t == LLAMA_TOKEN_NULL || !ta.empty() || !tb.empty() || j >= b.tokens.size() || b.tokens[j] != t) {
                     break;
                 }
@@ -883,6 +898,15 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
 server_tokens server_tokens::spliced(size_t n, const server_tokens & b, size_t from) const {
     server_tokens out = clone();
     out.keep_first(n);
+    // the media of the first part are the same in both, in the same order: b's are taken, this list's may be placeholders
+    auto it = b.map_idx_to_media.begin();
+    for (auto & [idx, chunk] : out.map_idx_to_media) {
+        if (it == b.map_idx_to_media.end() || it->first >= from) {
+            break;
+        }
+        chunk.reset(mtmd_input_chunk_copy(it->second.get()));
+        ++it;
+    }
     for (size_t k = from; k < b.tokens.size();) {
         if (b.tokens[k] == LLAMA_TOKEN_NULL) {
             const auto & chunk = b.find_chunk(k);

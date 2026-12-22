@@ -182,6 +182,39 @@ static void test_server_tokens_common_text_prefix(testing & t) {
     t.assert_equal("identical lists", P(4, 4), str(prefix({6, 1, 2, 5}, {6, 1, 2, 5})));
 }
 
+// The same with a picture after the difference: the same picture in both is stepped over, another one is not.
+static void test_server_tokens_common_text_prefix_media(testing & t) {
+    const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}};
+    const auto piece   = [&](llama_token tok) { return vocab.at(tok); };
+    const auto special = [](llama_token tok) { return tok == 5; };
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    const mtmd_input_chunk * img = chunks[1];
+    const size_t n_img = mtmd_input_chunk_get_n_tokens(img);
+    const auto list = [&](llama_tokens a, int n_media, llama_tokens b) {
+        server_tokens st(a, true);
+        for (int i = 0; i < n_media; ++i) { st.push_back(img); }
+        for (llama_token x : b) { st.push_back(x); }
+        return st;
+    };
+    const auto str = [](size_t a, size_t b) { return std::to_string(a) + "," + std::to_string(b); };
+    const auto run = [&](const server_tokens & a, const server_tokens & b) {
+        const auto p = a.get_common_text_prefix(b, a.get_common_prefix(b), piece, special);
+        return str(p.first, p.second);
+    };
+    // the memory: the reply as written, a picture, the next reply; the request: the same text, one new message
+    const server_tokens mem = list({6, 1, 2, 5}, 1, {4, 5});
+    const server_tokens req = list({6, 3, 5}, 1, {4, 5, 7});
+    t.assert_equal("one picture after the difference", str(mem.size(), req.size() - 1), run(mem, req));
+    t.assert_equal("no difference, one picture", str(6 + n_img, 6 + n_img), run(list({6, 1, 2, 5}, 1, {4, 5}), list({6, 1, 2, 5}, 1, {4, 5, 7})));
+    t.assert_equal("two pictures", str(5 + 2 * n_img, 4 + 2 * n_img), run(list({6, 1, 2, 5}, 2, {5}), list({6, 3, 5}, 2, {5, 7})));
+    t.assert_equal("text where the memory has a picture", str(4, 3), run(mem, list({6, 3, 5}, 0, {4, 5, 7})));
+    // a read from zero after it: what the memory holds then, and the next request
+    const auto p = mem.get_common_text_prefix(req, mem.get_common_prefix(req), piece, special);
+    const server_tokens mem2 = mem.spliced(p.first, req, p.second);
+    const server_tokens req2 = list({6, 3, 5}, 1, {4, 5, 7, 4});
+    t.assert_equal("the next request", str(mem2.size(), req2.size() - 1), run(mem2, req2));
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -190,6 +223,7 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("common_text_prefix", test_server_tokens_common_text_prefix);
+    t.test("common_text_prefix_media", test_server_tokens_common_text_prefix_media);
 }
 
 //

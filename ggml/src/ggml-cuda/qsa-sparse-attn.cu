@@ -716,7 +716,9 @@ static __global__ void qsa_kvc_stage_kernel(qsa_kvc_state m, const int32_t * __r
         char * __restrict__ stage_v, int64_t k_row, int64_t v_row, int32_t kpool, int32_t ring, int32_t base, int32_t * __restrict__ have) {
     const int64_t n = info[3];
     const int64_t n_blk_done = n / kpool;
-    if (have && n > 0) {   // (the KV on the SSD: which blocks the image holds - the card's now; the rest is read when picked)
+    // (the KV on the SSD: which blocks the image holds - the card's now; the rest is read when picked. A call from rank 0 has none
+    // before it, and says so: the marks still hold the count of the call before)
+    if (have && (n > 0 || info[4] == 0)) {
         for (int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; b < n_blk_done; b += (int64_t) gridDim.x * blockDim.x) {
             const int32_t c = m.page[b];
             have[b] = c >= 0 && m.slot_block[c] == b ? 1 : 0;

@@ -1448,6 +1448,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     static const bool qsa_force = std::getenv("GGML_CUDA_QSA_FUSED") && std::atoi(std::getenv("GGML_CUDA_QSA_FUSED")) > 1;
     // (the card cache's resolved reads take the fused selection at any size: its blocks without a slot come from RAM)
     const bool qsa_regime_ok = qsa_force || n_tokens <= 32 || inp_kpool->n_kv >= 64 * inp_kpool->n_sel || inp_kpool->kvc_mode == 1;
+    if (const auto * kvc = inp_kpool->kvc_mode == 2 ? mctx_hyb->get_kvc(il) : nullptr) {
+        // the layer's image: the ranks before the call from the card and RAM at its first ubatch (none at the others). Before the
+        // picks it lacks are read: this marks which blocks it holds (until then the marks are the layer's before it)
+        const auto * mem = mctx_hyb->get_mem_idx();
+        ggml_tensor * fill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
+        fill->op     = GGML_OP_TOP_K_MASK;
+        fill->src[0] = kvc->k_pool;   // (the blocks in card slots, the incomplete block in the ring)
+        fill->src[1] = kvc->v_pool;
+        fill->src[2] = mem->kv_ssd() ? mem->get_kvc_stage_have() : nullptr;   // (the KV on the SSD: the marks)
+        fill->src[4] = kvc->state;
+        fill->src[5] = inp_kpool->kvc_info;
+        fill->src[6] = kvc->ram_k;
+        fill->src[7] = kvc->ram_v;
+        fill->src[8] = mem->get_kvc_stage_k();
+        fill->src[9] = mem->get_kvc_stage_v();
+        qwen4exp_kvc_params(fill, mem, 3);
+        qwen4exp_kvc_mail(fill, kvc);
+        cb(fill, "kvc_stage_fill", il);
+        ggml_build_forward_expand(gf, fill);
+    }
     // the KV on the SSD, a layer image: the picked blocks it lacks read now (TOP_K_MASK mode 8), before the attention reads it
     if (inp_kpool->kvc_mode == 2 && mctx_hyb->get_mem_idx()->kv_ssd() && mctx_hyb->get_kvc(il)) {
         const auto * kvc = mctx_hyb->get_kvc(il);
@@ -1629,25 +1649,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             }
             ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? kvc->k_pool : kvc->v_pool, w, inp_kpool->raw_rows));
             if (inp_kpool->kvc_mode == 2) {
-                if (kv == 0) {
-                    // the layer's image: the ranks before the call from RAM at its first ubatch (none at the others)
-                    const auto * mem = inp_kpool->mctx->get_mem_idx();
-                    ggml_tensor * fill = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 1);
-                    fill->op     = GGML_OP_TOP_K_MASK;
-                    fill->src[0] = kvc->k_pool;   // (the blocks in card slots, the incomplete block in the ring)
-                    fill->src[1] = kvc->v_pool;
-                    fill->src[4] = kvc->state;
-                    fill->src[5] = inp_kpool->kvc_info;
-                    fill->src[6] = kvc->ram_k;
-                    fill->src[7] = kvc->ram_v;
-                    fill->src[8] = mem->get_kvc_stage_k();
-                    fill->src[9] = mem->get_kvc_stage_v();
-                    fill->src[2] = mem->kv_ssd() ? mem->get_kvc_stage_have() : nullptr;   // (the KV on the SSD: the marks)
-                    qwen4exp_kvc_params(fill, mem, 3);
-                    qwen4exp_kvc_mail(fill, kvc);
-                    cb(fill, "kvc_stage_fill", il);
-                    ggml_build_forward_expand(gf, fill);
-                }
                 const auto * mem = inp_kpool->mctx->get_mem_idx();
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx0, kv == 0 ? mem->get_kvc_stage_k() : mem->get_kvc_stage_v(), w,
                         inp_kpool->kvc_stage_rows));

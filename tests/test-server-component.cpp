@@ -182,6 +182,34 @@ static void test_server_tokens_common_text_prefix(testing & t) {
     t.assert_equal("identical lists", P(4, 4), str(prefix({6, 1, 2, 5}, {6, 1, 2, 5})));
 }
 
+// White space at the edge of a reply or its thinking, which the chat template trims, is kept as the memory has it.
+static void test_server_tokens_common_text_prefix_space(testing & t) {
+    // 5 and 6 special (a message's end, the thinking's end)
+    const std::map<llama_token, std::string> vocab = {
+        {1, "Men"}, {2, " Men"}, {3, " Walk"}, {4, "\n"}, {5, "<|im_end|>"}, {6, "</think>"}, {7, "user"}, {8, "\n\n"}, {9, "Hi"}, {10, " "}, {11, "Walk"},
+    };
+    const auto piece   = [&](llama_token tok) { return vocab.at(tok); };
+    const auto special = [](llama_token tok) { return tok == 5 || tok == 6; };
+    const auto run = [&](llama_tokens a, llama_tokens b) {
+        const server_tokens sa(a, false);
+        const server_tokens sb(b, false);
+        const auto p = sa.get_common_text_prefix(sb, sa.get_common_prefix(sb), piece, special);
+        return std::to_string(p.first) + "," + std::to_string(p.second);
+    };
+    t.assert_equal("a space before the reply",       std::string("4,4"), run({6, 2, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("a space of its own before it",   std::string("5,4"), run({6, 10, 1, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("line breaks before it",          std::string("6,4"), run({6, 4, 8, 1, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("a line break after it",          std::string("5,4"), run({6, 1, 3, 4, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("other line breaks after it",     std::string("4,4"), run({6, 1, 8, 5}, {6, 1, 4, 5, 4, 7}));
+    t.assert_equal("the thinking, then the reply",   std::string("7,5"), run({9, 8, 6, 2, 3, 4, 5}, {9, 6, 1, 3, 5, 4, 7}));
+    t.assert_equal("an empty reply",                 std::string("3,2"), run({6, 8, 5}, {6, 5, 4, 7}));
+    t.assert_equal("the memory ends in a line break", std::string("4,3"), run({6, 1, 3, 4}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("the memory ends at the message's end: the line break after it stays new", std::string("4,4"), run({6, 2, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("white space inside the text counts", std::string("2,2"), run({6, 1, 3, 5}, {6, 1, 11, 5, 4}));
+    t.assert_equal("another text after the space",   std::string("1,1"), run({6, 2, 3, 5}, {6, 9, 3, 5, 4}));
+    t.assert_equal("another special token",          std::string("2,2"), run({6, 1, 4, 5}, {6, 1, 6, 4}));
+}
+
 // The same with a picture after the difference: the same picture in both is stepped over, another one is not.
 static void test_server_tokens_common_text_prefix_media(testing & t) {
     const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}};
@@ -223,6 +251,7 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("common_text_prefix", test_server_tokens_common_text_prefix);
+    t.test("common_text_prefix_space", test_server_tokens_common_text_prefix_space);
     t.test("common_text_prefix_media", test_server_tokens_common_text_prefix_media);
 }
 

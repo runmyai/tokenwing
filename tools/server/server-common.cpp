@@ -836,9 +836,56 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
     size_t best_j = from;
     std::string ta; // the text of this list since the last common point
     std::string tb; // the text of b since the last common point
+    const auto is_text  = [&](llama_token t) { return t != LLAMA_TOKEN_NULL && !special(t); };
+    const auto is_space = [](const std::string & s) { return s.find_first_not_of(" \t\r\n") == std::string::npos; };
+    const auto ltrim    = [](std::string & s) { s.erase(0, std::min(s.size(), s.find_first_not_of(" \t\r\n"))); };
+    const auto rtrim    = [](std::string & s) { s.erase(s.find_last_not_of(" \t\r\n") + 1); };
+    // White space right after or right before a special token does not count: a chat template trims a reply and its thinking,
+    // which the memory holds as they were written (" Men" against "Men").
+    bool edge = false; // nothing but white space since a special token
+    {
+        size_t k = from;
+        while (k > 0 && is_text(tokens[k - 1]) && is_space(piece(tokens[k - 1]))) {
+            --k;
+        }
+        edge = k > 0 && tokens[k - 1] != LLAMA_TOKEN_NULL && special(tokens[k - 1]);
+    }
+    // One list has come to a special token (or this one to its end): true if only white space is left before the same one in
+    // the other. Both are then past it.
+    const auto step_special = [&]() {
+        for (; i < tokens.size() && is_text(tokens[i]) && is_space(piece(tokens[i])); ++i) {
+            ta += piece(tokens[i]);
+        }
+        const bool at_end = i >= tokens.size();
+        if (at_end && i == best_i) {
+            return false; // (the memory ends at a common point: what follows in the request is new)
+        }
+        for (; j < b.tokens.size() && is_text(b.tokens[j]) && is_space(piece(b.tokens[j])); ++j) {
+            tb += piece(b.tokens[j]);
+        }
+        rtrim(ta);
+        rtrim(tb);
+        if (ta != tb || j >= b.tokens.size() || is_text(b.tokens[j]) || b.tokens[j] == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        if (!at_end) {
+            if (tokens[i] != b.tokens[j]) {
+                return false;
+            }
+            ++i;
+            ++j;
+        }
+        best_i = i;
+        best_j = j;
+        ta.clear();
+        tb.clear();
+        edge = true;
+        return !at_end;
+    };
     while (true) {
         if (ta.size() <= tb.size()) {
             if (i >= tokens.size()) {
+                step_special();
                 break;
             }
             const llama_token t = tokens[i];
@@ -857,15 +904,11 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
                 best_j = j;
                 continue;
             }
-            if (t == LLAMA_TOKEN_NULL || special(t)) {
+            if (!is_text(t)) {
                 // a special token matches only itself, at a common point
-                if (t == LLAMA_TOKEN_NULL || !ta.empty() || !tb.empty() || j >= b.tokens.size() || b.tokens[j] != t) {
+                if (t == LLAMA_TOKEN_NULL || !step_special()) {
                     break;
                 }
-                ++i;
-                ++j;
-                best_i = i;
-                best_j = j;
                 continue;
             }
             ta += piece(t);
@@ -875,17 +918,28 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
                 break;
             }
             const llama_token t = b.tokens[j];
-            if (t == LLAMA_TOKEN_NULL || special(t)) {
-                break; // (this list's text is pending: b would need the special token as text)
+            if (!is_text(t)) {
+                // (this list's text is pending: only white space may be)
+                if (t == LLAMA_TOKEN_NULL || !step_special()) {
+                    break;
+                }
+                continue;
             }
             tb += piece(t);
             ++j;
+        }
+        if (edge) {
+            ltrim(ta);
+            ltrim(tb);
         }
         const size_t n = std::min(ta.size(), tb.size());
         if (ta.compare(0, n, tb, 0, n) != 0) {
             break;
         }
-        if (ta.size() == tb.size()) {
+        if (n > 0) {
+            edge = false;
+        }
+        if (ta.size() == tb.size() && !edge) {
             best_i = i;
             best_j = j;
             ta.clear();

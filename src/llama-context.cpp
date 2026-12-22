@@ -3386,7 +3386,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         const int64_t kv0 = (int64_t) balloc->get_batch().pos[0];
         const int64_t t_fit = ms->lm_lend_max_tokens(lm_call_bytes_per_tok(model.hparams), kv0)/cparams.n_ubatch*cparams.n_ubatch;
         if (t_fit >= (int64_t) cparams.n_ubatch && t_fit < (int64_t) n_tokens_all) {
-            bool ok = true;
+            bool ok = !cparams.embeddings_nextn || cparams.embeddings_nextn_masked;   // (unmasked: a row per token, the pieces' would be apart)
             for (int64_t i = 0; i < t_fit && ok; i++) {
                 const auto & tk = batch_inp.tokens[(size_t) i];
                 ok = !tk.output && !tk.has_embd && !tk.has_state;
@@ -3408,7 +3408,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (r1 != 0) {
                     return r1;
                 }
-                return decode(b2);
+                const int r2 = decode(b2);
+                if (r2 == 0) {   // the caller asks by its own batch's positions: the second piece's start t_fit further on
+                    for (size_t i = output_ids.size(); i-- > 0; ) {
+                        output_ids[i] = i >= (size_t) t_fit ? output_ids[i - (size_t) t_fit] : -1;
+                    }
+                }
+                return r2;
             }
         }
     }

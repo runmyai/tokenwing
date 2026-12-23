@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-usage-stats.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -1024,6 +1025,8 @@ struct server_slot {
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
 
+        server_usage_stats_request((int64_t) stats.n_prompt_processed, t_prompt_total, (int64_t) stats.n_gen, t_gen_total);
+
         const double t_prompt        = stats.t_prompt_per_token_ms();
         const double n_prompt_second = stats.n_prompt_tps();
 
@@ -1634,7 +1637,8 @@ public:
     // are only read (never locked against the compute), the request each slot is running is remembered under moe_stats_mtx, and so
     // is the context pointer, which destroy() takes away under the same lock before the context is freed.
     // status: 0 = answered, 1 = the model does not stream, 2 = no model loaded now (the server sleeps)
-    json moe_stats_json(int & status) {
+    // experts: also how often each expert of each streamed layer was picked since the model was loaded
+    json moe_stats_json(int & status, bool experts = false) {
         std::lock_guard<std::mutex> lock(moe_stats_mtx);
         status = 2;
         if (ctx_tgt == nullptr) {
@@ -1687,7 +1691,7 @@ public:
             prompt_pass = { { "active", true }, { "layer", pp_layer }, { "layers", pp_layers }, { "tokens", pp_tokens } };
         }
         const double mib = 1.0/1048576.0;
-        return json {
+        json out = {
             { "moe_stream",  true },
             { "timing",      timing },
             { "prompt_pass", prompt_pass },
@@ -1720,6 +1724,16 @@ public:
                 } },
             } },
         };
+        if (experts) {
+            json all = json::array();
+            for (const auto & l : ln) {
+                std::vector<uint32_t> uses((size_t) std::max(llama_moe_stream_get_expert_uses(ctx_tgt, l.il, nullptr, 0), 0));
+                llama_moe_stream_get_expert_uses(ctx_tgt, l.il, uses.data(), (int32_t) uses.size());
+                all.push_back({ { "layer", l.il }, { "uses", uses } });
+            }
+            out["experts"] = std::move(all);
+        }
+        return out;
     }
 
 private:
@@ -6712,6 +6726,11 @@ void server_context::start_loop() {
     }
 }
 
+json server_context::moe_stream_figures() {
+    int status = 0;
+    return impl->moe_stats_json(status, true);
+}
+
 void server_context::terminate() {
     impl->queue_tasks.terminate();
 }
@@ -7359,10 +7378,10 @@ void server_routes::init_routes() {
 
     // GET /moe-stream/stats: the streaming engine's figures now, readable at any time (also while a request runs, and it does not wake
     // a sleeping server)
-    this->get_moe_stream_stats = [this](const server_http_req &) {
+    this->get_moe_stream_stats = [this](const server_http_req & req) {
         auto res = create_response(true);
         int status = 2;
-        json data = ctx_server.moe_stats_json(status);
+        json data = ctx_server.moe_stats_json(status, req.get_param("experts") == "1");
         if (status == 1) {
             res->error(format_error_response("This server does not stream experts from the SSD. Start it with `--moe-stream`", ERROR_TYPE_NOT_SUPPORTED));
             return res;

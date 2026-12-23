@@ -4740,6 +4740,7 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
         sl->slot_tailw_gen.assign(nsa, 0);
         sl->slot_ca_gen   .assign(nsa, 0);
         sl->slot_freq    .assign(nsa, 0);
+        sl->expert_uses  .assign(sl->n_expert, 0);
         sl->slot_seg     .assign(nsa, 0);   // every slot starts in probation
         sl->slot_prefetch.assign(nsa, 0);
         sl->slot_early.assign(nsa, 0);
@@ -12865,6 +12866,12 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
         }
     }
 
+    if (wave == 0) {   // +1 per pick, whatever is on (it wraps after four billion)
+        uint32_t * cnt = sl.expert_uses.data();
+        for (int64_t i = 0; i < n; i++) {
+            cnt[ids[i]]++;
+        }
+    }
     if (us_on && wave == 0 && (size_t) sl.il < us_cnt.size() && !us_cnt[sl.il].empty()) {   // the usage table, +1 per pick
         uint32_t * cnt = us_cnt[sl.il].data();
         for (int64_t i = 0; i < n; i++) {

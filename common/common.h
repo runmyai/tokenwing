@@ -722,7 +722,10 @@ struct common_params {
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
-    bool usage_stats = true; // llama-server: one anonymous usage record a day
+    bool usage_stats       = true; // llama-server: anonymous performance data, usage data and crash reports; each alone:
+    bool share_performance = true;
+    bool share_usage       = true;
+    bool share_crashes     = true;
 
     // enable built-in tools
     std::vector<std::string> server_tools;

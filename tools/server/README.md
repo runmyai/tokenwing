@@ -1313,6 +1313,9 @@ Only with `--moe-stream`; without it the answer is an error (`not_supported_erro
 takes no lock against the compute, so it can be polled while a request runs (about once a second costs nothing measurable) and it does
 not wake a sleeping server (that gets 503 `unavailable_error`). In router mode it is forwarded to the model like `/slots`.
 
+With `?experts=1` it also has `"experts": [{ "layer": 3, "uses": [412, 0, ...] }, ...]`: how often each expert of each streamed layer
+was picked since the model was loaded, prompt and reply together.
+
 ```js
 {
   "moe_stream": true,

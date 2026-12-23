@@ -2279,6 +2279,10 @@ extern "C" {
     // means the rest did not fit), 0 when streaming is off. Safe to call while a request runs: it only reads
     LLAMA_API int32_t llama_moe_stream_get_layer_stats(const struct llama_context * ctx, struct llama_moe_stream_layer_stats * out, int32_t n_max);
 
+    // fill out[0 .. n) with how often each expert of the streamed layer il was picked since the model was loaded; returns the
+    // layer's number of experts, 0 for a layer that is not streamed. Safe to call while a request runs: it only reads
+    LLAMA_API int32_t llama_moe_stream_get_expert_uses(const struct llama_context * ctx, int32_t il, uint32_t * out, int32_t n_max);
+
     // Where the experts live now
     #define LLAMA_MOE_STREAM_MAX_GPU_LAYERS 256
     struct llama_moe_stream_layout {

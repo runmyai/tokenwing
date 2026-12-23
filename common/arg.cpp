@@ -6246,11 +6246,31 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
         {"--no-stats"},
-        "do not send the daily anonymous usage record (engine version, OS, CPU and GPU names, and whether the engine "
-        "was started directly or by an app; at most one a day). The environment variables TOKENWING_NO_STATS=1 and "
-        "DO_NOT_TRACK=1 turn it off too (default: sent)",
+        "do not share anonymous performance data, usage data and crash reports (what they are: runmyai.org/data). The "
+        "environment variables TOKENWING_NO_STATS=1 and DO_NOT_TRACK=1 turn them off too (default: shared)",
         [](common_params & params) {
             params.usage_stats = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-performance-data"},
+        "do not share anonymous speeds and what this PC is (default: shared)",
+        [](common_params & params) {
+            params.share_performance = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-usage-data"},
+        "do not share anonymously which model is loaded (default: shared)",
+        [](common_params & params) {
+            params.share_usage = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-crash-reports"},
+        "do not share anonymous reports of what broke (default: shared)",
+        [](common_params & params) {
+            params.share_crashes = false;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

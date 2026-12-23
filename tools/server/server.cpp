@@ -524,6 +524,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         if (!ctx_server.load_model(params)) {
             clean_up();
             ctx_http.join();
+            if (!is_run_by_cli) {
+                server_usage_stats_load_failed(params);
+            }
             SRV_ERR("%s", "exiting due to model loading error\n");
             return 1;
         }
@@ -534,7 +537,8 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         SRV_INF("%s", "model loaded\n");
 
         if (!is_run_by_cli) {
-            server_usage_stats_start(params);
+            llama_context * ctx = ctx_server.get_llama_context();
+            server_usage_stats_start(params, llama_get_model(ctx), (int) llama_n_ctx_seq(ctx), [&ctx_server]() { return ctx_server.moe_stream_figures(); });
         }
 
         shutdown_handler = [&](int) {

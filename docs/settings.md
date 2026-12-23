@@ -300,11 +300,14 @@ Its test-only environment variables: `MOE_STREAM_TEST_DISCARD`, `MOE_STREAM_TEST
 
 ## Usage statistics
 
-`llama-server` sends one anonymous record a day, after the model has loaded, so we can count how many people use the engine and how many start it directly or through an app. The record holds a random install id (made on first use and kept in the state folder), the date (UTC), the engine version, the OS name and version, the CPU name, the GPU names, and who started the engine (`direct`, or the value of `TOKENWING_LAUNCHER`). Never a prompt, a reply, a model name, a path or a user name. It is sent from its own thread with short timeouts: a failure (no network, a refusal) changes nothing and is not retried until the next start. The install id and the date of the last record live in the state folder: `$XDG_STATE_HOME/tokenwing` or `~/.local/state/tokenwing` on Linux, `%LOCALAPPDATA%\TokenWing` on Windows, `~/Library/Application Support/TokenWing` on macOS.
+`llama-server` shares anonymous performance data (speeds, and the processor, graphics cards, memory and system they were measured on), usage data (which of our models is loaded; any other is told as `other`) and crash reports, under a random ID used for nothing else. On each day it is used it also tells, without any ID, since when and how often lately it was used, its version, the system and which of the three kinds are shared. The very first start says so before anything is sent. We don't see your chats or what you use your AI for: never a prompt, a reply, a path or a user name. The full list, field by field: [runmyai.org/data](https://runmyai.org/data). It is sent from its own thread with short timeouts: a failure changes nothing, and what could not be sent waits for the next time. The random ID, the days of use and what waits live in the state folder: `$XDG_STATE_HOME/tokenwing` or `~/.local/state/tokenwing` on Linux, `%LOCALAPPDATA%\TokenWing` on Windows, `~/Library/Application Support/TokenWing` on macOS. An engine that an app starts tells nothing itself.
 
 | Flag | What it does |
 |---|---|
-| `--no-stats` | do not send the daily anonymous usage record. The environment variables `TOKENWING_NO_STATS=1` and `DO_NOT_TRACK=1` turn it off too (default: sent) |
+| `--no-stats` | do not share anonymous performance data, usage data and crash reports ([what they are](https://runmyai.org/data)). The environment variables `TOKENWING_NO_STATS=1` and `DO_NOT_TRACK=1` turn them off too (default: shared) |
+| `--no-performance-data` | do not share anonymous speeds and what this PC is (default: shared) |
+| `--no-usage-data` | do not share anonymously which model is loaded (default: shared) |
+| `--no-crash-reports` | do not share anonymous reports of what broke (default: shared) |
 
 ## Environment variables
 
@@ -351,10 +354,9 @@ These are read once at start-up. The ones under "Test only" exist for tests: mos
 | `MOE_STREAM_READ_RETRIES` | Sets how many times a failed sidecar read is retried (default 3). |
 | `MOE_STREAM_READ_RETRY_US` | Sets the wait in microseconds before each retry of a failed sidecar read (default 20). |
 | `TOKENWING_CORE_DUMP` | Any value other than empty or 0 keeps the system's core dump setting for `llama-server` (Linux, macOS), to debug a crash. Unset, a crashed server makes no core dump and ends at once: with a model loaded the dump is many GiB and takes minutes. |
-| `TOKENWING_INSTALL_ID` | 32 lowercase hex characters: the install id the usage record carries instead of the one in the state folder (an app that starts the engine passes its own); the state folder's id file is then not written. |
-| `TOKENWING_LAUNCHER` | Who started the engine, as the usage record names it (lowercase letters, digits and `-`, at most 32 characters; anything else counts as `direct`). Each value gets its own record a day. |
-| `TOKENWING_NO_STATS` | Any value other than empty or 0 turns the usage record off, like --no-stats. `DO_NOT_TRACK=1` does the same. |
-| `TOKENWING_NO_UPDATE_CHECK` | Any value other than empty or 0 turns off the daily update check: an engine started by hand (`TOKENWING_LAUNCHER` not set) asks runmyai.org once a day for the newest release, sending the random install id, the engine version and the system; the site counts one check a day per install, the engine shows nothing. `DO_NOT_TRACK=1` turns it off too; `--no-stats` does not. |
+| `TOKENWING_LAUNCHER` | Who started the engine. Any name but `direct` (an app that starts the engine) and the engine tells nothing itself: that is the app's to do. |
+| `TOKENWING_NO_STATS` | Any value other than empty or 0 is `--no-stats`. `DO_NOT_TRACK=1` does the same. |
+| `TOKENWING_NO_UPDATE_CHECK` | Any value other than empty or 0 turns off the daily count: on each day it is used, an engine started by hand tells since when and how often lately it was used, its version, the system and which kinds of data are shared, without any ID. `DO_NOT_TRACK=1` turns it off too; `--no-stats` does not. |
 
 ### Measuring
 
@@ -538,5 +540,4 @@ These are read once at start-up. The ones under "Test only" exist for tests: mos
 | `MOE_STREAM_TEST_WS_INELIGIBLE` | Names a word-start source layer V that counts as not eligible, so all sources keep the word-start op, and the run aborts if it needs --moe-stream-needed-early 1, --moe-stream-wordstart above 0 and the GPU producer and they are not there. |
 | `MOE_STREAM_TEST_ZERO_WRITE` | When 1, each pool is allocated normally and its all-zero block is written at start and counted in the RAM plan, instead of being left unwritten. |
 | `MOE_STREAM_VRAM_TEST_EMPTY` | When 1, the VRAM expert pool and its device pass exist but hold no expert, so every device id names a zero slice and the output must equal the run without --moe-stream-vram-experts. |
-| `TOKENWING_UPDATE_URL` | Sends the daily update check to this address instead of runmyai.org (plain http allowed), so tests are not counted. |
-| `TOKENWING_STATS_URL` | Sends the usage record to this address instead of the real database (plain http allowed), so tests never write to it. |
+| `TOKENWING_STATS_URL` | Sends everything it tells to this address instead of our server (plain http allowed), so tests are not counted. |

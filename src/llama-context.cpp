@@ -7678,6 +7678,18 @@ int32_t llama_moe_stream_get_layer_stats(const llama_context * ctx, llama_moe_st
     return n;
 }
 
+int32_t llama_moe_stream_get_expert_uses(const llama_context * ctx, int32_t il, uint32_t * out, int32_t n_max) {
+    const auto * mstream = ctx ? ctx->get_model().moe_stream() : nullptr;
+    if (!mstream || il < 0 || (size_t) il >= mstream->layers.size() || !mstream->layers[il]) {
+        return 0;
+    }
+    const auto & uses = mstream->layers[il]->expert_uses;
+    if (out) {
+        std::copy_n(uses.begin(), std::min((size_t) std::max(n_max, 0), uses.size()), out);
+    }
+    return (int32_t) uses.size();
+}
+
 int32_t llama_moe_stream_gpu_layers(const llama_model * model, int32_t * out, int32_t n_max) {
     const auto * mstream = model ? model->moe_stream() : nullptr;
 

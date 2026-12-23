@@ -376,6 +376,7 @@ struct llama_moe_stream_layer {
     // halved every MOE_STREAM_LFU_DECAY accesses (vllm-expert-cache does the same every 64 steps) and
     // slot_seg is 0 = probationary, 1 = protected (only slru uses it).
     std::vector<uint64_t> slot_freq;     // [n_slots]  decayed access count
+    std::vector<uint32_t> expert_uses;   // [n_expert] picks since the model was loaded, prompt and reply (llama_moe_stream_get_expert_uses)
     std::vector<uint8_t>  slot_seg;      // [n_slots]  0 = probation, 1 = protected (slru)
     uint64_t              freq_epoch   = 0;       // accesses since the last halving
     std::vector<int32_t>  expert_slot;    // [n_expert] pool slot, or -1 when not resident

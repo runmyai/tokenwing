@@ -1962,7 +1962,8 @@ namespace {
 
 constexpr char     CD_MAGIC[8]   = { 'T', 'K', 'W', 'I', 'N', 'G', 'C', 'D' };
 constexpr char     CD_END[8]     = { 'T', 'K', 'W', 'I', 'N', 'G', 'E', 'N' };
-constexpr size_t   CD_MAX_OPENINGS = 4;    // the shared openings kept
+constexpr size_t   CD_MAX_OPENINGS = 12;   // the shared openings kept per model and settings (e.g. three parts x four thinking levels)
+constexpr size_t   CD_MAX_OPENINGS_ALL = 48;   // and in all
 constexpr uint32_t CD_VERSION    = 8;      // 2: + draft / control-vector / checkpoint / LoRA fields, the body checksum;
                                            // 3: + the second chat-id hash, the model overrides, the draft's flash attention;
                                            // 4: + kind 2 (a chat's "start of message" snapshot) and, in a chat /
@@ -3037,10 +3038,14 @@ void server_cache_disk::save_end(pending & P) {
     }
 
     // only the openings used last stay (the app's rules and the user's skills change them; a thinking level can be a part of them)
-    while (is_open && std::count_if(index.begin(), index.end(), [](const entry & x) { return x.is_open; }) > (long) CD_MAX_OPENINGS) {
+    const auto n_openings = [&](bool all) {
+        return (size_t) std::count_if(index.begin(), index.end(), [&](const entry & x) { return x.is_open && (all || x.usable); });
+    };
+    while (is_open && (n_openings(false) > CD_MAX_OPENINGS || n_openings(true) > CD_MAX_OPENINGS_ALL)) {
+        const bool all = n_openings(false) <= CD_MAX_OPENINGS;   // (another model's or other settings' count only for the total)
         size_t oldest = SIZE_MAX;
         for (size_t i = 0; i < index.size(); i++) {
-            if (index[i].is_open && index[i].name != name && (oldest == SIZE_MAX || index[i].t_write < index[oldest].t_write)) {
+            if (index[i].is_open && (all || index[i].usable) && index[i].name != name && (oldest == SIZE_MAX || index[i].t_write < index[oldest].t_write)) {
                 oldest = i;
             }
         }
@@ -3089,6 +3094,16 @@ bool server_cache_disk::has_opening(const server_tokens & tokens, size_t n, uint
         }
     }
     return false;
+}
+
+void server_cache_disk::openings_used(const server_tokens & tokens) {
+    for (auto & e : index) {
+        if (e.is_open && e.usable && e.n_tokens() <= tokens.size() && e.tokens->get_common_prefix(tokens) == e.n_tokens()) {
+            std::error_code ec;
+            e.t_write = cd_now_us();
+            std::filesystem::last_write_time(std::filesystem::path(dir) / e.name, std::filesystem::file_time_type::clock::now(), ec);
+        }
+    }
 }
 
 bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
@@ -3635,10 +3650,8 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
         const size_t n_tok = toks.size();
         p_new.tokens = std::move(toks);
         prompt = std::move(p_new);
-        if (e.is_open) {   // (used now: the openings used last are kept)
-            std::error_code ec;
-            e.t_write = cd_now_us();
-            std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), ec);
+        if (e.is_open) {
+            openings_used(prompt.tokens);
         }
 
         SRV_INF("cache-disk: restored %s by %s: %zu tokens (%zu shared with the request of %zu), %zu checkpoints (+%u in snapshot files), %.1f MB in %.1f ms (checksum %.1f ms)\n",

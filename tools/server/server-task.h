@@ -58,7 +58,7 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool cache_disk_save = true; // with --cache-disk: false = the request leaves the chat's files on the disk as they are
-    std::string cache_disk_opening; // with --cache-disk: the last words of the part every chat begins with (see "The shared opening")
+    std::vector<std::string> cache_disk_opening; // with --cache-disk: the last words of each part every chat begins with (see "The shared opening")
     bool return_tokens   = false;
     bool return_progress = false;
 
@@ -825,8 +825,11 @@ struct server_cache_disk {
     bool saved_longer(const server_prompt & prompt, const std::string & conv_id, uint64_t lora_hash) const;
 
     // The shared opening: every chat of a client can begin with the same long text (its tools and rules). Its state is saved once,
-    // by itself, and a new chat goes on from it. At most CD_MAX_OPENINGS are kept, the ones used last.
+    // by itself, and a new chat goes on from it. It can have several parts that change apart from each other: a state after each of
+    // them, and a chat goes on from the longest that still fits. At most CD_MAX_OPENINGS per model and settings are kept, the
+    // ones used last (one counts as used when a longer one that begins with it is).
     bool has_opening(const server_tokens & tokens, size_t n, uint64_t lora_hash) const;   // the first n of tokens
+    void openings_used(const server_tokens & tokens);   // the openings that tokens begins with were used now
 
     // the entry that serves the request better than the slot's own content: by chat id its chat file (when it shares more of
     // the request than the slot and >= 25 % of its own tokens), else the longest opening the request begins with, else (unless

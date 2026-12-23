@@ -36,11 +36,12 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("cache_disk_save", params.cache_disk_save))
         ->set_desc("With --cache-disk: when false, the request does not write, replace or delete the chat's saved state or snapshots on the disk (e.g. a request that only evaluates a prompt ahead of time)"));
 
-    add((new field_str("cache_disk_opening"))
+    add((new field_json("cache_disk_opening"))
         ->set_handler([&](field_eval_context & ctx, const json & data) {
-            ctx.params.cache_disk_opening = data.at("cache_disk_opening").get<std::string>();
+            const json & v = data.at("cache_disk_opening");
+            ctx.params.cache_disk_opening = v.is_array() ? v.get<std::vector<std::string>>() : std::vector<std::string>{ v.get<std::string>() };
         })
-        ->set_desc("With --cache-disk: the last words of the part every chat of this client begins with (its tools and instructions). The state after them is saved once and shared: a new chat goes on from it instead of reading that part again"));
+        ->set_desc("With --cache-disk: the last words of the part every chat of this client begins with (its tools and instructions). The state after them is saved once and shared: a new chat goes on from it instead of reading that part again. A list: the last words of each piece of that part, where the pieces can change apart from each other - a state after each, and a chat goes on from the longest one that still fits"));
 
     add((new field_bool("return_tokens", params.return_tokens))
         ->set_desc("Return the raw generated token ids in the `tokens` field"));

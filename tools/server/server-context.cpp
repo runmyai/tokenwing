@@ -643,7 +643,7 @@ struct server_slot {
     std::string chat_id;
     bool        chat_saves = false;   // --cache-disk: that task may write the chat's saved state
 
-    int n_opening = 0;   // --cache-disk: this prompt's first tokens to save as the shared opening once they are read, 0 = none
+    std::vector<int> openings;   // --cache-disk: where this prompt's shared openings end that are to be saved once they are read (rising)
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -3164,7 +3164,7 @@ private:
         SRV_TT("S launch", (long long) task.n_tokens());
         slot.chat_id = task.conv_id;   // "" unless --cache-disk is on and the request names its chat
         slot.chat_saves = task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_child() && task.params.cache_prompt && task.params.cache_disk_save;
-        slot.n_opening  = 0;
+        slot.openings.clear();
 
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
@@ -5621,14 +5621,18 @@ private:
                             slot.prompt.tokens.keep_first(n_past);
                         }
 
-                        // the shared opening, read now and not on the disk yet: the prompt's first call ends with it (a chat that goes
-                        // on in the memory or from its file is past it)
-                        if (cache_disk && slot.chat_saves && n_past == 0 && !slot.task->params.cache_disk_opening.empty() && slot.can_split()) {
-                            const int n = (int) slot.task->tokens.size_up_to_text(slot.task->params.cache_disk_opening, match.piece);
-                            if (n > 0 && n < slot.task->n_tokens() &&
-                                    !cache_disk->has_opening(slot.task->tokens, n, server_cache_disk::lora_hash_of(slot.lora))) {
-                                slot.n_opening = n;
+                        // the shared openings, read now and not on the disk yet: a call of the prompt ends with each (a chat that goes
+                        // on in the memory or from its file is past them; also for a request that leaves its own chat's state alone)
+                        if (cache_disk && !slot.task->is_child() && slot.task->params.cache_prompt && slot.can_split()) {
+                            for (const auto & end : slot.task->params.cache_disk_opening) {
+                                const int n = end.empty() ? 0 : (int) slot.task->tokens.size_up_to_text(end, match.piece);
+                                if (n > n_past && n < slot.task->n_tokens() &&
+                                        !cache_disk->has_opening(slot.task->tokens, n, server_cache_disk::lora_hash_of(slot.lora))) {
+                                    slot.openings.push_back(n);
+                                }
                             }
+                            std::sort(slot.openings.begin(), slot.openings.end());
+                            slot.openings.erase(std::unique(slot.openings.begin(), slot.openings.end()), slot.openings.end());
                         }
 
                         // this is to signal the client that the request has started processing
@@ -5791,8 +5795,8 @@ private:
                         has_mtmd = true;
                     }
 
-                    if (slot.n_opening > 0 && slot.prompt.n_tokens() == slot.n_opening) {
-                        slot.n_opening = 0;
+                    if (!slot.openings.empty() && slot.prompt.n_tokens() == slot.openings.front()) {
+                        slot.openings.erase(slot.openings.begin());
                         cache_disk->save(slot.prompt, slot.ctx_tgt, slot.ctx_dft, slot.id, "", server_cache_disk::lora_hash_of(slot.lora),
                                 ggml_time_us(), true);
                     }
@@ -5831,7 +5835,7 @@ private:
                             /* is_prompt = */ true);
                         slot.prompt.tokens.push_back(cur_tok);
 
-                        if (slot.n_opening > 0 && slot.prompt.n_tokens() == slot.n_opening) {
+                        if (!slot.openings.empty() && slot.prompt.n_tokens() == slot.openings.front()) {
                             break;   // the opening is saved before the next batch
                         }
 
@@ -5932,7 +5936,7 @@ private:
                     slot.cc_keep.clear();
                     // (only when the rest of the prompt fits in this batch: a later batch of the usual loop starts from an empty batch,
                     // so a capped n_batch would make other batches than the usual loop does)
-                    if (!done_first && slot.n_opening == 0 && call_ckpt_ok(slot) && input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL &&
+                    if (!done_first && slot.openings.empty() && call_ckpt_ok(slot) && input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL &&
                             batch.size() + (slot.task->n_tokens() - slot.prompt.n_tokens()) <= n_batch) {
                         bool    ck_empty = slot.prompt.checkpoints.empty() && !do_checkpoint;
                         int64_t ck_last  = do_checkpoint ? (int64_t) n_tokens_start :

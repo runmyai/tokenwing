@@ -379,8 +379,11 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
     snapshots, only a state the request goes on from counts.
 - **The shared opening** (the request field `cache_disk_opening`): the last words of the part every chat of a client begins with,
   e.g. the end of its instructions. The first chat that reads this part saves the state right after it (`open-<hash>.state`), and a
-  new chat goes on from there instead of reading the part again. The 4 openings used last are kept. When the words are not in the
-  prompt the field does nothing; when they end inside a token, the opening ends before that token.
+  new chat goes on from there instead of reading the part again. A list gives the last words of each piece of that part, for
+  pieces that change apart from each other (tools and rules, then a list of skills, then the user's own instructions): a state is
+  saved after each, and a new chat goes on from the longest one that still fits. The 12 openings used last are kept per model and
+  settings (48 in all). When the words are not in the prompt they do nothing; when they end inside a token, the opening ends
+  before that token. A request with `cache_disk_save` false saves them too: with `n_predict` 0 it makes them ahead of time.
 - **Refused states:** each file starts with a header holding a format version, the model's fingerprint (the size of the model
   files and a hash of the GGUF header), a draft model's fingerprint, and the settings that change a state's bytes or meaning
   (KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control

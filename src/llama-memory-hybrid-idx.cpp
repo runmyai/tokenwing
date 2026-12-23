@@ -2440,6 +2440,7 @@ void llama_memory_hybrid_idx::kvc_edit(llama_seq_id seq_id, llama_pos p0, int ok
     }
     if (ok != 0) {
         cut = 0;   // emptied, or its rows are no longer its own: every block goes
+        kvc_ssd_card_from = 0;   // (none is left on the drive alone)
     }
     if (cut != UINT32_MAX) {
         kvc_free_from(cut);

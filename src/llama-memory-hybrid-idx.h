@@ -338,6 +338,9 @@ public:
         if (!kvc_ssd) {
             return false;
         }
+        if (kvc_ssd_card_from > 0) {
+            return true;   // (a restored chat: its named blocks stayed on the drive, however empty the card is)
+        }
         llama_pos n = 0;   // (the longest sequence's tokens after the call; a block leaves the card only once the card is full)
         for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
             n = std::max(n, seq_pos_max(s) + 1);

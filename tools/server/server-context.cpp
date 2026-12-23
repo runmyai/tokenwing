@@ -351,6 +351,14 @@ static server_cache_disk::config server_cache_disk_config(const common_params & 
     }
 
     c.n_ctx      = llama_n_ctx(ctx);
+    {   // (a model with long and short rotation factors picks them by the context's length)
+        const llama_model * model = llama_get_model(ctx);
+        char arch[64] = {}, val[32] = {};
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            llama_model_meta_val_str(model, (std::string(arch) + ".rope.scaling.original_context_length").c_str(), val, sizeof(val)) > 0) {
+            c.n_ctx_rope = (uint32_t) strtoul(val, nullptr, 10);
+        }
+    }
     c.type_k     = (int32_t) params.cache_type_k;
     c.type_v     = (int32_t) params.cache_type_v;
     c.n_seq      = llama_n_seq_max(ctx);

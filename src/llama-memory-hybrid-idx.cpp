@@ -608,7 +608,7 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                 if (named) {
                     io.read(kh + 3, 2*sizeof(uint32_t));
                 }
-                if ((kh[0] != LLAMA_KVC_STATE_TAG && !named) || kh[1] != kvc.size() || kh[2] != kvc_ram_rows ||
+                if ((kh[0] != LLAMA_KVC_STATE_TAG && !named) || kh[1] != kvc.size() ||   // (kh[2], the saved context's length, may differ)
                         (named && (!kv_store || !kv_store->card() || kh[3] != kv_store->seg_blocks() || kh[4] != kv_store->seg_bytes()))) {
                     throw std::runtime_error("the state has no card cache rows of this shape");
                 }

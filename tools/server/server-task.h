@@ -727,7 +727,7 @@ struct server_cache_disk {
         uint64_t draft_hash  = 0;
         uint64_t ctrl_hash   = 0;   // the control vectors (file + strength) and their layer range; 0 = none
         uint64_t ovr_hash    = 0;   // the model overrides that change a state: RoPE / YaRN settings, --override-kv
-        uint32_t n_ctx       = 0;
+        uint32_t n_ctx       = 0;   // (may differ: a state holds only the chat's own cells; see fits() and diff())
         int32_t  type_k      = -1;
         int32_t  type_v      = -1;
         int32_t  type_k_dft  = -1;  // the draft context's KV types (-1 = no draft context)
@@ -747,6 +747,12 @@ struct server_cache_disk {
         // not written: this server's sizes under the default rule (what a format-5 file was saved with: no build of ours
         // set LLAMA_ATTN_ROT_DISABLE), compared with a format-5 file's -2
         int32_t  rot_k_def = -1, rot_v_def = -1, rot_k_dft_def = -1, rot_v_dft_def = -1;
+
+        // not written: from this context length on the model rotates by other factors (0 = never)
+        uint32_t n_ctx_rope = 0;
+
+        uint32_t n_ctx_seq() const { return kv_unified || n_seq == 0 ? n_ctx : n_ctx/n_seq; }
+        bool fits(uint64_t n_tokens) const { return n_tokens <= n_ctx_seq(); }   // a saved state's cells have room here
 
         bool operator==(const config & o) const;
         std::string diff(const config & o) const;   // the first field that differs, for the refusal log

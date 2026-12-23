@@ -585,6 +585,26 @@ static void test_server_queue_cancel_pending(testing & t) {
     t.assert_true("cleared at the end", !q.cancel_pending_for(13));
 }
 
+// a saved state goes on at another context size when it fits, unless the model rotates differently there
+static void test_cache_disk_config(testing & t) {
+    server_cache_disk::config a;
+    a.n_ctx = 65536;
+    a.n_seq = 1;
+    server_cache_disk::config b = a;
+    b.n_ctx = 8192;
+    t.assert_true("another context size is no difference", a == b && b == a);
+    t.assert_true("fits up to the context", b.fits(8192) && !b.fits(8193) && a.fits(8193));
+    b.n_ctx_rope = 32768;   // (only the server knows it, not the file: either side may be the file)
+    t.assert_true("other rotation factors are", !(a == b) && !(b == a) && !b.diff(a).empty());
+    b.n_ctx = 40000;
+    t.assert_true("but not on the same side of them", a == b && b == a);
+    a.n_seq = 2;
+    t.assert_true("with two sequences each has its share", a.fits(32768) && !a.fits(32769));
+    b = a;
+    b.type_k = 8;
+    t.assert_true("another cache type still is", !(a == b));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -605,6 +625,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",   test_server_pipe);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("cache_disk_config",   test_cache_disk_config);
     t.test("server_queue_cancel", test_server_queue_cancel_pending);
 
     return t.summary();

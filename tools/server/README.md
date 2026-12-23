@@ -383,8 +383,9 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
   prompt the field does nothing; when they end inside a token, the opening ends before that token.
 - **Refused states:** each file starts with a header holding a format version, the model's fingerprint (the size of the model
   files and a hash of the GGUF header), a draft model's fingerprint, and the settings that change a state's bytes or meaning
-  (context size, KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control
-  vectors, `--ctx-checkpoints`, the state format); the LoRA set a state was made with is kept per file. A checksum over the
+  (KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control
+  vectors, `--ctx-checkpoints`, the state format); the context size may be another one as long as the state fits it (and, for
+  a model with rotation factors of its own above some length, both sizes are on the same side of it); the LoRA set a state was made with is kept per file. A checksum over the
   rest of the file is checked before a restore. A file saved under another model or other settings, a truncated or damaged
   one, is refused with a log line and left in place; the request is then processed from its text. The server never stops on
   a bad file.

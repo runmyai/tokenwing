@@ -2447,7 +2447,9 @@ std::string server_cache_disk::config::diff(const config & o) const {
     if (draft_bytes != o.draft_bytes || draft_hash != o.draft_hash) return "another draft model";
     if (ctrl_hash   != o.ctrl_hash)   return "other control vectors";
     if (ovr_hash    != o.ovr_hash)    return "other model overrides (RoPE / YaRN / --override-kv)";
-    if (n_ctx       != o.n_ctx)       return string_format("n_ctx %u, this server %u", o.n_ctx, n_ctx);
+    if (const uint32_t at = std::max(n_ctx_rope, o.n_ctx_rope); at > 0 && (n_ctx_seq() > at) != (o.n_ctx_seq() > at)) {
+        return string_format("n_ctx %u, this server %u: the model rotates by other factors above %u", o.n_ctx, n_ctx, at);
+    }
     if (type_k      != o.type_k)      return string_format("K cache type %d, this server %d", o.type_k, type_k);
     if (type_v      != o.type_v)      return string_format("V cache type %d, this server %d", o.type_v, type_v);
     if (type_k_dft  != o.type_k_dft)  return string_format("draft K cache type %d, this server %d", o.type_k_dft, type_k_dft);
@@ -2560,6 +2562,8 @@ bool server_cache_disk::read_header(const std::string & path, entry & e, bool wi
                 e.why = "its kind does not match its name";
             } else if (!(h.cfg == cfg)) {
                 e.why = "saved under other settings: " + cfg.diff(h.cfg);
+            } else if (!cfg.fits(h.n_tokens)) {
+                e.why = string_format("%llu tokens, more than this server's context of %u", (unsigned long long) h.n_tokens, cfg.n_ctx_seq());
             } else if (e.is_snap) {
                 // The snapshot's position, memory range and prefix hash open its (hashed) body
                 int64_t sn = 0; int32_t pmin = 0, pmax = 0; uint64_t ph = 0;
@@ -3473,7 +3477,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
             if (hdr && cd_version_ok(h.version) && h.total != fsize) {
                 why       = "its size changed since it was indexed (replaced or being written)";
                 transient = true;
-            } else if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || h.kind != e.kind() ||
+            } else if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || !cfg.fits(h.n_tokens) || h.kind != e.kind() ||
                        h.lora_hash != e.lora_hash ||
                        (e.is_chat && (h.chat_hash != fnv1a(conv_id.data(), conv_id.size()) || h.chat_check != chat_check_of(conv_id)))) {
                 why = "the header no longer matches (changed on disk, another chat or other settings)";
@@ -4279,7 +4283,7 @@ bool server_cache_disk::read_snapshot(size_t i, const std::string & conv_id, com
             cd_reader r { f, fsize };
             cd_header h;
             const bool hdr = cd_get_header(r, h);
-            if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || h.kind != 2u || h.total != fsize || h.lora_hash != e.lora_hash ||
+            if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || !cfg.fits(h.n_tokens) || h.kind != 2u || h.total != fsize || h.lora_hash != e.lora_hash ||
                 h.chat_hash != fnv1a(conv_id.data(), conv_id.size()) || h.chat_check != chat_check_of(conv_id)) {
                 why = "the header no longer matches (changed on disk, truncated, another chat or other settings)";
             } else {

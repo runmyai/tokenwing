@@ -281,7 +281,8 @@ private:
     // a sequence's n K / V rows of one layer in rank order (K, then V), from the card, RAM and the ring: emit(ptr, bytes) in
     // pieces; and the other way (a restore: the first blocks into RAM slots, the rest into card slots, the ring refilled)
     // (ranks [r0, n): r0 a whole number of blocks)
-    void kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n, const std::function<void(const void *, size_t)> & emit, uint32_t r0 = 0) const;
+    void kvc_rows(const kvc_layer & x, llama_seq_id s, uint32_t n, const std::function<void(const void *, size_t)> & emit, uint32_t r0 = 0,
+                     bool from_store = false) const;   // from_store: the KV store's copy of a block where it holds it
     void kvc_put(const kvc_layer & x, llama_seq_id s, uint32_t n, llama_io_read_i & io);
     void kvc_place(const kvc_layer & x, int kv, uint32_t n, uint32_t r0, uint32_t cnt, const uint8_t * src, std::vector<uint8_t> & ring) const;
     void kvc_put_end(const kvc_layer & x, uint32_t n, std::vector<uint8_t> * ring);   // (ring[2]: K, V)

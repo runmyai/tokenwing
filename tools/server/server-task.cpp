@@ -3209,14 +3209,11 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
         cd_put_header(w, h);
         w.hashing = true;
         if (packed.empty()) {
-            for (size_t i = 0; i < n_tok;) {   // (in pieces: the list is not one buffer from outside)
-                llama_token buf[4096];
-                size_t n = 0;
-                while (n < 4096 && i < n_tok) {
-                    buf[n++] = prompt.tokens[i++];
-                }
-                w.bytes(buf, n*sizeof(llama_token));
+            llama_tokens ids(n_tok);
+            for (size_t i = 0; i < n_tok; i++) {
+                ids[i] = prompt.tokens[i];
             }
+            w.bytes(ids.data(), n_tok*sizeof(llama_token));   // (one call: the checksum goes over each call's bytes, and it is read as one)
         } else {
             w.put<uint64_t>(packed.size());
             w.bytes(packed.data(), packed.size());

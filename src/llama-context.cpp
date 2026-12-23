@@ -5468,6 +5468,8 @@ public:
         return size_written;
     }
 
+    bool counts_only() const override { return true; }
+
 private:
     const bool skip_tensors;
 

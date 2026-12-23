@@ -5468,6 +5468,8 @@ public:
         return size_written;
     }
 
+    bool counts_only() const override { return true; }
+
 private:
     const bool skip_tensors;
 
@@ -7406,7 +7408,11 @@ bool llama_save_session_file(llama_context * ctx, const char * path_session, con
 
 // Returns the *actual* size of the state.
 // Intended to be used when saving to state to a buffer.
+// (the size is measured by writing the state into nothing: like a real write it needs the device's work done, e.g. the KV blocks
+// the last call made, which the KV store takes over at a synchronize)
 size_t llama_state_get_size(llama_context * ctx) {
+    ctx->synchronize();
+
     return ctx->state_get_size();
 }
 
@@ -7458,6 +7464,8 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
 }
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    ctx->synchronize();
+
     return ctx->state_seq_get_size(seq_id, flags);
 }
 

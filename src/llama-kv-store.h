@@ -2,6 +2,7 @@
 
 #include "llama.h"
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <map>
@@ -109,6 +110,12 @@ public:
     // tmp: scratch aligned to 4096 of at least read_tmp_bytes(n) bytes. False: not held (never for a committed block after barrier())
     bool read_blocks(size_t li, uint32_t b, uint32_t n, uint8_t * dk, uint8_t * dv, uint8_t * tmp) const;
     size_t read_tmp_bytes(uint32_t n_blocks) const;
+    // block b of sequence 0 is held whole (every layer copied; after barrier())
+    bool holds(uint32_t b) const {
+        const auto & segs = seqs_[0].segs;
+        const uint32_t i = b/p_.seg_blocks, j = b % p_.seg_blocks;
+        return i < segs.size() && j < segs[i].present.size() && segs[i].present[j];
+    }
     // a segment's bytes (seg_bytes()): layers[li]'s K rows and V rows of all its blocks, each in rank order
     void unpack_layer(const uint8_t * seg, size_t li, uint8_t * dk, uint8_t * dv) const { unpack(seg + lay_off_[li], li, 0, p_.seg_blocks, dk, dv); }
     // after a restore placed seq's first names.size() segments' blocks: they are held, named and committed (nothing copied again)
@@ -211,7 +218,8 @@ private:
     mutable std::mutex     fd_mtx_;    // the named files open for reads (read_rows), closed when the name goes
     mutable std::map<name_t, intptr_t> fds_;
     std::map<name_t, int>  refs_;      // the store's own named files: how many of its segments use each (0 = removed)
-    std::vector<name_t>    adopted_;   // names adopt() linked in that no segment took (removed at the end)
+    std::vector<name_t>    adopted_;   // names adopt() brought for a restore that no segment took yet (what is left goes at the end)
+    bool is_adopted(const name_t & nm) const { return std::find(adopted_.begin(), adopted_.end(), nm) != adopted_.end(); }
 
     // main thread only: blocks committed and not handed over yet, and per sequence the blocks committed since they last
     // changed (a block is handed over once: a layer-major prompt commits each block on every pass over its ubatch)

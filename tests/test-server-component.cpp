@@ -182,6 +182,94 @@ static void test_server_tokens_common_text_prefix(testing & t) {
     t.assert_equal("identical lists", P(4, 4), str(prefix({6, 1, 2, 5}, {6, 1, 2, 5})));
 }
 
+// White space at the edge of a reply or its thinking, which the chat template trims, is kept as the memory has it.
+static void test_server_tokens_common_text_prefix_space(testing & t) {
+    // 5 and 6 special (a message's end, the thinking's end)
+    const std::map<llama_token, std::string> vocab = {
+        {1, "Men"}, {2, " Men"}, {3, " Walk"}, {4, "\n"}, {5, "<|im_end|>"}, {6, "</think>"}, {7, "user"}, {8, "\n\n"}, {9, "Hi"}, {10, " "}, {11, "Walk"},
+    };
+    const auto piece   = [&](llama_token tok) { return vocab.at(tok); };
+    const auto special = [](llama_token tok) { return tok == 5 || tok == 6; };
+    const auto run = [&](llama_tokens a, llama_tokens b) {
+        const server_tokens sa(a, false);
+        const server_tokens sb(b, false);
+        const auto p = sa.get_common_text_prefix(sb, sa.get_common_prefix(sb), piece, special);
+        return std::to_string(p.first) + "," + std::to_string(p.second);
+    };
+    t.assert_equal("a space before the reply",       std::string("4,4"), run({6, 2, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("a space of its own before it",   std::string("5,4"), run({6, 10, 1, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("line breaks before it",          std::string("6,4"), run({6, 4, 8, 1, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("a line break after it",          std::string("5,4"), run({6, 1, 3, 4, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("other line breaks after it",     std::string("4,4"), run({6, 1, 8, 5}, {6, 1, 4, 5, 4, 7}));
+    t.assert_equal("the thinking, then the reply",   std::string("7,5"), run({9, 8, 6, 2, 3, 4, 5}, {9, 6, 1, 3, 5, 4, 7}));
+    t.assert_equal("an empty reply",                 std::string("3,2"), run({6, 8, 5}, {6, 5, 4, 7}));
+    t.assert_equal("the memory ends in a line break", std::string("4,3"), run({6, 1, 3, 4}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("the memory ends at the message's end: the line break after it stays new", std::string("4,4"), run({6, 2, 3, 5}, {6, 1, 3, 5, 4, 7}));
+    t.assert_equal("white space inside the text counts", std::string("2,2"), run({6, 1, 3, 5}, {6, 1, 11, 5, 4}));
+    t.assert_equal("another text after the space",   std::string("1,1"), run({6, 2, 3, 5}, {6, 9, 3, 5, 4}));
+    t.assert_equal("another special token",          std::string("2,2"), run({6, 1, 4, 5}, {6, 1, 6, 4}));
+}
+
+// How much of a request a memory holds: one place cut differently must not make all after it look new.
+static void test_server_tokens_match(testing & t) {
+    const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}, {8, "</r>"}, {9, "</r>\n"}};
+    server_tokens_match match;
+    match.piece   = [&](llama_token tok) { return vocab.at(tok); };
+    match.special = [](llama_token tok) { return tok == 5; };
+    const auto str = [](std::pair<size_t, size_t> p) { return std::to_string(p.first) + "," + std::to_string(p.second); };
+    llama_tokens a = {6, 1, 2}, b = {6, 3};
+    for (int i = 0; i < 1000; ++i) { a.push_back(4); b.push_back(4); }
+    b.push_back(7);
+    const server_tokens sa(a, false), sb(b, false);
+    t.assert_equal("by text", std::string("1003,1002"), str(match(sa, sb)));
+    t.assert_equal("by id only", std::string("1,1"), str(server_tokens_match()(sa, sb)));
+    t.assert_equal("the request is shorter", std::string("3,2"), str(match(sa, server_tokens(llama_tokens{6, 3}, false))));
+
+    // a state that can only be continued
+    t.assert_equal("goes on",       (size_t) 10, server_state_serves({12, 10}, 12, 40, false, -1));
+    t.assert_equal("goes back",     (size_t)  0, server_state_serves({11, 10}, 12, 40, false, -1));
+    t.assert_equal("can be cut",    (size_t) 10, server_state_serves({11, 10}, 12, 40, true, -1));
+    t.assert_equal("a cut reply",   (size_t) 10, server_state_serves({10, 10}, 12, 10, false, 8));
+    t.assert_equal("before it",     (size_t)  0, server_state_serves({7, 7}, 12, 7, false, 8));
+
+    t.assert_equal("up to a text",          (size_t) 3, server_tokens(llama_tokens{6, 4, 8, 7}, false).size_up_to_text("asked</r>", match.piece));
+    t.assert_equal("inside a token: before it", (size_t) 2, server_tokens(llama_tokens{6, 4, 9, 7}, false).size_up_to_text("asked</r>", match.piece));
+    t.assert_equal("no such text",          (size_t) 0, server_tokens(llama_tokens{6, 4, 7}, false).size_up_to_text("asked</r>", match.piece));
+}
+
+// The same with a picture after the difference: the same picture in both is stepped over, another one is not.
+static void test_server_tokens_common_text_prefix_media(testing & t) {
+    const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}};
+    const auto piece   = [&](llama_token tok) { return vocab.at(tok); };
+    const auto special = [](llama_token tok) { return tok == 5; };
+    mtmd::input_chunks chunks(mtmd_test_create_input_chunks());
+    const mtmd_input_chunk * img = chunks[1];
+    const size_t n_img = mtmd_input_chunk_get_n_tokens(img);
+    const auto list = [&](llama_tokens a, int n_media, llama_tokens b) {
+        server_tokens st(a, true);
+        for (int i = 0; i < n_media; ++i) { st.push_back(img); }
+        for (llama_token x : b) { st.push_back(x); }
+        return st;
+    };
+    const auto str = [](size_t a, size_t b) { return std::to_string(a) + "," + std::to_string(b); };
+    const auto run = [&](const server_tokens & a, const server_tokens & b) {
+        const auto p = a.get_common_text_prefix(b, a.get_common_prefix(b), piece, special);
+        return str(p.first, p.second);
+    };
+    // the memory: the reply as written, a picture, the next reply; the request: the same text, one new message
+    const server_tokens mem = list({6, 1, 2, 5}, 1, {4, 5});
+    const server_tokens req = list({6, 3, 5}, 1, {4, 5, 7});
+    t.assert_equal("one picture after the difference", str(mem.size(), req.size() - 1), run(mem, req));
+    t.assert_equal("no difference, one picture", str(6 + n_img, 6 + n_img), run(list({6, 1, 2, 5}, 1, {4, 5}), list({6, 1, 2, 5}, 1, {4, 5, 7})));
+    t.assert_equal("two pictures", str(5 + 2 * n_img, 4 + 2 * n_img), run(list({6, 1, 2, 5}, 2, {5}), list({6, 3, 5}, 2, {5, 7})));
+    t.assert_equal("text where the memory has a picture", str(4, 3), run(mem, list({6, 3, 5}, 0, {4, 5, 7})));
+    // a read from zero after it: what the memory holds then, and the next request
+    const auto p = mem.get_common_text_prefix(req, mem.get_common_prefix(req), piece, special);
+    const server_tokens mem2 = mem.spliced(p.first, req, p.second);
+    const server_tokens req2 = list({6, 3, 5}, 1, {4, 5, 7, 4});
+    t.assert_equal("the next request", str(mem2.size(), req2.size() - 1), run(mem2, req2));
+}
+
 static void test_server_tokens(testing & t) {
     t.test("basic",         test_server_tokens_basic);
     t.test("pos",           test_server_tokens_pos);
@@ -190,6 +278,9 @@ static void test_server_tokens(testing & t) {
     t.test("serialize",     test_server_tokens_serialize);
     t.test("clone",         test_server_tokens_clone);
     t.test("common_text_prefix", test_server_tokens_common_text_prefix);
+    t.test("common_text_prefix_space", test_server_tokens_common_text_prefix_space);
+    t.test("match", test_server_tokens_match);
+    t.test("common_text_prefix_media", test_server_tokens_common_text_prefix_media);
 }
 
 //
@@ -494,6 +585,26 @@ static void test_server_queue_cancel_pending(testing & t) {
     t.assert_true("cleared at the end", !q.cancel_pending_for(13));
 }
 
+// a saved state goes on at another context size when it fits, unless the model rotates differently there
+static void test_cache_disk_config(testing & t) {
+    server_cache_disk::config a;
+    a.n_ctx = 65536;
+    a.n_seq = 1;
+    server_cache_disk::config b = a;
+    b.n_ctx = 8192;
+    t.assert_true("another context size is no difference", a == b && b == a);
+    t.assert_true("fits up to the context", b.fits(8192) && !b.fits(8193) && a.fits(8193));
+    b.n_ctx_rope = 32768;   // (only the server knows it, not the file: either side may be the file)
+    t.assert_true("other rotation factors are", !(a == b) && !(b == a) && !b.diff(a).empty());
+    b.n_ctx = 40000;
+    t.assert_true("but not on the same side of them", a == b && b == a);
+    a.n_seq = 2;
+    t.assert_true("with two sequences each has its share", a.fits(32768) && !a.fits(32769));
+    b = a;
+    b.type_k = 8;
+    t.assert_true("another cache type still is", !(a == b));
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -514,6 +625,7 @@ int main(int argc, char ** argv) {
     t.test("server_pipe",   test_server_pipe);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("cache_disk_config",   test_cache_disk_config);
     t.test("server_queue_cancel", test_server_queue_cancel_pending);
 
     return t.summary();

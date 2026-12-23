@@ -1667,7 +1667,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             spill->src[9] = kvc->v_pool;
             qwen4exp_kvc_params(spill, inp_kpool->mctx->get_mem_idx(), 5);
             qwen4exp_kvc_mail(spill, kvc);
-            spill->op_params[10] = inp_kpool->kvc_mode;   // (the KV on the SSD: 1 a reply step - into the card; 2 a prompt - none)
+            // (the KV on the SSD, where its store finds a new block: 1 in its card slot; 2 in the layer image - only in a layer-by-layer
+            // call, which hands each layer over before the next one fills the image; a graph of all layers has them share it)
+            spill->op_params[10] = inp_kpool->kvc_mode == 2 && !inp_kpool->kvc_lm ? 1 : inp_kpool->kvc_mode;
             static_assert(sizeof(kvc->where) <= 2*sizeof(int32_t), "op params 8-9 hold a pointer");
             memcpy(&spill->op_params[8], &kvc->where, sizeof(kvc->where));   // (the slot each block gets, for the KV store)
             cb(spill, "kvc_home", il);

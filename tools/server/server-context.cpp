@@ -4347,6 +4347,23 @@ private:
                         // act on the live slot mid generation, never defer
                         common_sampler_reasoning_budget_force(slot->smpl.get());
                         res->success = true;
+                    } else if (task.params.control_action == "finish") {
+                        // The reply ends here as at a limit: its client gets every word written so far, so what it has is
+                        // what the memory holds (a cancelled request loses the words written since its last result, and a
+                        // memory that cannot go back then reads the whole chat again).
+                        if (!keep_next_word(*slot)) {
+                            res->success = false;
+                            res->message = "no reply is being written yet";
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                        slot->stop           = STOP_TYPE_LIMIT;
+                        slot->has_next_token = false;
+                        slot->print_timings();
+                        send_final_response(*slot);
+                        cache_disk_save(*slot);
+                        slot->release();
+                        res->success = true;
                     } else {
                         res->success = false;
                         res->message = "unknown control action";
@@ -7570,7 +7587,7 @@ void server_routes::init_routes() {
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (action != "reasoning_end") {
+        if (action != "reasoning_end" && action != "finish") {
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }

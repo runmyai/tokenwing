@@ -724,7 +724,9 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
                         fds_.erase(it);
                     }
                 }
-                llama_os_file_remove(pool_path(old).c_str());
+                if (!is_adopted(old)) {
+                    llama_os_file_remove(pool_path(old).c_str());
+                }
             }
         }
         refs_[nm]++;
@@ -810,7 +812,9 @@ void llama_kv_store::release(segment & sg) {
                     fds_.erase(it);
                 }
             }
-            llama_os_file_remove(pool_path(sg.name).c_str());
+            if (!is_adopted(sg.name)) {   // (the restore that is about to start names it too: chats with the same beginning)
+                llama_os_file_remove(pool_path(sg.name).c_str());
+            }
         }
     }
 }
@@ -938,8 +942,10 @@ bool llama_kv_store::adopt(const std::string & dir) {
         }
         const name_t nm = { (uint64_t) a, (uint64_t) b };
         const std::string to = pool_path(nm);
-        if (refs_.count(nm) == 0 && !std::filesystem::exists(to, ec)) {
+        if (!std::filesystem::exists(to, ec)) {
             ok = kvs_link(e.path().string(), to) && ok;
+        }
+        if (!is_adopted(nm)) {   // (also one a sequence holds now: the restore drops that sequence before it takes the names)
             adopted_.push_back(nm);
         }
     }

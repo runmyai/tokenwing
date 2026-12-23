@@ -476,7 +476,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 static constexpr uint32_t LLAMA_IDX_STATE_TAG = 0x31425049; // "IPB1"
 static constexpr uint32_t LLAMA_KVC_STATE_TAG = 0x3143564b; // "KVC1"
 // with the KV store: the complete segments by the names of their files in the store's directory, the rest's rows as in KVC1
-static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3243564b; // "KVC2"
+// (was "KVC2": segments written before may hold a short prompt's blocks with another layer's rows, so states that name
+// them are not restored)
+static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3343564b; // "KVC3"
 static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay);
 
 // complete pools of sequence s in the attention cache: its cells in sequence order, kpool at a time

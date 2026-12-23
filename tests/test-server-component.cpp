@@ -210,6 +210,33 @@ static void test_server_tokens_common_text_prefix_space(testing & t) {
     t.assert_equal("another special token",          std::string("2,2"), run({6, 1, 4, 5}, {6, 1, 6, 4}));
 }
 
+// How much of a request a memory holds: one place cut differently must not make all after it look new.
+static void test_server_tokens_match(testing & t) {
+    const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}, {8, "</r>"}, {9, "</r>\n"}};
+    server_tokens_match match;
+    match.piece   = [&](llama_token tok) { return vocab.at(tok); };
+    match.special = [](llama_token tok) { return tok == 5; };
+    const auto str = [](std::pair<size_t, size_t> p) { return std::to_string(p.first) + "," + std::to_string(p.second); };
+    llama_tokens a = {6, 1, 2}, b = {6, 3};
+    for (int i = 0; i < 1000; ++i) { a.push_back(4); b.push_back(4); }
+    b.push_back(7);
+    const server_tokens sa(a, false), sb(b, false);
+    t.assert_equal("by text", std::string("1003,1002"), str(match(sa, sb)));
+    t.assert_equal("by id only", std::string("1,1"), str(server_tokens_match()(sa, sb)));
+    t.assert_equal("the request is shorter", std::string("3,2"), str(match(sa, server_tokens(llama_tokens{6, 3}, false))));
+
+    // a state that can only be continued
+    t.assert_equal("goes on",       (size_t) 10, server_state_serves({12, 10}, 12, 40, false, -1));
+    t.assert_equal("goes back",     (size_t)  0, server_state_serves({11, 10}, 12, 40, false, -1));
+    t.assert_equal("can be cut",    (size_t) 10, server_state_serves({11, 10}, 12, 40, true, -1));
+    t.assert_equal("a cut reply",   (size_t) 10, server_state_serves({10, 10}, 12, 10, false, 8));
+    t.assert_equal("before it",     (size_t)  0, server_state_serves({7, 7}, 12, 7, false, 8));
+
+    t.assert_equal("up to a text",          (size_t) 3, server_tokens(llama_tokens{6, 4, 8, 7}, false).size_up_to_text("asked</r>", match.piece));
+    t.assert_equal("inside a token: before it", (size_t) 2, server_tokens(llama_tokens{6, 4, 9, 7}, false).size_up_to_text("asked</r>", match.piece));
+    t.assert_equal("no such text",          (size_t) 0, server_tokens(llama_tokens{6, 4, 7}, false).size_up_to_text("asked</r>", match.piece));
+}
+
 // The same with a picture after the difference: the same picture in both is stepped over, another one is not.
 static void test_server_tokens_common_text_prefix_media(testing & t) {
     const std::map<llama_token, std::string> vocab = {{1, "\""}, {2, "She"}, {3, "\"She"}, {4, " asked"}, {5, "<|im_end|>"}, {6, "hi"}, {7, " told"}};
@@ -252,6 +279,7 @@ static void test_server_tokens(testing & t) {
     t.test("clone",         test_server_tokens_clone);
     t.test("common_text_prefix", test_server_tokens_common_text_prefix);
     t.test("common_text_prefix_space", test_server_tokens_common_text_prefix_space);
+    t.test("match", test_server_tokens_match);
     t.test("common_text_prefix_media", test_server_tokens_common_text_prefix_media);
 }
 

@@ -227,6 +227,8 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
@@ -261,6 +263,10 @@ public:
     // text and media (see get_common_text_prefix); the media are `b`'s, so a memory's placeholders never get into a request.
     server_tokens spliced(size_t n, const server_tokens & b, size_t from) const;
 
+    // How many of the first tokens hold the text up to the end of the first `mark` in it (0 = no such text before the first
+    // media). When `mark` ends inside a token, the count stops before that token.
+    size_t size_up_to_text(const std::string & mark, const std::function<std::string(llama_token)> & piece) const;
+
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
 
@@ -268,6 +274,22 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+};
+
+// How much of a request a memory or a saved state holds: {its tokens, the request's tokens} they share from the start. By token
+// id, and where the ids part by the text (server_tokens::get_common_text_prefix): a reply as the model wrote it and the same
+// text tokenized again can be cut differently, and one such place early in a long chat must not make all after it look new.
+struct server_tokens_match {
+    std::function<std::string(llama_token)> piece;     // empty = by token id only
+    std::function<bool(llama_token)>        special;
+
+    std::pair<size_t, size_t> operator()(const server_tokens & mem, const server_tokens & req) const {
+        const size_t n = mem.get_common_prefix(req);
+        if (!piece || n >= mem.size() || n >= req.size()) {
+            return { n, n };
+        }
+        return mem.get_common_text_prefix(req, n, piece, special);
+    }
 };
 
 

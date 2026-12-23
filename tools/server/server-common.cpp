@@ -883,6 +883,13 @@ std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tok
         return !at_end;
     };
     while (true) {
+        // at a common point the same token in both is the same text: stepped over without its text
+        if (ta.empty() && tb.empty() && i < tokens.size() && j < b.tokens.size() && tokens[i] == b.tokens[j] && is_text(tokens[i])) {
+            edge = edge && is_space(piece(tokens[i]));
+            best_i = ++i;
+            best_j = ++j;
+            continue;
+        }
         if (ta.size() <= tb.size()) {
             if (i >= tokens.size()) {
                 step_special();
@@ -973,6 +980,29 @@ server_tokens server_tokens::spliced(size_t n, const server_tokens & b, size_t f
         }
     }
     return out;
+}
+
+size_t server_tokens::size_up_to_text(const std::string & mark, const std::function<std::string(llama_token)> & piece) const {
+    if (mark.empty()) {
+        return 0;
+    }
+    std::string text;
+    std::vector<size_t> ends;   // where each token's text ends
+    for (size_t i = 0; i < tokens.size() && tokens[i] != LLAMA_TOKEN_NULL; ++i) {
+        const size_t from = text.size() >= mark.size() ? text.size() - mark.size() + 1 : 0;
+        text += piece(tokens[i]);
+        ends.push_back(text.size());
+        const size_t at = text.find(mark, from);
+        if (at != std::string::npos) {
+            const size_t end = at + mark.size();
+            size_t n = ends.size();
+            while (n > 0 && ends[n - 1] > end) {
+                --n;
+            }
+            return n;
+        }
+    }
+    return 0;
 }
 
 server_tokens server_tokens::clone() const {

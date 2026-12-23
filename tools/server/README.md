@@ -350,7 +350,13 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
   - **Without the header**, the file is `prefix-<hash of the tokens>.state`, with the RAM prompt cache's rules: a prompt that a
     saved prefix state already contains is not saved again, and saved prefix states it contains are deleted.
   - File names are always hashes, never text from a request.
-  - A prompt with media (images, audio) is not saved; text prompts are, also when a multimodal projector is loaded.
+  - A prompt with media (images, audio) keeps the media's ids and sizes, not their data: a request brings its own media, and
+    another picture in the same place is read again.
+  - **The next request does not wait for the drive:** the state is copied out of the context and written, then the flush to the
+    drive, the rename and the size limit run in the background. The saved file is checked afterwards (its size, every KV piece it
+    names); an incomplete one is never restored.
+  - **When the server ends or sleeps,** a chat whose file is not its latest state is saved once more (a save that failed, a request
+    that was stopped, a reply being written).
 - **Size limit:** `--cache-disk-gb` (default 8). When a save does not fit, entries are deleted - the one written longest ago
   first, whatever its kind - once the new file is fully written (so a failed write deletes nothing; during a save the
   directory can briefly hold the limit plus that one state, the temp file). Entries of chats that are not pinned (saved states,
@@ -368,6 +374,13 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
   - Before a file is read, the slot's own context snapshots are freed (they belong to the content the file replaces, whose
     state was saved after its reply), so they and the file's buffers are never in RAM together.
   - The slot's normal common-prefix and checkpoint logic then decides how much of the restored state is kept.
+  - What a request shares with a state is counted by its text, not only by token ids: a model may write a reply in other tokens
+    than tokenizing the same text again gives. Where the memory cannot be cut back (recurrent layers) and there are no
+    snapshots, only a state the request goes on from counts.
+- **The shared opening** (the request field `cache_disk_opening`): the last words of the part every chat of a client begins with,
+  e.g. the end of its instructions. The first chat that reads this part saves the state right after it (`open-<hash>.state`), and a
+  new chat goes on from there instead of reading the part again. The 4 openings used last are kept. When the words are not in the
+  prompt the field does nothing; when they end inside a token, the opening ends before that token.
 - **Refused states:** each file starts with a header holding a format version, the model's fingerprint (the size of the model
   files and a hash of the GGUF header), a draft model's fingerprint, and the settings that change a state's bytes or meaning
   (context size, KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control

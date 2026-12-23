@@ -8,6 +8,8 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <memory>
+#include <thread>
 
 // TODO: prevent including the whole server-common.h as we only use server_tokens
 #include "server-common.h"
@@ -56,6 +58,7 @@ struct task_params {
     bool include_usage   = false;
     bool cache_prompt    = true; // remember the prompt to avoid reprocessing all prompt
     bool cache_disk_save = true; // with --cache-disk: false = the request leaves the chat's files on the disk as they are
+    std::string cache_disk_opening; // with --cache-disk: the last words of the part every chat begins with (see "The shared opening")
     bool return_tokens   = false;
     bool return_progress = false;
 
@@ -609,6 +612,11 @@ struct server_prompt {
         return tokens.size();
     }
 
+    // from how many of the tokens on a request that ends inside them goes on with the cut reply, -1 = never
+    int resumes_from() const {
+        return next != LLAMA_TOKEN_NULL && next_at == n_tokens() ? next_from : -1;
+    }
+
     server_prompt clone() const {
         return server_prompt {
             tokens.clone(),
@@ -619,6 +627,13 @@ struct server_prompt {
         };
     }
 };
+
+// How many of a request's n_req tokens a state of n_mem tokens serves when they share m (server_tokens_match): all of those, but
+// none where a state cannot be cut back and the request does not go on from it - everything would be read again
+inline size_t server_state_serves(const std::pair<size_t, size_t> & m, size_t n_mem, size_t n_req, bool can_cut, int resumes_from) {
+    const bool resumes = m.second == n_req && resumes_from >= 0 && m.first >= (size_t) resumes_from;
+    return can_cut || m.first == n_mem || resumes ? m.second : 0;
+}
 
 struct server_prompt_data {
     std::vector<uint8_t> main;
@@ -660,6 +675,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    server_tokens_match match;            // how a request is compared with a state
+    bool                can_cut = true;   // false: a state can only be continued, never cut back (recurrent layers, no snapshots)
+
     size_t size() const;
 
     size_t n_tokens() const;
@@ -670,7 +688,7 @@ struct server_prompt_cache {
     bool load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
               std::string * conv_id_out = nullptr);
 
-    // The common prefix with tokens_new of the state load() would restore, -1 = none (load keeps the slot's content)
+    // How many tokens of tokens_new the state load() would restore holds, -1 = none (load keeps the slot's content)
     int peek(const server_prompt & prompt, const server_tokens & tokens_new) const;
 
     void update();
@@ -691,13 +709,15 @@ private:
     std::unordered_set<uint64_t> hashes;
 };
 
-// --cache-disk: the chat states on disk. One file per saved state: chat-<hash of the chat id>.state or
-// prefix-<hash of the tokens>.state (always a hash, never text from a request), owner-only (0600), written to a temp file and
+// --cache-disk: the chat states on disk. One file per saved state: chat-<hash of the chat id>.state,
+// prefix-<hash of the tokens>.state or open-<hash of the tokens>.state, the opening many chats share (always a hash, never text from a request), owner-only (0600), written to a temp file and
 // renamed. A file holds a header (magic, format version, the model's fingerprint, the settings that change a state's bytes or
 // meaning, the chat id's hash, the LoRA set's hash, the write time, the token count, the total size), then the tokens, the
 // checkpoints and the main / draft state - the same server_prompt_cache_state the RAM tier keeps, so a restore is the RAM tier's
-// restore - then a checksum over all of that. The index keeps each entry's header and tokens (4 B per token), never the state
-// bytes. Everything runs on the server's task thread, so saves, restores, erase and clear are ordered.
+// restore - then a checksum over all of that. Media are kept as their ids and sizes, without their data (a request brings its
+// own). The index keeps each entry's header and tokens (4 B per token), never the state bytes. Everything runs on the server's
+// task thread, except a save's end: flushing the file to the drive takes most of a save's time, so that, the rename and the
+// check of what is on the disk run on a thread of their own, and every other call here waits for it first (finish()).
 struct server_cache_disk {
     // what a state's bytes and meaning depend on; a file whose values differ is refused
     struct config {
@@ -735,6 +755,7 @@ struct server_cache_disk {
     struct entry {
         std::string name;           // file name in the directory
         bool        is_chat   = false;
+        bool        is_open   = false;  // the opening many chats share
         bool        is_snap   = false;  // a chat's "start of message" snapshot (snap-<chat>-<n_tokens>.state)
         int64_t     snap_n_tokens = 0;  // the snapshot's position, its memory range and a hash of the tokens before it
         int32_t     snap_pos_min  = 0;
@@ -748,13 +769,17 @@ struct server_cache_disk {
         int64_t     t_write   = 0;  // the header's write time (us since the epoch); the file's mtime when the header is unreadable
         bool        usable    = false;
         std::string why;            // why it is not usable
-        llama_tokens tokens;
+        int32_t     resumes_from = -1;  // a cut reply's state: see server_prompt::resumes_from()
+        std::shared_ptr<const server_tokens> tokens;   // null = none (a snapshot, an unusable file)
+
+        size_t n_tokens() const { return tokens ? tokens->size() : 0; }
+        uint32_t kind() const { return is_open ? 3 : is_snap ? 2 : is_chat ? 1 : 0; }   // as in the file's header
     };
 
     // the entry a lookup chose; restore() reads it
     struct pick {
         size_t       i   = SIZE_MAX;
-        size_t       lcp = 0;       // its common prefix with the request
+        size_t       lcp = 0;       // how many of the request's tokens it holds
         const char * how = "";
         bool ok() const { return i != SIZE_MAX; }
     };
@@ -771,20 +796,36 @@ struct server_cache_disk {
     int32_t     n_swa       = 0;   // the server's SWA window (0 with --swa-full or no SWA), for find()'s snapshot rule
     config      cfg;
     std::vector<entry> index;
-    bool        warned_media = false;
+    server_tokens_match match;            // how a request is compared with a saved state
+    bool        can_cut  = true;           // false: a state can only be continued, never cut back (recurrent layers, no snapshots)
+    bool        has_mtmd = false;          // the server has a multimodal projector
     const server_cache_disk_pins * pins = nullptr;   // the pinned chats; null = none
 
     // checks that dir can be written, reads the headers of the entries already there; false = refuse --cache-disk
     bool init(const std::string & dir, double limit_gb, const config & cfg);
 
-    // after a reply: saves the slot's state (chat id: its chat file, replaced; else a prefix file with the RAM tier's rules);
-    // true = the file was written
+    ~server_cache_disk() { finish(); }
+
+    // after a reply: saves the slot's state (chat id: its chat file, replaced; opening: an opening file; else a prefix file with
+    // the RAM tier's rules); true = the state is written, its end goes on in the background (finish() waits and tells how it went)
     bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-              const std::string & conv_id, uint64_t lora_hash, int64_t t_reply_end_us);
+              const std::string & conv_id, uint64_t lora_hash, int64_t t_reply_end_us, bool opening = false);
+
+    // waits for the last save's end; true = it is on the disk, complete, and find() would take it
+    bool finish() const;
+
+    // Whether the chat's saved state holds all of prompt's tokens and is the same (whole), or holds more than them (longer)
+    bool saved_whole (const server_prompt & prompt, const std::string & conv_id, uint64_t lora_hash) const;
+    bool saved_longer(const server_prompt & prompt, const std::string & conv_id, uint64_t lora_hash) const;
+
+    // The shared opening: every chat of a client can begin with the same long text (its tools and rules). Its state is saved once,
+    // by itself, and a new chat goes on from it. At most CD_MAX_OPENINGS are kept, the ones used last.
+    bool has_opening(const server_tokens & tokens, size_t n, uint64_t lora_hash) const;   // the first n of tokens
 
     // the entry that serves the request better than the slot's own content: by chat id its chat file (when it shares more of
-    // the request than the slot and >= 25 % of its own tokens), else (unless chat_only) the best prefix file by the RAM tier's
-    // rule (f_keep >= 0.25, better f_keep and f_sim)
+    // the request than the slot and >= 25 % of its own tokens), else the longest opening the request begins with, else (unless
+    // chat_only) the best prefix file by the RAM tier's rule (f_keep >= 0.25, better f_keep and f_sim). Where a state cannot be cut
+    // back, only one that the request goes on from counts
     pick find(const server_prompt & slot_prompt, const server_tokens & tokens_new, const std::string & conv_id,
               uint64_t lora_hash, bool chat_only);
 
@@ -849,10 +890,17 @@ struct server_cache_disk {
     static uint64_t chat_check_of(const std::string & conv_id);   // the second hash (another function, another seed)
     static uint64_t lora_hash_of(const std::vector<common_adapter_lora_info> & loras);
     static std::string chat_name(const std::string & conv_id);
-    static std::string prefix_name(const llama_tokens & tokens);
+    static std::string prefix_name(const server_tokens & tokens, bool opening = false);
     static std::string snap_name(const std::string & conv_id, int64_t n_tokens);
 
 private:
+    // a save's end (save_end), on `ending`
+    struct pending;
+    void save_end(pending & p);
+    mutable std::thread ending;
+    bool ended_ok = false;   // the last save's outcome: written by `ending`, read after finish() joined it
+
+    const entry * chat_entry(const std::string & conv_id, uint64_t lora_hash) const;   // the chat's usable state, or null
     uint64_t total_bytes(const std::string & except) const;
     uint64_t kv_pool_bytes() const;   // the engine's own KV pieces (DIR/kv), each piece's size / its link count
     size_t   remove_snaps_of(uint64_t chat_hash, int64_t newer_than, const char * reason, uint64_t * bytes = nullptr);

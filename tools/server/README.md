@@ -1720,7 +1720,7 @@ Acts on an in-flight completion identified by its `id` (the `id` field streamed 
 `action`: (Required) The control action to perform:
 
 - `reasoning_end` forces the end of the current reasoning block so the model moves on to the final answer. Requires `reasoning_control: true` on the original completion request.
-- `finish` ends the reply here, as at a token limit (`finish_reason` `length`): the stream still brings every word written so far. A request that is cancelled instead (a closed connection, `DELETE /v1/stream`) can lose the last words, and a model whose memory cannot go back then reads the whole chat again at the next request. `success` is `false` while the prompt is still being read.
+- `finish` ends the reply here, as at a token limit (`finish_reason` `length`): the stream still brings every word written so far. A request that is cancelled instead (a closed connection, `DELETE /v1/stream`) can lose the last words, and a model whose memory cannot go back then reads the whole chat again at the next request. `success` is `false` while the prompt is still being read. The answer's `text` is the reply as the model wrote it, with the marks a parsed reply leaves out (such as a tool call that was cut off).
 
 `model`: (Required in router mode) The model name, used to route the request to the right instance. Ignored in single model mode.
 

@@ -562,11 +562,15 @@ struct server_task_result_slot_erase : server_task_result {
 struct server_task_result_control : server_task_result {
     bool        success = false;
     std::string message; // optional detail when success is false
+    std::string text;    // "finish": the reply as the model wrote it, before any parsing
 
     virtual json to_json() override {
         json out = json { { "success", success } };
         if (!message.empty()) {
             out["message"] = message;
+        }
+        if (!text.empty()) {
+            out["text"] = text;
         }
         return out;
     }

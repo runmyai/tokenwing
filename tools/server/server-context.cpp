@@ -4360,6 +4360,7 @@ private:
                         slot->stop           = STOP_TYPE_LIMIT;
                         slot->has_next_token = false;
                         slot->print_timings();
+                        res->text = slot->generated.text;   // (moved out below for a reply that is not streamed)
                         send_final_response(*slot);
                         cache_disk_save(*slot);
                         slot->release();

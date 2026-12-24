@@ -3229,7 +3229,19 @@ llama_moe_stream::llama_moe_stream(
     // the experts least - RAM the experts cannot use (all of them, or the pinned pools, fit beside it), then the card up to its room
     // (the plan's: after the weights, the whole layers and what a long prompt call borrows), then RAM the experts would have used.
     // The pools below are sized after the RAM part
-    if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0) {
+    if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0 && p1.kvc_ssd_blocks > 0) {
+        // The KV on the SSD: the share asked for on the card, held down to its room; in RAM only the slots of blocks on their way in
+        const int64_t fits = std::max<int64_t>(2048, std::max<int64_t>(0, p1.kvc_card_room)/p1.kvc_block_bytes);
+        kvc_ssd         = true;
+        kvc_card_blocks = (uint32_t) std::min<int64_t>(std::min<int64_t>(p1.kvc_ssd_blocks, fits), p1.kvc_n_blk);
+        const int64_t in_ram = (int64_t) std::min(p1.kvc_n_blk - kvc_card_blocks, p1.kvc_ssd_ram)*p1.kvc_block_bytes;
+        other_bytes += in_ram;
+        fprintf(stderr, "%s: KV card cache: the KV on the SSD, %u of %u blocks on the card (%.2f GiB%s), %.2f GiB in RAM for blocks on their way "
+                "in - the pools are sized after it\n", __func__, kvc_card_blocks, p1.kvc_n_blk,
+                (double) kvc_card_blocks*p1.kvc_block_bytes/1073741824.0,
+                kvc_card_blocks < p1.kvc_ssd_blocks ? format("; %u were asked for, the card has no room for more", p1.kvc_ssd_blocks).c_str() : "",
+                in_ram/1073741824.0);
+    } else if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0) {
         const int64_t room_kv  = zero_cap_room >= 0 ? (mem_available > 0 ? std::min<int64_t>((int64_t) mem_available - ram_free, zero_cap_room) : zero_cap_room)
                                                     : (mem_available > 0 ? (int64_t) mem_available - ram_free : 0);
         const int64_t kv       = (int64_t) p1.kvc_n_blk*p1.kvc_block_bytes;

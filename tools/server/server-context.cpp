@@ -6119,6 +6119,22 @@ private:
         queue_tasks.yield_to_queue([&]() {
             SRV_TT("S process_b", batch.view.size());
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // refused, nothing changed yet: its drive is almost full. The oldest saved chats make room, then it is tried again
+            // (the second time for as much as a whole long chat needs)
+            for (const uint64_t room : { 3000000000ull, 12000000000ull }) {
+                if (ret >= -1 || !cache_disk || !llama_kv_drive_full(ctx_tgt)) {
+                    break;
+                }
+                std::string chat;
+                for (const auto & slot : slots) {
+                    if (slot.is_processing() && slot.task) {
+                        chat = slot.task->conv_id;
+                    }
+                }
+                if (cache_disk->make_room(room, chat, params_base.kv_store_dir)) {
+                    ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+                }
+            }
             SRV_TT("S process_e", ret);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
@@ -6212,6 +6228,9 @@ private:
                 if (ret < -1) {
                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                     err = "Compute error.";
+                    if (llama_kv_drive_full(ctx_tgt)) {   // (refused before anything is lost)
+                        err = "The drive with the saved chats has less than 1 GB free. Free some space on it, then try again.";
+                    }
                 }
 
                 // TODO: handle ret == 2 (abort) when we start aborting

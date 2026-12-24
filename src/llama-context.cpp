@@ -7165,6 +7165,10 @@ void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
     ctx->set_nextn_layer_offset(offset);
 }
 
+bool llama_kv_drive_full(const struct llama_context * ctx) {
+    return ctx && ctx->get_memory() && ctx->get_memory()->drive_full();
+}
+
 llama_memory_t llama_get_memory(const struct llama_context * ctx) {
     if (!ctx) {
         return nullptr;

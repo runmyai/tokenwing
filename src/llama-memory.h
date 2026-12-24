@@ -171,6 +171,8 @@ struct llama_memory_i {
     virtual bool device_pending() const { return false; }
     // the KV on the SSD (llama-memory-hybrid-idx)
     virtual bool kv_ssd() const { return false; }
+    // the last batch was refused because the drive that KV goes to has no room for it
+    virtual bool drive_full() const { return false; }
 
 
     // ... and a call adding n_new tokens has blocks only on the drive (more blocks than the card holds): a call of several tokens

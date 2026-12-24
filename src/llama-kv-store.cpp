@@ -276,6 +276,7 @@ void llama_kv_store::barrier() {
 }
 
 void llama_kv_store::seq_drop_from(llama_seq_id seq, uint32_t block_from) {
+    std::unique_lock<std::shared_mutex> use(use_mtx_);
     if (seq < 0 || (uint32_t) seq >= p_.n_seq) {
         return;
     }
@@ -381,6 +382,7 @@ int32_t llama_kv_store::slot_for(llama_seq_id seq, uint32_t iseg) {
     if (pick < 0) {
         return -1;
     }
+    std::unique_lock<std::shared_mutex> use(use_mtx_);   // (until the slot holds what the segment says it does)
     if (slot_seq_[pick] >= 0) {
         seqs_[slot_seq_[pick]].segs[slot_seg_[pick]].slot = -1;
     }
@@ -442,6 +444,7 @@ void llama_kv_store::process(batch & bt) {
             }
         }
         if (ss.segs.size() <= iseg) {
+            std::unique_lock<std::shared_mutex> use(use_mtx_);
             ss.segs.resize(iseg + 1);
         }
         auto & sg = ss.segs[iseg];
@@ -692,6 +695,9 @@ bool llama_kv_store::finish_named(llama_seq_id seq, uint32_t iseg, const uint8_t
         if (slot) {
             ok = open_part(seq, iseg) && write_bytes(sg.part, slot, seg_bytes_, 0);
         }
+    }
+    std::unique_lock<std::shared_mutex> use(use_mtx_);
+    if (!have) {
         if (ok && sg.part >= 0) {
             llama_os_file_close(sg.part);
             sg.part = -1;
@@ -752,6 +758,7 @@ size_t llama_kv_store::read_tmp_bytes(uint32_t n_blocks) const {
 }
 
 bool llama_kv_store::read_blocks(size_t li, uint32_t b, uint32_t n, uint8_t * dk, uint8_t * dv, uint8_t * tmp) const {
+    std::shared_lock<std::shared_mutex> use(use_mtx_);
     const uint32_t B = p_.seg_blocks, iseg = b/B, j = b % B;
     const auto & ss = seqs_[0];
     if (li >= layers_.size() || n == 0 || j + n > B || iseg >= ss.segs.size()) {
@@ -853,6 +860,13 @@ bool llama_kv_store::write_bytes(intptr_t fh, const uint8_t * src, size_t n_byte
     st_.t_write_us    += ggml_time_us() - t0 - t_wait;
     st_.t_wait_io_us  += t_wait;
     return true;
+}
+
+bool llama_kv_store::has_room(uint32_t n_tokens) const {
+    std::error_code ec;
+    const auto sp = std::filesystem::space(p_.dir, ec);
+    const uint64_t n_seg = n_tokens/(p_.seg_blocks*p_.kpool) + n_slots_ + 1;   // (the ones still in memory too)
+    return ec || sp.available >= n_seg*seg_bytes_ + 1000000000;   // (the last GB is left to the system and other programs)
 }
 
 bool llama_kv_store::write_segment(llama_seq_id seq, uint32_t iseg) {
@@ -970,6 +984,7 @@ bool llama_kv_store::read_named(const name_t & nm, uint8_t * dst) const {
 }
 
 void llama_kv_store::set_named(llama_seq_id seq, const std::vector<name_t> & names) {
+    std::unique_lock<std::shared_mutex> use(use_mtx_);
     if (seq < 0 || (uint32_t) seq >= p_.n_seq) {
         return;
     }

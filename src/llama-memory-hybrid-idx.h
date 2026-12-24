@@ -66,6 +66,14 @@ struct llama_kvc_layout {
 };
 // the misses one call can move into the card (the lists' length); more are read from RAM where they are
 constexpr uint32_t LLAMA_KVC_MISS_CAP = 4096;
+// the KV on the SSD: the card's slots for share % of n_blk blocks (at least four steps' picks), and the RAM slots that carry blocks on
+// their way in (a reply step has at most its picks missing, and the read-ahead's lists of the same width - one, two with the test
+// switch for a second guess; a list's slots go back before the next one is made)
+inline uint32_t llama_kvc_ssd_blocks(uint32_t n_blk, int32_t share) {
+    return std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, (uint32_t) (((uint64_t) n_blk*share + 99)/100)));
+}
+inline uint32_t llama_kvc_ssd_ram_slots(uint32_t top_k, uint32_t kpool) { return 3*std::max<uint32_t>(1, top_k/kpool) + 512; }
+
 // the card's slots for n_blk blocks without the streaming engine's split (llama_moe_stream::kvc_card_blocks), or with the test
 // switch MOE_STREAM_TEST_KV_CARD_SHARE: that share of them (default 0.5), at least 1,024, at most all
 uint32_t llama_kvc_card_slots(uint32_t n_blk);
@@ -304,6 +312,7 @@ private:
     uint32_t                 kvc_ssd_card_from = 0;   // a restore: the first block placed in the card (the ones before stay on the drive)
     std::atomic<bool>        kvc_rd_on   { false };   // a reply step is running: the reader watches the mailboxes
     std::atomic<bool>        kvc_rd_stop { false };
+    std::atomic<uint64_t>    kvc_rd_quiet { 0 };      // the reader's rounds that found nothing to read
     std::thread              kvc_rd;
     std::vector<std::thread> kvc_rd_pool;
     std::mutex               kvc_rd_m;
@@ -347,6 +356,7 @@ public:
         }
         return (uint64_t) (n + n_new) / get_kpool() > kvc_slots;
     }
+    void kvc_reader_drain();                                 // waits until the reader has read every list it was given
     void kvc_step(bool on);                                  // a reply step starts (true) / the device is done (false)
 private:
 

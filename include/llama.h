@@ -407,6 +407,7 @@ extern "C" {
         int32_t      moe_stream_ctx_type_v;
         uint32_t     moe_stream_ctx_rs_seq;
         int32_t      moe_stream_ctx_flags;
+        int32_t      moe_stream_ctx_kv_share; // the KV on the SSD (llama_context_params::kv_card_share with a store): 10-99, 0 = off
         int64_t      moe_stream_ram;        // RAM budget for the pools in bytes, 0 = moe_stream_slots decides
         int32_t      moe_stream_plan_only;  // print the streaming plan and stop, load nothing
         const char * moe_stream_oracle;     // trace prefix to replay instead of predicting, NULL = off

@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -173,7 +174,7 @@ private:
     };
 
     struct seq_state {
-        std::vector<segment>  segs;
+        std::deque<segment>   segs;
         std::vector<uint32_t> cells;            // per block: its cells and stream (for the check), 4 + 1 each
     };
 
@@ -216,6 +217,9 @@ private:
 
     std::vector<seq_state> seqs_;
     std::string            pool_;      // the store's own folder in the directory (its named files and .part files)
+    // held by a read of blocks; a segment's slot, file or name changes only without one (the reader may still work on a
+    // read-ahead list when the step is over and the store's thread starts)
+    mutable std::shared_mutex use_mtx_;
     mutable std::mutex     fd_mtx_;    // the named files open for reads (read_rows), closed when the name goes
     mutable std::map<name_t, intptr_t> fds_;
     std::map<name_t, int>  refs_;      // the store's own named files: how many of its segments use each (0 = removed)

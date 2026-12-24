@@ -2993,6 +2993,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
                 p1.kvc_block_bytes = (int64_t) kp*row;
                 p1.kvc_n_blk       = n_blk;
+                if (params.moe_stream_ctx_kv_share >= 10 && params.moe_stream_ctx_kv_share < 100) {
+                    p1.kvc_ssd_blocks = llama_kvc_ssd_blocks(n_blk, params.moe_stream_ctx_kv_share);
+                    p1.kvc_ssd_ram    = llama_kvc_ssd_ram_slots(hparams.indexer_top_k, kp);
+                }
                 p1.kvc_card_room   = (int64_t) f - weights - whole - wl_compute - call - wl_prewarm - vram_keep(kdev) - parts;
                 fprintf(stderr, "%s: KV card cache: %.2f GiB of K / V at %u tokens; the card's room for it %.2f GiB (%.2f free - %.2f weights "
                         "- %.2f whole MoE layers - %.2f + %.2f a long prompt call's compute buffers and tensors - %.2f driver and scratch - "
@@ -5073,6 +5077,7 @@ llama_model_params llama_model_default_params() {
         /*.moe_stream_ctx_type_v       =*/ GGML_TYPE_F16,
         /*.moe_stream_ctx_rs_seq       =*/ 0,
         /*.moe_stream_ctx_flags        =*/ 4,   // the KV cache on the layers' devices
+        /*.moe_stream_ctx_kv_share     =*/ 0,
         /*.moe_stream_ram              =*/ 0,
         /*.moe_stream_plan_only        =*/ 0,
         /*.moe_stream_oracle           =*/ nullptr,

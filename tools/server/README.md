@@ -350,7 +350,13 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
   - **Without the header**, the file is `prefix-<hash of the tokens>.state`, with the RAM prompt cache's rules: a prompt that a
     saved prefix state already contains is not saved again, and saved prefix states it contains are deleted.
   - File names are always hashes, never text from a request.
-  - A prompt with media (images, audio) is not saved; text prompts are, also when a multimodal projector is loaded.
+  - A prompt with media (images, audio) keeps the media's ids and sizes, not their data: a request brings its own media, and
+    another picture in the same place is read again.
+  - **The next request does not wait for the drive:** the state is copied out of the context and written, then the flush to the
+    drive, the rename and the size limit run in the background. The saved file is checked afterwards (its size, every KV piece it
+    names); an incomplete one is never restored.
+  - **When the server ends or sleeps,** a chat whose file is not its latest state is saved once more (a save that failed, a request
+    that was stopped, a reply being written).
 - **Size limit:** `--cache-disk-gb` (default 8). When a save does not fit, entries are deleted - the one written longest ago
   first, whatever its kind - once the new file is fully written (so a failed write deletes nothing; during a save the
   directory can briefly hold the limit plus that one state, the temp file). Entries of chats that are not pinned (saved states,
@@ -368,10 +374,21 @@ With `--cache-disk DIR` the server keeps conversation states on disk, also with 
   - Before a file is read, the slot's own context snapshots are freed (they belong to the content the file replaces, whose
     state was saved after its reply), so they and the file's buffers are never in RAM together.
   - The slot's normal common-prefix and checkpoint logic then decides how much of the restored state is kept.
+  - What a request shares with a state is counted by its text, not only by token ids: a model may write a reply in other tokens
+    than tokenizing the same text again gives. Where the memory cannot be cut back (recurrent layers) and there are no
+    snapshots, only a state the request goes on from counts.
+- **The shared opening** (the request field `cache_disk_opening`): the last words of the part every chat of a client begins with,
+  e.g. the end of its instructions. The first chat that reads this part saves the state right after it (`open-<hash>.state`), and a
+  new chat goes on from there instead of reading the part again. A list gives the last words of each piece of that part, for
+  pieces that change apart from each other (tools and rules, then a list of skills, then the user's own instructions): a state is
+  saved after each, and a new chat goes on from the longest one that still fits. The 12 openings used last are kept per model and
+  settings (48 in all). When the words are not in the prompt they do nothing; when they end inside a token, the opening ends
+  before that token. A request with `cache_disk_save` false saves them too: with `n_predict` 0 it makes them ahead of time.
 - **Refused states:** each file starts with a header holding a format version, the model's fingerprint (the size of the model
   files and a hash of the GGUF header), a draft model's fingerprint, and the settings that change a state's bytes or meaning
-  (context size, KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control
-  vectors, `--ctx-checkpoints`, the state format); the LoRA set a state was made with is kept per file. A checksum over the
+  (KV cache types and the draft's, number of sequences, a draft context, flash attention as resolved, control
+  vectors, `--ctx-checkpoints`, the state format); the context size may be another one as long as the state fits it (and, for
+  a model with rotation factors of its own above some length, both sizes are on the same side of it); the LoRA set a state was made with is kept per file. A checksum over the
   rest of the file is checked before a restore. A file saved under another model or other settings, a truncated or damaged
   one, is refused with a log line and left in place; the request is then processed from its text. The server never stops on
   a bad file.
@@ -1064,7 +1081,7 @@ By default, it is read-only. To make POST request to change global properties, y
 - `total_slots` - the total number of slots for process requests (defined by `--parallel` option)
 - `model_path` - the path to model file (same with `-m` argument)
 - `chat_template` - the model's original Jinja2 prompt template
-- `chat_template_caps` - capabilities of the chat template (see `common/jinja/caps.h` for more info), `reasoning_effort_levels` lists the `reasoning_effort` values the template renders distinctly, from lowest to highest
+- `chat_template_caps` - capabilities of the chat template (see `common/jinja/caps.h` for more info), `reasoning_effort_levels` lists the `reasoning_effort` values the template renders distinctly, from lowest to highest, and `reasoning_effort_rejected` the ones it raises on, which are answered with a 400
 - `modalities` - the list of supported modalities
 - `is_sleeping` - sleeping status, see [Sleeping on idle](#sleeping-on-idle)
 
@@ -1296,6 +1313,9 @@ Only with `--moe-stream`; without it the answer is an error (`not_supported_erro
 takes no lock against the compute, so it can be polled while a request runs (about once a second costs nothing measurable) and it does
 not wake a sleeping server (that gets 503 `unavailable_error`). In router mode it is forwarded to the model like `/slots`.
 
+With `?experts=1` it also has `"experts": [{ "layer": 3, "uses": [412, 0, ...] }, ...]`: how often each expert of each streamed layer
+was picked since the model was loaded, prompt and reply together.
+
 ```js
 {
   "moe_stream": true,
@@ -1526,7 +1546,7 @@ The `response_format` parameter supports both plain JSON output (e.g. `{"type": 
 
 `chat_template_kwargs`: Allows sending additional parameters to the json templating system. For example: `{"enable_thinking": false}`
 
-`reasoning_effort`: If `none`, reasoning/thinking is disabled. Otherwise, the value is made available to the jinja template.
+`reasoning_effort`: If `off` or `none`, reasoning/thinking is disabled. `minimal` is passed to templates that offer it, otherwise it maps to the template's lowest level. Otherwise, the value is made available to the jinja template; a value the template does not know is rejected with HTTP 400.
 
 `reasoning_format`: The reasoning format to be parsed. If set to `none`, it will output the raw generated text.
 
@@ -1700,7 +1720,10 @@ Acts on an in-flight completion identified by its `id` (the `id` field streamed 
 
 `id`: (Required) The chat completion id to act on. A completion that has already finished matches nothing and the call is a no-op.
 
-`action`: (Required) The control action to perform. Currently the only supported value is `reasoning_end`, which forces the end of the current reasoning block so the model moves on to the final answer. Requires `reasoning_control: true` on the original completion request.
+`action`: (Required) The control action to perform:
+
+- `reasoning_end` forces the end of the current reasoning block so the model moves on to the final answer. Requires `reasoning_control: true` on the original completion request.
+- `finish` ends the reply here, as at a token limit (`finish_reason` `length`): the stream still brings every word written so far. A request that is cancelled instead (a closed connection, `DELETE /v1/stream`) can lose the last words, and a model whose memory cannot go back then reads the whole chat again at the next request. `success` is `false` while the prompt is still being read. The answer's `text` is the reply as the model wrote it, with the marks a parsed reply leaves out (such as a tool call that was cut off).
 
 `model`: (Required in router mode) The model name, used to route the request to the right instance. Ignored in single model mode.
 

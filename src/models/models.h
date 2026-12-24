@@ -2442,7 +2442,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
-                            int   il);
+                            int   il,
+                            bool  fused_unregistered = false);   // il < 0: the fused gate + mean all the same (a guess's mix)
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,
@@ -2465,6 +2466,7 @@ struct llama_model_qwen4exp : public llama_model_base {
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * q_cur,
                     ggml_tensor * k_cur,
                     ggml_tensor * v_cur,
@@ -2474,7 +2476,20 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
-        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
+        // lm_il0 / lm_il1: the graph's layers (a layer-by-layer call), lm_il1 < 0 = to the last
+        llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb, int32_t lm_il0, int32_t lm_il1);
+
+        // whether layer il's selection can be the fused cell list (the GPU sparse-attention kernel), apart from the
+        // ubatch's size
+        // TEST ONLY (MOE_STREAM_TEST_KVC_GUESS=1,2,..): a sparse layer's picks also guessed from the state k layers earlier, mixed
+        // with its own attention weights (k, that input), recorded as indexer_guess_k<k>-<il> (reply-size ubatches only)
+        std::vector<std::pair<int, ggml_tensor *>> qsa_guess_in;
+        // the KV on the SSD, a reply step: sparse layer X's picks guessed from the state of the layer before it (its own weights),
+        // and the guessed blocks the card cache lacks listed for the reader (TOP_K_MASK mode 6) while that layer computes
+        ggml_tensor * ra_weights = nullptr;   // (the read-ahead guesses' head weights: one per graph)
+        void build_qsa_readahead(const llama_memory_hybrid_idx_context * mctx_hyb, llm_graph_input_kpool * inp_kpool,
+                ggml_tensor * res_hc, ggml_tensor * inp_pos, int * sections, int X, int d);
+        bool qsa_fused_ok(const llama_memory_hybrid_idx_context * mctx_hyb, int il, int64_t n_top_pool) const;
 
         // QSA: the additive mask [n_kv, n_tokens] of the top blocks and the tail
         ggml_tensor * build_qsa_sel(

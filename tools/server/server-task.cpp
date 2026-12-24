@@ -24,6 +24,10 @@
 #include <unistd.h>
 #endif
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // OpenProcess
 #include <process.h>   // _getpid
 #endif
 
@@ -1820,10 +1824,15 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
 }
 
 std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_best(const server_prompt & prompt, const server_tokens & tokens_new) const {
-    const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
+    const auto usable = [&](const std::pair<size_t, size_t> & m, const server_prompt & p) {
+        return server_state_serves(m, p.tokens.size(), tokens_new.size(), can_cut, p.resumes_from()) > 0;
+    };
 
-    float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp_best) / tokens_new.size();
+    const auto m_slot = match(prompt.tokens, tokens_new);
+    const bool slot_ok = prompt.tokens.size() > 0 && usable(m_slot, prompt);   // else: any cache entry wins
+
+    float f_keep_best = slot_ok ? float(m_slot.first) / prompt.tokens.size() : -1.0f;
+    float f_sim_best  = slot_ok ? float(m_slot.second) / tokens_new.size() : 0.0f;
 
     SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
 
@@ -1831,15 +1840,15 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
     // find the most similar cached prompt, that would also preserve the most context
     for (auto it = states.begin(); it != states.end(); ++it) {
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const auto m = match(it->prompt.tokens, tokens_new);
 
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
+        const float f_keep_cur = float(m.first) / it->prompt.tokens.size();
+        const float f_sim_cur  = float(m.second) / tokens_new.size();
 
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
+        SRV_TRC("   - prompt with length %7zu, lcp = %7zu, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), m.second, f_keep_cur, f_sim_cur);
 
         // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        if (f_keep_cur < 0.25f || !usable(m, it->prompt)) {
             continue;
         }
 
@@ -1860,7 +1869,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
 
 int server_prompt_cache::peek(const server_prompt & prompt, const server_tokens & tokens_new) const {
     const auto it = find_best(prompt, tokens_new);
-    return it == states.end() ? -1 : (int) it->prompt.tokens.get_common_prefix(tokens_new);
+    return it == states.end() ? -1 : (int) match(it->prompt.tokens, tokens_new).second;
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
@@ -1957,13 +1966,18 @@ namespace {
 
 constexpr char     CD_MAGIC[8]   = { 'T', 'K', 'W', 'I', 'N', 'G', 'C', 'D' };
 constexpr char     CD_END[8]     = { 'T', 'K', 'W', 'I', 'N', 'G', 'E', 'N' };
-constexpr uint32_t CD_VERSION    = 6;      // 2: + draft / control-vector / checkpoint / LoRA fields, the body checksum;
+constexpr size_t   CD_MAX_OPENINGS = 12;   // the shared openings kept per model and settings (e.g. three parts x four thinking levels)
+constexpr size_t   CD_MAX_OPENINGS_ALL = 48;   // and in all
+constexpr uint32_t CD_VERSION    = 8;      // 2: + draft / control-vector / checkpoint / LoRA fields, the body checksum;
                                            // 3: + the second chat-id hash, the model overrides, the draft's flash attention;
                                            // 4: + kind 2 (a chat's "start of message" snapshot) and, in a chat /
                                            //    prefix file, the list of the chat's snapshot positions kept in their own files;
                                            // 5: + kv_unified, swa_full, n_ubatch at the header's end
                                            // 6: + the K / V rotation sizes of the target and draft caches;
                                            //    a format-5 file is still read: its rotation is the default rule's
+                                           // 8: a chat with media: its tokens with the media's ids (written only then,
+                                           //    a chat of text alone stays readable for a server before it);
+                                           // 7: + a cut reply's kept next word (server_prompt::next); older files have none
 constexpr uint32_t CD_VERSION_MIN = 5;     // the oldest format this server reads
 
 static bool cd_version_ok(uint32_t v) {
@@ -1982,6 +1996,9 @@ struct cd_header {
     int64_t  t_write   = 0;
     uint64_t n_tokens  = 0;
     uint64_t total     = 0;   // the whole file's size
+    int32_t  next      = LLAMA_TOKEN_NULL;   // format 7: server_prompt::next, next_at, next_from
+    int32_t  next_at   = -1;
+    int32_t  next_from = -1;
 };
 
 inline uint64_t cd_rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
@@ -2009,6 +2026,78 @@ uint64_t cd_mix(uint64_t h, const void * data, size_t n) {
     return r;
 }
 
+// cd_mix over n bytes that arrive in pieces: the same value as one cd_mix call over all of them (n seeds it, so it is
+// given first), so a state written or read a piece at a time keeps the file's checksum - and its bytes - unchanged
+struct cd_mix_stream {
+    static constexpr uint64_t K1 = 0x9E3779B97F4A7C15ull, K2 = 0xC2B2AE3D27D4EB4Full;
+    uint64_t a = 0, c = 0;
+    uint8_t  carry[16] = {};
+    size_t   n_carry = 0;
+
+    void begin(uint64_t h, uint64_t n) {
+        a = h ^ (n * K2);
+        c = h + K1;
+        n_carry = 0;
+    }
+    void word(const uint8_t * b) {
+        uint64_t w0, w1;
+        memcpy(&w0, b, 8);
+        memcpy(&w1, b + 8, 8);
+        a = cd_rotl(a ^ (w0 * K2), 31) * K1;
+        c = cd_rotl(c ^ (w1 * K2), 29) * K1;
+    }
+    void update(const void * data, size_t len) {
+        const uint8_t * b = (const uint8_t *) data;
+        if (n_carry > 0) {
+            const size_t take = std::min(16 - n_carry, len);
+            memcpy(carry + n_carry, b, take);
+            n_carry += take; b += take; len -= take;
+            if (n_carry < 16) {
+                return;
+            }
+            word(carry);
+            n_carry = 0;
+        }
+        for (; len >= 16; b += 16, len -= 16) {
+            word(b);
+        }
+        memcpy(carry, b, len);
+        n_carry = len;
+    }
+    uint64_t finish() {
+        for (size_t i = 0; i < n_carry; i++) {
+            a = (a ^ carry[i]) * 0x100000001B3ull;
+        }
+        uint64_t r = a ^ cd_rotl(c, 17);
+        r ^= r >> 33; r *= K2; r ^= r >> 29;
+        return r;
+    }
+};
+
+// the pieces of a streamed state, bounded so the server never holds a whole context in memory
+static constexpr size_t CD_STATE_PIECE = 32u*1024*1024;
+
+// checked once: cd_mix_stream over pieces of every split must equal one cd_mix call
+static bool cd_mix_stream_check() {
+    std::vector<uint8_t> d(1000);
+    for (size_t i = 0; i < d.size(); i++) {
+        d[i] = (uint8_t) (i*131 + 7);
+    }
+    for (size_t n : { (size_t) 0, (size_t) 15, (size_t) 16, (size_t) 17, (size_t) 1000 }) {
+        for (size_t step : { (size_t) 1, (size_t) 3, (size_t) 16, (size_t) 37, (size_t) 1000 }) {
+            cd_mix_stream st;
+            st.begin(0x1234, n);
+            for (size_t i = 0; i < n; i += step) {
+                st.update(d.data() + i, std::min(step, n - i));
+            }
+            if (st.finish() != cd_mix(0x1234, d.data(), n)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // writes (f) or only counts (f == nullptr); while `hashing`, every piece also goes into the checksum
 struct cd_writer {
     FILE *   f       = nullptr;
@@ -2030,6 +2119,22 @@ struct cd_writer {
     }
     template <typename T> void put(const T & v) { bytes(&v, sizeof(T)); }
     void blob(const std::vector<uint8_t> & v) { put<uint64_t>(v.size()); bytes(v.data(), v.size()); }
+
+    // a blob of len bytes written in pieces (stream_bytes), the same bytes and checksum as blob()
+    cd_mix_stream st = {};
+    void stream_begin(uint64_t len) { put<uint64_t>(len); if (hashing) { st.begin(hash, len); } }
+    void stream_bytes(const void * p, size_t len) {
+        if (hashing && len > 0) {
+            const int64_t t0 = ggml_time_us();
+            st.update(p, len);
+            t_hash_us += ggml_time_us() - t0;
+        }
+        if (f) {
+            ok = ok && (len == 0 || fwrite(p, 1, len, f) == len);
+        }
+        n += len;
+    }
+    void stream_end() { if (hashing) { hash = st.finish(); } }
 };
 
 // every length is checked against the bytes left in the file before anything is allocated
@@ -2060,6 +2165,22 @@ struct cd_reader {
         v.resize(len);
         bytes(v.data(), len);
     }
+
+    // a blob whose length was read with get(), read in pieces (stream_bytes): the same checksum as blob()
+    cd_mix_stream st = {};
+    void stream_begin(uint64_t len) { if (hashing) { st.begin(hash, len); } }
+    bool stream_bytes(void * p, uint64_t len) {
+        if (!ok || len > left()) { ok = false; return false; }
+        ok = len == 0 || fread(p, 1, len, f) == len;
+        pos += len;
+        if (ok && hashing && len > 0) {
+            const int64_t t0 = ggml_time_us();
+            st.update(p, len);
+            t_hash_us += ggml_time_us() - t0;
+        }
+        return ok;
+    }
+    void stream_end() { if (hashing) { hash = st.finish(); } }
 };
 
 void cd_put_header(cd_writer & w, const cd_header & h) {
@@ -2074,6 +2195,9 @@ void cd_put_header(cd_writer & w, const cd_header & h) {
     w.put(h.cfg.kv_unified); w.put(h.cfg.swa_full); w.put(h.cfg.n_ubatch);   // format 5
     if (h.version >= 6) {
         w.put(h.cfg.rot_k); w.put(h.cfg.rot_v); w.put(h.cfg.rot_k_dft); w.put(h.cfg.rot_v_dft);   // format 6
+    }
+    if (h.version >= 7) {
+        w.put(h.next); w.put(h.next_at); w.put(h.next_from);   // format 7
     }
 }
 
@@ -2100,6 +2224,9 @@ bool cd_get_header(cd_reader & r, cd_header & h) {
         r.get(h.cfg.rot_k); r.get(h.cfg.rot_v); r.get(h.cfg.rot_k_dft); r.get(h.cfg.rot_v_dft);
     } else {
         h.cfg.rot_k = h.cfg.rot_v = h.cfg.rot_k_dft = h.cfg.rot_v_dft = -2;   // format 5: saved under the default rule
+    }
+    if (h.version >= 7) {
+        r.get(h.next); r.get(h.next_at); r.get(h.next_from);
     }
     return r.ok;
 }
@@ -2141,7 +2268,7 @@ bool cd_is_entry_name(const std::string & n) {
         }
         return true;
     };
-    return (n.rfind("chat-", 0) == 0 && ok_hex(5)) || (n.rfind("prefix-", 0) == 0 && ok_hex(7)) || ok_snap();
+    return (n.rfind("chat-", 0) == 0 && ok_hex(5)) || (n.rfind("open-", 0) == 0 && ok_hex(5)) || (n.rfind("prefix-", 0) == 0 && ok_hex(7)) || ok_snap();
 }
 
 // A temp file is "<entry>.<pid>.<nonce>.tmp" - this process's id and a random value drawn once - so the
@@ -2158,8 +2285,7 @@ const std::string & cd_tmp_suffix() {
 #ifndef _WIN32
         const long long pid = (long long) getpid();
 #else
-        const long long pid = (long long) _getpid();   // a real id, so the name parses; on Windows
-                                                                    // cd_pid_alive() cannot tell, so only the age rule removes it
+        const long long pid = (long long) _getpid();
 #endif
         char buf[64];
         snprintf(buf, sizeof(buf), ".%lld.%016llx.tmp", pid, (unsigned long long) nonce);
@@ -2200,8 +2326,14 @@ bool cd_pid_alive(long long pid) {
 #ifndef _WIN32
     return pid > 0 && (kill((pid_t) pid, 0) == 0 || errno == EPERM);
 #else
-    GGML_UNUSED(pid);
-    return true;
+    HANDLE process = pid > 0 && pid <= 0xffffffffll ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid) : nullptr;
+    if (!process) {
+        return pid > 0 && GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD code = 0;   // (an ended process keeps its id while something still holds a handle to it)
+    const bool alive = !GetExitCodeProcess(process, &code) || code == STILL_ACTIVE;
+    CloseHandle(process);
+    return alive;
 #endif
 }
 
@@ -2223,24 +2355,29 @@ cd_magic_answer cd_magic(const std::string & path) {
     return n == sizeof(magic) && memcmp(magic, CD_MAGIC, sizeof(magic)) == 0 ? CD_MAGIC_YES : CD_MAGIC_NO;
 }
 
-// the common prefix of a saved token list and a request (media positions are LLAMA_TOKEN_NULL there, never in a saved list)
-size_t cd_lcp(const llama_tokens & a, const server_tokens & b) {
-    const size_t n = std::min(a.size(), b.size());
-    for (size_t i = 0; i < n; i++) {
-        if (a[i] != b[i]) {
-            return i;
+// an entry's tokens, right after the header: the ids alone, or (format 8, a chat with media) server_tokens::serialize()
+static server_tokens cd_get_tokens(cd_reader & r, const cd_header & h, bool has_mtmd) {
+    uint64_t n = h.n_tokens;
+    if (h.version >= 8) {
+        r.get(n);
+        if (n % sizeof(llama_token) != 0) {
+            r.ok = false;
         }
+        n /= sizeof(llama_token);
     }
-    return n;
-}
-
-size_t cd_lcp(const llama_tokens & a, const llama_tokens & b) {
-    const size_t n = std::min(a.size(), b.size());
-    size_t i = 0;
-    while (i < n && a[i] == b[i]) {
-        i++;
+    if (!r.ok || n > r.left() / sizeof(llama_token) || (sizeof(size_t) < 8 && n > SIZE_MAX / sizeof(llama_token))) {
+        throw std::runtime_error("damaged token count");
     }
-    return i;
+    llama_tokens ids((size_t) n);
+    r.bytes(ids.data(), n*sizeof(llama_token));
+    if (!r.ok) {
+        throw std::runtime_error("truncated tokens");
+    }
+    server_tokens res = h.version >= 8 ? server_tokens::deserialize(ids, has_mtmd) : server_tokens(ids, has_mtmd);
+    if (res.size() != h.n_tokens) {
+        throw std::runtime_error("damaged tokens");
+    }
+    return res;
 }
 
 // /proc/meminfo's Dirty and Writeback in kB (-1 when not available)
@@ -2320,7 +2457,9 @@ std::string server_cache_disk::config::diff(const config & o) const {
     if (draft_bytes != o.draft_bytes || draft_hash != o.draft_hash) return "another draft model";
     if (ctrl_hash   != o.ctrl_hash)   return "other control vectors";
     if (ovr_hash    != o.ovr_hash)    return "other model overrides (RoPE / YaRN / --override-kv)";
-    if (n_ctx       != o.n_ctx)       return string_format("n_ctx %u, this server %u", o.n_ctx, n_ctx);
+    if (const uint32_t at = std::max(n_ctx_rope, o.n_ctx_rope); at > 0 && (n_ctx_seq() > at) != (o.n_ctx_seq() > at)) {
+        return string_format("n_ctx %u, this server %u: the model rotates by other factors above %u", o.n_ctx, n_ctx, at);
+    }
     if (type_k      != o.type_k)      return string_format("K cache type %d, this server %d", o.type_k, type_k);
     if (type_v      != o.type_v)      return string_format("V cache type %d, this server %d", o.type_v, type_v);
     if (type_k_dft  != o.type_k_dft)  return string_format("draft K cache type %d, this server %d", o.type_k_dft, type_k_dft);
@@ -2395,8 +2534,15 @@ uint64_t server_cache_disk::prefix_hash(const server_tokens & tokens, int64_t n)
     return h;
 }
 
-std::string server_cache_disk::prefix_name(const llama_tokens & tokens) {
-    return "prefix-" + cd_hex(fnv1a(tokens.data(), tokens.size()*sizeof(llama_token))) + ".state";
+std::string server_cache_disk::prefix_name(const server_tokens & tokens, bool opening) {
+    uint64_t h;
+    if (tokens.has_media()) {   // (the ids alone are the same for any two pictures)
+        const auto packed = tokens.serialize();
+        h = fnv1a(packed.data(), packed.size());
+    } else {
+        h = prefix_hash(tokens, (int64_t) tokens.size());
+    }
+    return (opening ? "open-" : "prefix-") + cd_hex(h) + ".state";
 }
 
 bool server_cache_disk::read_header(const std::string & path, entry & e, bool with_tokens) const {
@@ -2418,13 +2564,16 @@ bool server_cache_disk::read_header(const std::string & path, entry & e, bool wi
             e.chat_hash  = h.chat_hash;
             e.chat_check = h.chat_check;
             e.lora_hash  = h.lora_hash;
+            e.resumes_from = h.next != LLAMA_TOKEN_NULL && h.next_at == (int64_t) h.n_tokens ? h.next_from : -1;
             if (h.total != e.file_size) {
                 e.why = string_format("truncated or damaged: %llu B on disk, the header says %llu B",
                         (unsigned long long) e.file_size, (unsigned long long) h.total);
-            } else if (h.kind != (e.is_snap ? 2u : e.is_chat ? 1u : 0u)) {
+            } else if (h.kind != e.kind()) {
                 e.why = "its kind does not match its name";
             } else if (!(h.cfg == cfg)) {
                 e.why = "saved under other settings: " + cfg.diff(h.cfg);
+            } else if (!cfg.fits(h.n_tokens)) {
+                e.why = string_format("%llu tokens, more than this server's context of %u", (unsigned long long) h.n_tokens, cfg.n_ctx_seq());
             } else if (e.is_snap) {
                 // The snapshot's position, memory range and prefix hash open its (hashed) body
                 int64_t sn = 0; int32_t pmin = 0, pmax = 0; uint64_t ph = 0;
@@ -2440,16 +2589,8 @@ bool server_cache_disk::read_header(const std::string & path, entry & e, bool wi
                     e.why = "a damaged snapshot header";
                 }
             } else if (with_tokens) {
-                if (h.n_tokens > r.left() / sizeof(llama_token) || (sizeof(size_t) < 8 && h.n_tokens > SIZE_MAX / sizeof(llama_token))) {
-                    e.why = "damaged token count";
-                } else {
-                    e.tokens.resize((size_t) h.n_tokens);
-                    r.bytes(e.tokens.data(), h.n_tokens*sizeof(llama_token));
-                    ok = r.ok;
-                    if (!ok) {
-                        e.why = "truncated tokens";
-                    }
-                }
+                e.tokens = std::make_shared<const server_tokens>(cd_get_tokens(r, h, has_mtmd));
+                ok = true;
             } else {
                 ok = true;
             }
@@ -2460,6 +2601,62 @@ bool server_cache_disk::read_header(const std::string & path, entry & e, bool wi
     }
     fclose(f);
     return ok;
+}
+
+// The engine's KV pieces (llama_state_seq_kv_link): a full state names them instead of holding their rows. An entry keeps its
+// pieces by hard links (copies where there are none) in the folder <entry>.kvs next to it; the engine keeps its own in
+// DIR/kv/<pid>-<n>. A piece with k names counts size / k at each, so the sum over the folders is the disk they take; a copy
+// (a folder moved across drives) has one name and counts whole
+static std::string cd_kvs_dir(const std::string & entry_path) {
+    return entry_path + ".kvs";
+}
+
+static uint64_t cd_kvs_share(const std::string & folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    uint64_t s = 0;
+    if (!fs::is_directory(folder, ec)) {
+        return 0;
+    }
+    for (fs::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) {
+            continue;
+        }
+        const uint64_t size = it->file_size(ec2);
+        if (ec2) {
+            continue;
+        }
+        const uint64_t links = fs::hard_link_count(it->path(), ec2);
+        s += size / (ec2 || links == 0 ? 1 : links);
+    }
+    return s;
+}
+
+// every file of the folder `from` into `to` (made), by a hard link, else a copy; false when one could not be
+static bool cd_kvs_link_all(const std::string & from, const std::string & to) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(to, ec);
+    bool ok = fs::is_directory(to, ec);
+    for (fs::directory_iterator it(from, ec), end; ok && !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (!it->is_regular_file(ec2)) {
+            continue;
+        }
+        const fs::path dst = fs::path(to) / it->path().filename();
+        fs::create_hard_link(it->path(), dst, ec2);
+        if (ec2) {
+            ec2.clear();
+            fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, ec2);
+        }
+        ok = !ec2;
+    }
+    return ok && !ec;
+}
+
+uint64_t server_cache_disk::kv_pool_bytes() const {
+    return cd_kvs_share((std::filesystem::path(dir) / "kv").string());
 }
 
 bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const config & cfg_in) {
@@ -2542,14 +2739,16 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
         e.name      = name;
         e.is_chat   = name.rfind("chat-", 0) == 0;
         e.is_snap   = name.rfind("snap-", 0) == 0;
+        e.is_open   = name.rfind("open-", 0) == 0;
         e.file_size = de.file_size(ec2);
         if (ec2) {
             e.file_size = 0;
         }
         e.t_write   = mtime_us;
+        e.kv_bytes  = cd_kvs_share(cd_kvs_dir(de.path().string()));
         e.usable    = !ec2 && read_header(de.path().string(), e, true);
-        if (e.usable && e.is_snap && mtime_us > e.t_write) {
-            e.t_write = mtime_us;   // a snapshot used again has its file time refreshed, not its header
+        if (e.usable && (e.is_snap || e.is_open) && mtime_us > e.t_write) {
+            e.t_write = mtime_us;   // a snapshot or an opening used again has its file time refreshed, not its header
         }
         if (!e.usable) {
             if (ec2 && e.why.empty()) {
@@ -2562,6 +2761,28 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
     if (ec) {
         SRV_WRN("cache-disk: listing '%s' stopped early: %s\n", dir.c_str(), ec.message().c_str());
     }
+    // the engine's KV pieces: a folder whose entry is gone (deleted while no server ran: the app does that) goes, and so do the
+    // pieces of an engine that is gone (DIR/kv/<pid>-<n>; a piece a saved chat links stays in that chat's folder)
+    {
+        std::error_code ec2;
+        for (fs::directory_iterator d(dir, ec2), end; !ec2 && d != end; d.increment(ec2)) {
+            std::error_code ec3;
+            const std::string fn = d->path().filename().string();
+            if (d->is_directory(ec3) && fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".kvs") == 0 &&
+                    !fs::exists(fs::path(dir) / fn.substr(0, fn.size() - 4), ec3)) {
+                const auto n = fs::remove_all(d->path(), ec3);
+                SRV_INF("cache-disk: removed %s: its entry is gone (%llu files)\n", fn.c_str(), (unsigned long long) n);
+            }
+        }
+        for (fs::directory_iterator d(fs::path(dir) / "kv", ec2), end; !ec2 && d != end; d.increment(ec2)) {
+            std::error_code ec3;
+            long long pid = 0;
+            if (d->is_directory(ec3) && sscanf(d->path().filename().string().c_str(), "%lld-", &pid) == 1 && pid > 0 &&
+                    !cd_pid_alive(pid)) {
+                fs::remove_all(d->path(), ec3);
+            }
+        }
+    }
 
     SRV_INF("cache-disk: %s, limit %.3f GB, %zu entries (%zu usable), %.3f GB on disk\n", dir.c_str(), limit_bytes/1e9,
             index.size(), (size_t) std::count_if(index.begin(), index.end(), [](const entry & e) { return e.usable; }),
@@ -2570,10 +2791,10 @@ bool server_cache_disk::init(const std::string & dir_in, double limit_gb, const 
 }
 
 uint64_t server_cache_disk::total_bytes(const std::string & except) const {
-    uint64_t s = 0;
+    uint64_t s = kv_pool_bytes();
     for (const auto & e : index) {
         if (e.name != except) {
-            s += e.file_size;
+            s += e.file_size + e.kv_bytes;
         }
     }
     return s;
@@ -2602,8 +2823,8 @@ bool server_cache_disk::is_pinned(const entry & e) const {
 // entries with no chat id), the pinned chats' entries only when none of those is left; the one written longest ago first
 // within each group
 bool server_cache_disk::evicts_before(const entry & a, const entry & b) const {
-    const bool pa = is_pinned(a);
-    const bool pb = is_pinned(b);
+    const bool pa = is_pinned(a) || a.is_open;   // (an opening serves every chat)
+    const bool pb = is_pinned(b) || b.is_open;
     return pa != pb ? pb : a.t_write < b.t_write;
 }
 
@@ -2629,223 +2850,115 @@ bool server_cache_disk::remove_entry(size_t i, const char * reason) {
         SRV_WRN("cache-disk: could not delete %s (%s): %s - it stays in the index\n", index[i].name.c_str(), reason, ec.message().c_str());
         return false;
     }
+    std::filesystem::remove_all(cd_kvs_dir(path.string()), ec);   // (its KV pieces' links; a piece another name holds stays)
     SRV_INF("cache-disk: deleted %s (%.1f MB, %s)\n", index[i].name.c_str(), index[i].file_size/1e6, reason);
     index.erase(index.begin() + i);
     return true;
 }
 
-bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
-                             const std::string & conv_id, uint64_t lora_hash, int64_t t_reply_end_us) {
-    namespace fs = std::filesystem;
-    if (prompt.tokens.size() == 0) {
-        return false;
-    }
-    // the tokens through operator[] (get_tokens() asserts once a multimodal projector is loaded); a media position is
-    // LLAMA_TOKEN_NULL and such a prompt is not saved
-    llama_tokens toks(prompt.tokens.size());
-    for (size_t i = 0; i < toks.size(); i++) {
-        toks[i] = prompt.tokens[i];
-        if (toks[i] == LLAMA_TOKEN_NULL) {
-            if (!warned_media) {
-                SRV_INF("%s", "cache-disk: not saved: the prompt holds media (only text states are kept on disk; this line is logged once)\n");
-                warned_media = true;
-            }
-            return false;
-        }
-    }
-
-    const bool        is_chat = !conv_id.empty();
-    const std::string name    = is_chat ? chat_name(conv_id) : prefix_name(toks);
-
-    // the RAM tier's rules for prompts without a chat id (server_prompt_cache::alloc): not saved when a saved prefix entry
-    // already contains it fully; prefix entries it contains fully are deleted after the write
-    std::vector<std::string> contained;
-    if (!is_chat) {
-        for (const auto & e : index) {
-            if (!e.usable || e.is_chat || e.is_snap || e.lora_hash != lora_hash) {
-                continue;
-            }
-            const size_t lcp = cd_lcp(e.tokens, toks);
-            if (lcp == toks.size()) {
-                SRV_INF("cache-disk: not saved: %zu tokens are contained in %s\n", toks.size(), e.name.c_str());
-                return false;
-            }
-            if (lcp == e.tokens.size() && e.name != name) {
-                contained.push_back(e.name);
-            }
-        }
-    }
-
-    const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE);
-    const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
-    // 0 is llama.cpp's answer to an internal error: an empty state would restore "successfully" over the slot's old KV
-    if (size_tgt == 0 || (ctx_dft && size_dft == 0)) {
-        SRV_ERR("cache-disk: not saved: llama.cpp reported an empty %s state (an error while sizing it)\n", size_tgt == 0 ? "main" : "draft");
-        return false;
-    }
-
-    cd_header h;
-    h.version   = CD_VERSION;
-    h.kind      = is_chat ? 1 : 0;
-    h.cfg       = cfg;
-    h.chat_hash  = is_chat ? fnv1a(conv_id.data(), conv_id.size()) : 0;
-    h.chat_check = is_chat ? chat_check_of(conv_id) : 0;
-    h.lora_hash  = lora_hash;
-    h.n_tokens  = toks.size();
-
-    uint64_t n_header = 0;
-    {
-        cd_writer cw;   // counts only
-        cd_put_header(cw, h);
-        n_header = cw.n;
-    }
-    // A chat's snapshots that are in their own files are not stored again here; their positions are listed
-    // Only the ones made for this history (the prefix hash), and the size-limit loop below never deletes them
-    const std::vector<int64_t> disk_pos = is_chat && max_snaps > 0 ? snapshot_positions(conv_id, &prompt.tokens) : std::vector<int64_t>();
-    std::vector<const common_prompt_checkpoint *> ckpts;
-    for (const auto & c : prompt.checkpoints) {
-        if (std::find(disk_pos.begin(), disk_pos.end(), c.n_tokens) == disk_pos.end()) {
-            ckpts.push_back(&c);
-        }
-    }
-    uint64_t total = n_header + toks.size()*sizeof(llama_token) + 4;
-    for (const auto * c : ckpts) {
-        total += 8 + 4 + 4 + 4 + 8 + c->data_tgt.size() + 8 + c->data_dft.size() + 8 + c->data_spec.size();
-    }
-    total += 4 + 8*disk_pos.size();
-    total += 8 + size_tgt + 8 + size_dft + 8 + sizeof(CD_END);
-    h.total = total;
-
-    if (total > limit_bytes) {
-        SRV_WRN("cache-disk: not saved: the state is %.1f MB, over the %.3f GB limit\n", total/1e6, limit_bytes/1e9);
-        return false;
-    }
-
-    // The save's parts, timed (us) - the state copy out of llama.cpp, the checksum, the write (fwrite + fflush, without
-    // the checksum), the file's fsync, the close, making room, the rename, the directory's fsync - and the kernel's dirty /
-    // writeback memory before and after, for the slow saves (dirty-page throttling or the file system's writeback?)
-    int64_t mi_dirty0 = 0, mi_wb0 = 0;
-    cd_meminfo(mi_dirty0, mi_wb0);
-    const int64_t t_copy0 = ggml_time_us();
-    server_prompt_data data;
-    try {
-        data.main.resize(size_tgt);
-        data.drft.resize(size_dft);
-    } catch (const std::exception &) {
-        SRV_ERR("cache-disk: not saved: cannot allocate %.1f MB for the state\n", (size_tgt + size_dft)/1e6);
-        return false;
-    }
-    if (llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), size_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt ||
-        (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), size_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
-        SRV_ERR("%s", "cache-disk: not saved: the state could not be read from the context\n");
-        return false;
-    }
-    const int64_t t_copy = ggml_time_us() - t_copy0;
-    int64_t t_open = 0, t_write = 0, t_fsync = 0, t_close = 0, t_evict = 0, t_rename = 0, t_dirsync = 0;
-
-    const std::string path = (fs::path(dir) / name).string();
-    const std::string tmp  = path + cd_tmp_suffix();
-
-    // 1. the temp file (owner-only), complete and on the disk, before anything in the directory is deleted
-    h.t_write = cd_now_us();
-    int64_t tp = ggml_time_us();
-    FILE * f = cd_create(tmp);
-    const int err_open = errno;   // before the timing calls
-    t_open = ggml_time_us() - tp;
-    tp = ggml_time_us();
-    cd_writer w { f, f != nullptr };
-    bool size_mismatch = false;
-    int err_write = 0;   // the errno of the first step that failed, taken right after it
-    int64_t mi_dirty1 = 0, mi_wb1 = 0;
-    // F10's parts, logged for every save that got to the write - a failed one too
-    const auto log_parts = [&](const char * outcome) {
-        cd_meminfo(mi_dirty1, mi_wb1);
-        SRV_INF("cache-disk: save parts %s (%s): %.1f MB: state copy %.1f, checksum %.1f, open %.1f, write %.1f, fsync %.1f, close %.1f, "
-                "room %.1f, rename %.1f, dir fsync %.1f ms; Dirty %.1f -> %.1f MB, Writeback %.1f -> %.1f MB\n",
-                name.c_str(), outcome, total/1e6, t_copy/1000.0, w.t_hash_us/1000.0, t_open/1000.0, t_write/1000.0, t_fsync/1000.0,
-                t_close/1000.0, t_evict/1000.0, t_rename/1000.0, t_dirsync/1000.0,
-                mi_dirty0/1024.0, mi_dirty1/1024.0, mi_wb0/1024.0, mi_wb1/1024.0);
-    };
-    if (f) {
-        cd_put_header(w, h);
-        w.hashing = true;
-        w.bytes(toks.data(), toks.size()*sizeof(llama_token));
-        w.put<uint32_t>((uint32_t) ckpts.size());
-        for (const auto * c : ckpts) {
-            w.put<int64_t>(c->n_tokens);
-            w.put<int32_t>(c->id_task);
-            w.put<int32_t>(c->pos_min);
-            w.put<int32_t>(c->pos_max);
-            w.blob(c->data_tgt);
-            w.blob(c->data_dft);
-            w.blob(c->data_spec);
-        }
-        w.put<uint32_t>((uint32_t) disk_pos.size());
-        for (const int64_t pos : disk_pos) {
-            w.put<int64_t>(pos);
-        }
-        w.blob(data.main);
-        w.blob(data.drft);
-        w.hashing = false;
-        w.put<uint64_t>(w.hash);
-        w.bytes(CD_END, sizeof(CD_END));
-        if (!w.ok && err_write == 0) {
-            err_write = errno;   // an fwrite failed
-        }
-        size_mismatch = w.ok && w.n != total;
-        w.ok = w.ok && !size_mismatch;
-        if (w.ok && fflush(f) != 0) {
-            err_write = errno;
-            w.ok = false;
-        }
-        t_write = ggml_time_us() - tp - w.t_hash_us;
-        tp = ggml_time_us();
-#ifndef _WIN32
-        if (w.ok && fsync(fileno(f)) != 0) {
-            err_write = errno;
-            w.ok = false;
-        }
-#endif
-        t_fsync = ggml_time_us() - tp;
-        tp = ggml_time_us();
-        if (fclose(f) != 0 && w.ok) {
-            err_write = errno;
-            w.ok = false;
-        }
-        t_close = ggml_time_us() - tp;
-    }
+// the files in a folder of KV pieces
+static size_t cd_kvs_count(const std::string & folder) {
     std::error_code ec;
-    if (!w.ok) {
-        if (f) {
-            fs::remove(tmp, ec);   // only a temp file this save created (one found at that name is another writer's)
-            log_parts("write failed");
+    size_t n = 0;
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        n++;
+    }
+    return n;
+}
+
+// What a save has left to do once the state is written: see save_end(). Its parts are timed (us), with the kernel's dirty /
+// writeback memory before and after, for the slow saves (dirty-page throttling or the file system's writeback?)
+struct server_cache_disk::pending {
+    entry       e;                 // the index entry it becomes
+    FILE *      f = nullptr;       // the temp file, written, not flushed to the drive
+    std::string name, tmp, path;
+    bool        has_kvs = false;
+    size_t      n_kvs   = 0;       // the KV pieces the state names
+    uint64_t    total   = 0;
+    uint64_t    kv_live = 0;
+    std::vector<std::string> contained;
+    size_t      n_ckpts = 0, n_disk = 0;
+    int64_t     t_start = 0, t_reply = 0;   // the reply's end; how long the save kept the next request waiting
+    int64_t     t_copy = 0, t_hash = 0, t_open = 0, t_write = 0, t_fsync = 0, t_evict = 0, t_rename = 0, t_dirsync = 0;
+    int64_t     mi_dirty0 = 0, mi_wb0 = 0;
+
+    void log_parts(const char * outcome) const {
+        int64_t mi_dirty1 = 0, mi_wb1 = 0;
+        cd_meminfo(mi_dirty1, mi_wb1);
+        SRV_INF("cache-disk: save parts %s (%s): %.1f MB: state copy %.1f, checksum %.1f, open %.1f, write %.1f; in the background: fsync %.1f, "
+                "room %.1f, rename %.1f, dir fsync %.1f ms; Dirty %.1f -> %.1f MB, Writeback %.1f -> %.1f MB\n",
+                name.c_str(), outcome, total/1e6, t_copy/1000.0, t_hash/1000.0, t_open/1000.0, t_write/1000.0, t_fsync/1000.0,
+                t_evict/1000.0, t_rename/1000.0, t_dirsync/1000.0,
+                mi_dirty0/1024.0, mi_dirty1/1024.0, mi_wb0/1024.0, mi_wb1/1024.0);
+    }
+};
+
+bool server_cache_disk::finish() const {
+    if (ending.joinable()) {
+        ending.join();
+    }
+    return ended_ok;
+}
+
+// A save's end: the temp file onto the drive, room under the limit, the rename, the index, and the check of what is there now.
+// Nothing in the directory is deleted before the new file is complete on the drive
+void server_cache_disk::save_end(pending & P) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string kvs_tmp = cd_kvs_dir(P.tmp), kvs_path = cd_kvs_dir(P.path);
+    const std::string & name = P.name;
+
+    // 1. complete and on the drive
+    int64_t tp = ggml_time_us();
+    int err = 0;
+#ifndef _WIN32
+    if (fsync(fileno(P.f)) != 0) {
+        err = errno;
+    }
+#endif
+    if (fclose(P.f) != 0 && err == 0) {
+        err = errno;
+    }
+#ifndef _WIN32
+    // the KV pieces it names, too (nothing to do for those already there): after a power cut a named piece is whole
+    for (fs::directory_iterator it(kvs_tmp, ec), end; P.has_kvs && !ec && it != end; it.increment(ec)) {
+        const int fd = open(it->path().c_str(), O_RDONLY);
+        if (fd >= 0) {
+            fsync(fd);
+            close(fd);
         }
-        SRV_ERR("cache-disk: the write of %s failed (%s); nothing was deleted, the reply is unchanged\n", name.c_str(),
-                size_mismatch ? "internal error: the bytes written differ from the computed size" : strerror(!f ? err_open : err_write));
-        return false;
+    }
+#endif
+    P.t_fsync = ggml_time_us() - tp;
+    if (err != 0) {
+        fs::remove(P.tmp, ec);
+        fs::remove_all(kvs_tmp, ec);
+        P.log_parts("write failed");
+        SRV_ERR("cache-disk: the write of %s failed (%s); nothing was deleted, the reply is unchanged\n", name.c_str(), strerror(err));
+        return;
     }
 
     // 2. room under the limit: the entries of chats that are not pinned go first, then the pinned ones - the one written
     //    longest ago first in each group, whatever its kind (not the file this save replaces, not the prefix entries it
     //    contains - they go after the rename); an entry that cannot be deleted stays
     const auto counted = [&]() {
-        uint64_t s = 0;
+        uint64_t s = P.kv_live;
         for (const auto & e : index) {
-            if (e.name != name && std::find(contained.begin(), contained.end(), e.name) == contained.end()) {
-                s += e.file_size;
+            if (e.name != name && std::find(P.contained.begin(), P.contained.end(), e.name) == P.contained.end()) {
+                s += e.file_size + e.kv_bytes;
             }
         }
         return s;
     };
     tp = ggml_time_us();
     std::vector<std::string> undeletable;
-    while (counted() + total > limit_bytes) {
+    while (counted() + P.total > limit_bytes) {
         size_t oldest = SIZE_MAX;
         for (size_t i = 0; i < index.size(); i++) {
             const auto & e = index[i];
-            if (e.name == name || std::find(contained.begin(), contained.end(), e.name) != contained.end() ||
+            if (e.name == name || std::find(P.contained.begin(), P.contained.end(), e.name) != P.contained.end() ||
                 std::find(undeletable.begin(), undeletable.end(), e.name) != undeletable.end() ||
-                (is_chat && e.is_snap && e.chat_hash == h.chat_hash)) {   // This chat's own snapshots (listed, not stored)
+                (P.e.is_chat && e.is_snap && e.chat_hash == P.e.chat_hash)) {   // This chat's own snapshots (listed, not stored)
                 continue;
             }
             if (oldest == SIZE_MAX || evicts_before(e, index[oldest])) {
@@ -2865,31 +2978,42 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
             remove_snaps_of(ohash, -1, "its chat left by the size limit");   // a chat's snapshots go with it
         }
     }
-    if (counted() + total > limit_bytes) {
-        fs::remove(tmp, ec);
-        log_parts("no room");
-        SRV_WRN("cache-disk: not saved: %.1f MB do not fit under the %.3f GB limit (entries that cannot be deleted)\n", total/1e6, limit_bytes/1e9);
-        return false;
+    if (counted() + P.total > limit_bytes) {
+        fs::remove(P.tmp, ec);
+        fs::remove_all(kvs_tmp, ec);
+        P.log_parts("no room");
+        SRV_WRN("cache-disk: not saved: %.1f MB do not fit under the %.3f GB limit (entries that cannot be deleted)\n", P.total/1e6, limit_bytes/1e9);
+        return;
     }
 
-    t_evict = ggml_time_us() - tp;
+    P.t_evict = ggml_time_us() - tp;
 
     // 3. the rename makes it visible (replacing a chat's earlier file), then the directory entry is flushed
     tp = ggml_time_us();
-    fs::rename(tmp, path, ec);
-    t_rename = ggml_time_us() - tp;
+    fs::rename(P.tmp, P.path, ec);
+    P.t_rename = ggml_time_us() - tp;
     if (ec) {
         const std::string msg = ec.message();
-        fs::remove(tmp, ec);
-        log_parts("rename failed");
+        fs::remove(P.tmp, ec);
+        fs::remove_all(kvs_tmp, ec);
+        P.log_parts("rename failed");
         SRV_ERR("cache-disk: the rename of %s failed (%s); the temp file is deleted, the reply is unchanged\n", name.c_str(), msg.c_str());
-        return false;
+        return;
+    }
+    fs::remove_all(kvs_path, ec);   // (the entry's earlier pieces: a piece the new state names again keeps its link from kvs_tmp)
+    if (P.has_kvs) {
+        fs::rename(kvs_tmp, kvs_path, ec);
+        if (ec) {
+            SRV_WRN("cache-disk: %s's KV pieces could not be put in place (%s): a restore of it reads the chat again\n", name.c_str(),
+                    ec.message().c_str());
+            fs::remove_all(kvs_tmp, ec);
+        }
     }
     tp = ggml_time_us();
     cd_fsync_dir(dir);
-    t_dirsync = ggml_time_us() - tp;
+    P.t_dirsync = ggml_time_us() - tp;
 
-    for (const auto & cname : contained) {
+    for (const auto & cname : P.contained) {
         for (size_t i = 0; i < index.size(); i++) {
             if (index[i].name == cname) {
                 remove_entry(i, "contained in the new state");
@@ -2898,29 +3022,335 @@ bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_t
         }
     }
 
+    // the check of what is there now: the whole file and every KV piece it names - else find() must not take it, and the chat is
+    // saved again at its next reply or at the server's end (saved_whole())
+    std::error_code ec_size;
+    const uint64_t on_disk = fs::file_size(P.path, ec_size);
+    const size_t   kvs_now = P.has_kvs ? cd_kvs_count(kvs_path) : 0;
+    const bool     whole   = !ec_size && on_disk == P.total && kvs_now == (P.has_kvs ? P.n_kvs : 0);
+    if (!whole) {
+        P.e.usable = false;
+        P.e.why    = string_format("incomplete after its save (%llu of %llu B, %zu of %zu KV pieces)", (unsigned long long) on_disk,
+                (unsigned long long) P.total, kvs_now, P.n_kvs);
+        SRV_ERR("cache-disk: %s: %s\n", name.c_str(), P.e.why.c_str());
+    }
+
     // the index: replace this name's entry (a chat's earlier state), or add it
-    entry e;
-    e.name      = name;
-    e.is_chat   = is_chat;
+    P.e.kv_bytes = P.has_kvs ? cd_kvs_share(kvs_path) : 0;
+    const size_t n_tok   = P.e.n_tokens();
+    const bool   is_open = P.e.is_open;
+    auto it = std::find_if(index.begin(), index.end(), [&](const entry & x) { return x.name == name; });
+    if (it != index.end()) {
+        *it = std::move(P.e);
+    } else {
+        index.push_back(std::move(P.e));
+    }
+
+    // only the openings used last stay (the app's rules and the user's skills change them; a thinking level can be a part of them)
+    const auto n_openings = [&](bool all) {
+        return (size_t) std::count_if(index.begin(), index.end(), [&](const entry & x) { return x.is_open && (all || x.usable); });
+    };
+    while (is_open && (n_openings(false) > CD_MAX_OPENINGS || n_openings(true) > CD_MAX_OPENINGS_ALL)) {
+        const bool all = n_openings(false) <= CD_MAX_OPENINGS;   // (another model's or other settings' count only for the total)
+        size_t oldest = SIZE_MAX;
+        for (size_t i = 0; i < index.size(); i++) {
+            if (index[i].is_open && (all || index[i].usable) && index[i].name != name && (oldest == SIZE_MAX || index[i].t_write < index[oldest].t_write)) {
+                oldest = i;
+            }
+        }
+        if (oldest == SIZE_MAX || !remove_entry(oldest, "an opening not used for the longest time")) {
+            break;
+        }
+    }
+
+    SRV_INF("cache-disk: saved %s: %zu tokens, %zu checkpoints (+%zu in snapshot files), %.1f MB; the next request could start after %.1f ms, on the disk after %.1f ms (checksum %.1f ms); %zu entries, %.3f of %.3f GB\n",
+            name.c_str(), n_tok, P.n_ckpts, P.n_disk, P.total/1e6, P.t_reply/1000.0, (ggml_time_us() - P.t_start)/1000.0,
+            P.t_hash/1000.0, index.size(), total_bytes("")/1e9, limit_bytes/1e9);
+    P.log_parts("saved");
+    ended_ok = whole;
+}
+
+const server_cache_disk::entry * server_cache_disk::chat_entry(const std::string & conv_id, uint64_t lora_hash) const {
+    const std::string cname = chat_name(conv_id);
+    for (const auto & e : index) {
+        if (e.name == cname) {
+            return e.usable && e.tokens && e.lora_hash == lora_hash && e.chat_hash == fnv1a(conv_id.data(), conv_id.size()) &&
+                   e.chat_check == chat_check_of(conv_id) ? &e : nullptr;
+        }
+    }
+    return nullptr;
+}
+
+bool server_cache_disk::saved_whole(const server_prompt & prompt, const std::string & conv_id, uint64_t lora_hash) const {
+    finish();
+    const entry * e = chat_entry(conv_id, lora_hash);
+    std::error_code ec;
+    return e && e->n_tokens() == prompt.tokens.size() && e->tokens->get_common_prefix(prompt.tokens) == e->n_tokens() &&
+           std::filesystem::file_size(std::filesystem::path(dir) / e->name, ec) == e->file_size && !ec;
+}
+
+bool server_cache_disk::saved_longer(const server_prompt & prompt, const std::string & conv_id, uint64_t lora_hash) const {
+    finish();
+    const entry * e = chat_entry(conv_id, lora_hash);
+    return e && e->n_tokens() > prompt.tokens.size() && match(prompt.tokens, *e->tokens).first == prompt.tokens.size();
+}
+
+bool server_cache_disk::has_opening(const server_tokens & tokens, size_t n, uint64_t lora_hash) const {
+    finish();
+    for (const auto & e : index) {
+        if (e.is_open && e.usable && e.lora_hash == lora_hash && e.n_tokens() == n && e.tokens->get_common_prefix(tokens) == n) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void server_cache_disk::openings_used(const server_tokens & tokens) {
+    for (auto & e : index) {
+        if (e.is_open && e.usable && e.n_tokens() <= tokens.size() && e.tokens->get_common_prefix(tokens) == e.n_tokens()) {
+            std::error_code ec;
+            e.t_write = cd_now_us();
+            std::filesystem::last_write_time(std::filesystem::path(dir) / e.name, std::filesystem::file_time_type::clock::now(), ec);
+        }
+    }
+}
+
+bool server_cache_disk::save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
+                             const std::string & conv_id, uint64_t lora_hash, int64_t t_reply_end_us, bool opening) {
+    namespace fs = std::filesystem;
+    if (prompt.tokens.size() == 0) {
+        return false;
+    }
+    finish();
+    ended_ok = false;
+
+    const bool        is_chat = !opening && !conv_id.empty();
+    const std::string name    = is_chat ? chat_name(conv_id) : prefix_name(prompt.tokens, opening);
+    const size_t      n_tok   = prompt.tokens.size();
+    // the tokens as the file keeps them (format 8: with the media's ids)
+    const std::vector<char> packed = prompt.tokens.has_media() ? prompt.tokens.serialize() : std::vector<char>();
+
+    // the RAM tier's rules for prompts without a chat id (server_prompt_cache::alloc): not saved when a saved prefix entry
+    // already contains it fully; prefix entries it contains fully are deleted after the write
+    std::vector<std::string> contained;
+    if (!is_chat && !opening) {
+        for (const auto & e : index) {
+            if (!e.usable || e.is_chat || e.is_snap || e.is_open || !e.tokens || e.lora_hash != lora_hash) {
+                continue;
+            }
+            const size_t lcp = e.tokens->get_common_prefix(prompt.tokens);
+            if (lcp == n_tok) {
+                SRV_INF("cache-disk: not saved: %zu tokens are contained in %s\n", n_tok, e.name.c_str());
+                return false;
+            }
+            if (lcp == e.n_tokens() && e.name != name) {
+                contained.push_back(e.name);
+            }
+        }
+    }
+
+    // (the main state names the engine's KV pieces instead of holding them: linked into the entry's folder below)
+    const size_t size_tgt = llama_state_seq_get_size_ext(ctx_tgt, id_slot, LLAMA_STATE_SEQ_FLAGS_KV_FILES);
+    const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+    // 0 is llama.cpp's answer to an internal error: an empty state would restore "successfully" over the slot's old KV
+    if (size_tgt == 0 || (ctx_dft && size_dft == 0)) {
+        SRV_ERR("cache-disk: not saved: llama.cpp reported an empty %s state (an error while sizing it)\n", size_tgt == 0 ? "main" : "draft");
+        return false;
+    }
+
+    cd_header h;
+    h.version   = packed.empty() ? 7 : 8;
+    h.kind      = opening ? 3 : is_chat ? 1 : 0;
+    h.cfg       = cfg;
+    h.chat_hash  = is_chat ? fnv1a(conv_id.data(), conv_id.size()) : 0;
+    h.chat_check = is_chat ? chat_check_of(conv_id) : 0;
+    h.lora_hash  = lora_hash;
+    h.n_tokens  = n_tok;
+    h.next      = prompt.next;
+    h.next_at   = prompt.next_at;
+    h.next_from = prompt.next_from;
+
+    uint64_t n_header = 0;
+    {
+        cd_writer cw;   // counts only
+        cd_put_header(cw, h);
+        n_header = cw.n;
+    }
+    // A chat's snapshots that are in their own files are not stored again here; their positions are listed
+    // Only the ones made for this history (the prefix hash), and the size-limit loop below never deletes them
+    const std::vector<int64_t> disk_pos = is_chat && max_snaps > 0 ? snapshot_positions(conv_id, &prompt.tokens) : std::vector<int64_t>();
+    std::vector<const common_prompt_checkpoint *> ckpts;
+    for (const auto & c : prompt.checkpoints) {
+        if (std::find(disk_pos.begin(), disk_pos.end(), c.n_tokens) == disk_pos.end()) {
+            ckpts.push_back(&c);
+        }
+    }
+    uint64_t total = n_header + (packed.empty() ? n_tok*sizeof(llama_token) : 8 + packed.size()) + 4;
+    for (const auto * c : ckpts) {
+        total += 8 + 4 + 4 + 4 + 8 + c->data_tgt.size() + 8 + c->data_dft.size() + 8 + c->data_spec.size();
+    }
+    total += 4 + 8*disk_pos.size();
+    total += 8 + size_tgt + 8 + size_dft + 8 + sizeof(CD_END);
+    h.total = total;
+
+    // (the engine's live KV pieces are on the disk already, and a saved state names them: they count, and are never deleted here)
+    const uint64_t kv_live = kv_pool_bytes();
+    if (total + kv_live > limit_bytes) {
+        SRV_WRN("cache-disk: not saved: the state is %.1f MB (+%.1f MB of the chat's KV pieces), over the %.3f GB limit\n", total/1e6,
+                kv_live/1e6, limit_bytes/1e9);
+        return false;
+    }
+
+    // The save's parts, timed (us) - the state copy out of llama.cpp, the checksum, the write (fwrite + fflush, without
+    // the checksum), the file's fsync, the close, making room, the rename, the directory's fsync - and the kernel's dirty /
+    // writeback memory before and after, for the slow saves (dirty-page throttling or the file system's writeback?)
+    int64_t mi_dirty0 = 0, mi_wb0 = 0;
+    cd_meminfo(mi_dirty0, mi_wb0);
+    // the main and the draft state go into the file a piece at a time while it is written (no buffer of a whole context)
+    static const bool mix_ok = cd_mix_stream_check();
+    GGML_ASSERT(mix_ok && "cd_mix_stream differs from cd_mix");
+    auto pp = std::make_shared<pending>();   // what the save's end needs (save_end)
+    pending & P = *pp;
+    P.name  = name;
+    P.total = total;
+    P.mi_dirty0 = mi_dirty0;
+    P.mi_wb0    = mi_wb0;
+
+    const std::string path = (fs::path(dir) / name).string();
+    const std::string tmp  = path + cd_tmp_suffix();
+
+    // 1. the temp file (owner-only), complete and on the disk, before anything in the directory is deleted
+    h.t_write = cd_now_us();
+    int64_t tp = ggml_time_us();
+    FILE * f = cd_create(tmp);
+    const int err_open = errno;   // before the timing calls
+    P.t_open = ggml_time_us() - tp;
+    tp = ggml_time_us();
+    cd_writer w { f, f != nullptr };
+    bool size_mismatch = false;
+    int err_write = 0;   // the errno of the first step that failed, taken right after it
+    if (f) {
+        cd_put_header(w, h);
+        w.hashing = true;
+        if (packed.empty()) {
+            llama_tokens ids(n_tok);
+            for (size_t i = 0; i < n_tok; i++) {
+                ids[i] = prompt.tokens[i];
+            }
+            w.bytes(ids.data(), n_tok*sizeof(llama_token));   // (one call: the checksum goes over each call's bytes, and it is read as one)
+        } else {
+            w.put<uint64_t>(packed.size());
+            w.bytes(packed.data(), packed.size());
+        }
+        w.put<uint32_t>((uint32_t) ckpts.size());
+        for (const auto * c : ckpts) {
+            w.put<int64_t>(c->n_tokens);
+            w.put<int32_t>(c->id_task);
+            w.put<int32_t>(c->pos_min);
+            w.put<int32_t>(c->pos_max);
+            w.blob(c->data_tgt);
+            w.blob(c->data_dft);
+            w.blob(c->data_spec);
+        }
+        w.put<uint32_t>((uint32_t) disk_pos.size());
+        for (const int64_t pos : disk_pos) {
+            w.put<int64_t>(pos);
+        }
+        // the main and the draft state, streamed as blobs (the writer's own time is the file write; the rest of each call is
+        // the copy out of the context). An empty blob is a plain blob(): it leaves the checksum as the file format has it
+        struct state_sink { cd_writer * w; int64_t t_us; };
+        state_sink sink { &w, 0 };
+        const auto put_piece = [](const void * data, size_t size, void * ud) -> bool {
+            auto * sk = (state_sink *) ud;
+            const int64_t t0 = ggml_time_us();
+            sk->w->stream_bytes(data, size);
+            sk->t_us += ggml_time_us() - t0;
+            return sk->w->ok;
+        };
+        const int64_t t_state0 = ggml_time_us();
+        const auto put_state = [&](llama_context * ctx, size_t size, const char * what) {
+            if (size == 0) {
+                w.blob(std::vector<uint8_t>());
+                return;
+            }
+            w.stream_begin(size);
+            const size_t got = llama_state_seq_get_data_cb(ctx, id_slot, ctx == ctx_tgt ? LLAMA_STATE_SEQ_FLAGS_KV_FILES :
+                                                           LLAMA_STATE_SEQ_FLAGS_NONE, put_piece, &sink, CD_STATE_PIECE);
+            w.stream_end();
+            if (w.ok && got != size) {
+                SRV_ERR("cache-disk: the %s state could not be read from the context (%zu of %zu B)\n", what, got, size);
+                w.ok = false;
+            }
+        };
+        put_state(ctx_tgt, size_tgt, "main");
+        put_state(ctx_dft, ctx_dft ? size_dft : 0, "draft");
+        const int64_t t_main_copy = ggml_time_us() - t_state0 - sink.t_us;
+        P.t_copy = t_main_copy;
+        w.hashing = false;
+        w.put<uint64_t>(w.hash);
+        w.bytes(CD_END, sizeof(CD_END));
+        if (!w.ok && err_write == 0) {
+            err_write = errno;   // an fwrite failed
+        }
+        size_mismatch = w.ok && w.n != total;
+        w.ok = w.ok && !size_mismatch;
+        if (w.ok && fflush(f) != 0) {
+            err_write = errno;
+            w.ok = false;
+        }
+        P.t_write = ggml_time_us() - tp - w.t_hash_us - t_main_copy;
+    }
+    std::error_code ec;
+    // the KV pieces the state names, kept by links in the entry's folder (made under the temp name, renamed with the entry; no
+    // folder when the engine has no KV store)
+    P.tmp = tmp;
+    P.path = path;
+    P.has_kvs = w.ok && llama_state_seq_kv_link(ctx_tgt, id_slot, cd_kvs_dir(tmp).c_str());
+    if (P.has_kvs) {
+        P.n_kvs = cd_kvs_count(cd_kvs_dir(tmp));
+    } else {
+        fs::remove_all(cd_kvs_dir(tmp), ec);
+    }
+    P.t_hash = w.t_hash_us;
+    if (!w.ok) {
+        if (f) {
+            fclose(f);
+            fs::remove(tmp, ec);   // only a temp file this save created (one found at that name is another writer's)
+            P.log_parts("write failed");
+        }
+        SRV_ERR("cache-disk: the write of %s failed (%s); nothing was deleted, the reply is unchanged\n", name.c_str(),
+                size_mismatch ? "internal error: the bytes written differ from the computed size" : strerror(!f ? err_open : err_write));
+        ended_ok = false;
+        return false;
+    }
+
+    entry & e = P.e;
+    e.name       = name;
+    e.is_chat    = is_chat;
+    e.is_open    = opening;
     e.chat_hash  = h.chat_hash;
     e.chat_check = h.chat_check;
     e.lora_hash  = lora_hash;
-    e.file_size = total;
-    e.t_write   = h.t_write;
-    e.usable    = true;
-    e.tokens    = std::move(toks);
-    const size_t n_tok = e.tokens.size();
-    auto it = std::find_if(index.begin(), index.end(), [&](const entry & x) { return x.name == name; });
-    if (it != index.end()) {
-        *it = std::move(e);
-    } else {
-        index.push_back(std::move(e));
-    }
+    e.file_size  = total;
+    e.t_write    = h.t_write;
+    e.usable     = true;
+    e.resumes_from = prompt.resumes_from();
+    e.tokens     = std::make_shared<const server_tokens>(prompt.tokens.clone());
+    P.f         = f;
+    P.kv_live   = kv_live;
+    P.contained = std::move(contained);
+    P.n_ckpts   = ckpts.size();
+    P.n_disk    = disk_pos.size();
+    P.t_start   = t_reply_end_us;
+    P.t_reply   = ggml_time_us() - t_reply_end_us;
 
-    SRV_INF("cache-disk: saved %s: %zu tokens, %zu checkpoints (+%zu in snapshot files), %.1f MB in %.1f ms (reply end -> rename; checksum %.1f ms); %zu entries, %.3f of %.3f GB\n",
-            name.c_str(), n_tok, ckpts.size(), disk_pos.size(), total/1e6, (ggml_time_us() - t_reply_end_us)/1000.0,
-            w.t_hash_us/1000.0, index.size(), total_bytes("")/1e9, limit_bytes/1e9);
-    log_parts("saved");
+    // The rest - the flush to the drive above all, most of a save's time - needs nothing of the context
+    ended_ok = false;
+    try {
+        ending = std::thread([this, pp]() { save_end(*pp); });
+    } catch (const std::system_error &) {
+        save_end(P);   // (no thread to be had)
+    }
     return true;
 }
 
@@ -2930,10 +3360,16 @@ server_cache_disk::pick server_cache_disk::find(const server_prompt & slot_promp
     if (tokens_new.size() == 0) {
         return pk;
     }
+    finish();
+
+    const auto serves = [&](const std::pair<size_t, size_t> & m, size_t n_mem, int resumes_from) {
+        return server_state_serves(m, n_mem, tokens_new.size(), can_cut, resumes_from);
+    };
 
     // the slot's own content is the base, as in server_prompt_cache::load
-    const size_t lcp_base = slot_prompt.tokens.get_common_prefix(tokens_new);
-    float f_keep_best = slot_prompt.tokens.size() > 0 ? float(lcp_base) / slot_prompt.tokens.size() : -1.0f;
+    const auto   m_slot   = match(slot_prompt.tokens, tokens_new);
+    const size_t lcp_base = serves(m_slot, slot_prompt.tokens.size(), slot_prompt.resumes_from());
+    float f_keep_best = lcp_base > 0 ? float(m_slot.first) / slot_prompt.tokens.size() : -1.0f;
     float f_sim_best  = float(lcp_base) / tokens_new.size();
 
     // 1. by chat id: its own entry, when it shares more of the request than the slot holds and >= 25 % of its own tokens
@@ -2952,13 +3388,15 @@ server_cache_disk::pick server_cache_disk::find(const server_prompt & slot_promp
             } else if (e.lora_hash != lora_hash) {
                 SRV_INF("cache-disk: not used %s: saved with another LoRA set\n", cname.c_str());
             } else {
-                const size_t lcp = cd_lcp(e.tokens, tokens_new);
+                const auto   m    = match(*e.tokens, tokens_new);
+                const size_t have = e.n_tokens();
                 // Below 25 %, also when one of the chat's disk snapshots lies inside the shared part (an edited older
                 // message): a snapshot holds only the state that cannot be cut back, the chat file brings the rest up to it
-                const bool snap = lcp > lcp_base && 4*lcp < e.tokens.size() && max_snaps > 0 && lcp >= 2 &&
-                        find_snapshot(conv_id, lora_hash, 0, (int32_t) std::min<size_t>(lcp, tokens_new.size() - 1) - 1,
-                              std::max<int32_t>(0, (int32_t) lcp - n_swa), tokens_new) != SIZE_MAX;   // The server's own threshold
-                if (lcp > lcp_base && (4*lcp >= e.tokens.size() || snap)) {
+                const bool snap = m.second > lcp_base && 4*m.first < have && max_snaps > 0 && m.second >= 2 &&
+                        find_snapshot(conv_id, lora_hash, 0, (int32_t) std::min<size_t>(m.second, tokens_new.size() - 1) - 1,
+                              std::max<int32_t>(0, (int32_t) m.second - n_swa), tokens_new) != SIZE_MAX;   // The server's own threshold
+                const size_t lcp = snap ? m.second : serves(m, have, e.resumes_from);
+                if (lcp > lcp_base && (4*m.first >= have || snap)) {
                     pk.i   = i;
                     pk.lcp = lcp;
                     pk.how = snap ? "chat id, for a disk snapshot inside the shared part" : "chat id";
@@ -2969,18 +3407,34 @@ server_cache_disk::pick server_cache_disk::find(const server_prompt & slot_promp
         }
     }
 
-    if (chat_only) {
+    // 2. the longest opening the request begins with (a chat's first message, or a chat whose own state does not serve it)
+    size_t best = lcp_base;
+    for (size_t i = 0; i < index.size(); i++) {
+        const auto & e = index[i];
+        if (!e.is_open || !e.usable || e.lora_hash != lora_hash) {
+            continue;
+        }
+        const auto m = match(*e.tokens, tokens_new);
+        if (m.first == e.n_tokens() && m.second > best) {
+            best   = m.second;
+            pk.i   = i;
+            pk.lcp = m.second;
+            pk.how = "the shared opening";
+        }
+    }
+    if (pk.ok() || chat_only) {
         return pk;
     }
 
-    // 2. by longest beginning: the RAM tier's choice rule over the prefix entries (f_keep >= 0.25, better f_keep and f_sim)
+    // 3. by longest beginning: the RAM tier's choice rule over the prefix entries (f_keep >= 0.25, better f_keep and f_sim)
     for (size_t i = 0; i < index.size(); i++) {
         const auto & e = index[i];
-        if (!e.usable || e.is_chat || e.is_snap || e.tokens.empty() || e.lora_hash != lora_hash) {
+        if (!e.usable || e.kind() != 0 || e.n_tokens() == 0 || e.lora_hash != lora_hash) {
             continue;
         }
-        const size_t lcp = cd_lcp(e.tokens, tokens_new);
-        const float f_keep_cur = float(lcp) / e.tokens.size();
+        const auto   m   = match(*e.tokens, tokens_new);
+        const size_t lcp = serves(m, e.n_tokens(), -1);
+        const float f_keep_cur = lcp > 0 ? float(m.first) / e.n_tokens() : 0.0f;
         const float f_sim_cur  = float(lcp) / tokens_new.size();
         if (f_keep_cur < 0.25f) {
             continue;
@@ -2999,19 +3453,26 @@ server_cache_disk::pick server_cache_disk::find(const server_prompt & slot_promp
 server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, server_prompt & prompt, const server_tokens & tokens_new,
                                                              llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
                                                              const std::string & conv_id) {
+    finish();
     const int64_t t0 = ggml_time_us();
     entry & e = index[pk.i];
     const std::string path = (std::filesystem::path(dir) / e.name).string();
 
-    // read and check the whole entry before touching the slot, so a bad file is refused without harm; every length is
-    // bounded by the bytes left in the file and by --cache-disk-gb, and an allocation failure is a refusal, never a crash.
-    // The main state (the largest piece next to the checkpoints) is read into memory that is not zero-filled first; the
-    // checkpoints are std::vector<uint8_t> (the server's own type), which a resize zero-fills
+    // the header and the checkpoints are read and checked before the slot is touched, so a bad header is refused without
+    // harm; every length is bounded by the bytes left in the file and by --cache-disk-gb, and an allocation failure is a
+    // refusal, never a crash. The main state (the largest part: a whole context) goes into the slot a piece at a time as it
+    // is read, with no buffer of its size; its checksum is known only at the file's end, so a damaged main state is found
+    // after the slot was written (RESTORE_FAILED: the caller clears the slot and the request re-reads). The checkpoints are
+    // std::vector<uint8_t> (the server's own type), which a resize zero-fills
+    static const bool mix_ok = cd_mix_stream_check();
+    GGML_ASSERT(mix_ok && "cd_mix_stream differs from cd_mix");
     server_prompt                  p_new;
-    std::unique_ptr<uint8_t[]>     main_buf;
     uint64_t                       main_len = 0;
-    std::vector<uint8_t>           drft;
-    llama_tokens                   toks;
+    bool                           touched  = false;   // the slot's memory was written
+    bool                           main_loaded = false;
+    bool                           drft_ok     = false;   // the draft state, as the server's draft context needs it
+    uint64_t                       drft_len    = 0;
+    server_tokens                  toks;
     bool ok        = false;
     bool transient = false;   // cannot open / replaced between the size and the open: tried again at the next lookup
     std::string why;
@@ -3031,15 +3492,16 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
             cd_reader r { f, fsize };
             cd_header h;
             const bool hdr = cd_get_header(r, h);
+            p_new.next      = h.next;   // a cut reply's kept next word goes with the state (server_prompt::next)
+            p_new.next_at   = h.next_at;
+            p_new.next_from = h.next_from;
             if (hdr && cd_version_ok(h.version) && h.total != fsize) {
                 why       = "its size changed since it was indexed (replaced or being written)";
                 transient = true;
-            } else if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || h.kind != (e.is_chat ? 1u : 0u) ||
+            } else if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || !cfg.fits(h.n_tokens) || h.kind != e.kind() ||
                        h.lora_hash != e.lora_hash ||
                        (e.is_chat && (h.chat_hash != fnv1a(conv_id.data(), conv_id.size()) || h.chat_check != chat_check_of(conv_id)))) {
                 why = "the header no longer matches (changed on disk, another chat or other settings)";
-            } else if (h.n_tokens > r.left() / sizeof(llama_token) || (sizeof(size_t) < 8 && h.n_tokens > SIZE_MAX / sizeof(llama_token))) {
-                why = "damaged token count";
             } else {
                 // The header passed - the slot's own snapshots go now, before the file's buffers are
                 // allocated (so they and the file's snapshots / main state are never in RAM together, the engine's plan counts
@@ -3054,8 +3516,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                     prompt.checkpoints.clear();
                 }
                 r.hashing = true;
-                toks.resize((size_t) h.n_tokens);
-                r.bytes(toks.data(), h.n_tokens*sizeof(llama_token));
+                toks = cd_get_tokens(r, h, tokens_new.has_mtmd);   // (has_mtmd as the request has it, as the RAM tier's clone() keeps it)
                 uint32_t n_ckpt = 0;
                 r.get(n_ckpt);
                 if (r.ok && n_ckpt > r.left() / CD_CKPT_MIN_BYTES) {
@@ -3085,26 +3546,64 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                 if (r.ok && (main_len > r.left() || (sizeof(size_t) < 8 && main_len > SIZE_MAX))) {
                     r.ok = false;
                 }
-                if (r.ok) {
-                    main_buf.reset(new uint8_t[(size_t) main_len]);   // default-initialised: no zero fill
-                    r.bytes(main_buf.get(), main_len);
+                // a state blob of len bytes into ctx's slot sequence, a piece at a time as it is read
+                struct state_src { cd_reader * r; uint64_t left; };
+                const auto get_piece = [](void * dst, size_t size, void * ud) -> bool {
+                    auto * ms = (state_src *) ud;
+                    if (size > ms->left) {
+                        return false;   // the state asks for more than its blob holds
+                    }
+                    ms->left -= size;
+                    return ms->r->stream_bytes(dst, size);
+                };
+                const auto load_state = [&](llama_context * ctx, uint64_t len) {
+                    state_src src { &r, len };
+                    touched = true;
+                    r.stream_begin(len);
+                    const size_t got = llama_state_seq_set_data_cb(ctx, id_slot, LLAMA_STATE_SEQ_FLAGS_NONE, get_piece, &src, CD_STATE_PIECE);
+                    const bool loaded = got == len && src.left == 0;
+                    if (!loaded) {
+                        r.ok = false;   // the reader stands inside the blob: the rest of the file cannot be read in step
+                    }
+                    r.stream_end();
+                    return loaded;
+                };
+                if (r.ok && main_len > 0) {
+                    // the KV pieces the state names, from the entry's folder (links or copies) into the engine's own
+                    std::error_code ec_kv;
+                    if (std::filesystem::is_directory(cd_kvs_dir(path), ec_kv)) {
+                        llama_state_kv_adopt(ctx_tgt, cd_kvs_dir(path).c_str());
+                    }
+                    main_loaded = load_state(ctx_tgt, main_len);
                 }
-                r.blob(drft);
+                r.get(drft_len);
+                if (r.ok && drft_len > r.left()) {
+                    r.ok = false;
+                }
+                if (r.ok && drft_len > 0 && ctx_dft) {
+                    drft_ok = load_state(ctx_dft, drft_len);
+                } else if (r.ok && drft_len > 0) {
+                    r.ok = false;   // a draft state this server has no context for (the header's settings normally refuse it first)
+                } else {
+                    drft_ok = !ctx_dft;
+                }
                 r.hashing = false;
                 t_hash_us = r.t_hash_us;
                 uint64_t sum = 0;
                 r.get(sum);
                 char end[8];
                 r.bytes(end, sizeof(end));
-                if (!r.ok || r.pos != fsize || memcmp(end, CD_END, sizeof(end)) != 0) {
+                if (touched && (!main_loaded || (drft_len > 0 && ctx_dft && !drft_ok))) {
+                    why = "the state did not load into the slot (damaged, or another engine's layout)";
+                } else if (!r.ok || r.pos != fsize || memcmp(end, CD_END, sizeof(end)) != 0) {
                     why = "truncated or damaged contents";
                 } else if (sum != r.hash) {
                     why = "checksum mismatch (the file was damaged or changed)";
                 } else if (main_len == 0) {
                     why = "an empty main state";   // set_data(.., 0) would "succeed" over the slot's old KV
-                } else if (!drft.empty() && !ctx_dft) {
+                } else if (drft_len > 0 && !ctx_dft) {
                     why = "it holds a draft state but this server has no draft context";
-                } else if (drft.empty() && ctx_dft) {
+                } else if (drft_len == 0 && ctx_dft) {
                     why = "this server has a draft context but the file holds no draft state";
                 } else {
                     ok = true;
@@ -3124,7 +3623,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
             e.why    = why;
         }
         SRV_WRN("cache-disk: refused %s: %s (left in place; %sthe request re-reads)\n", e.name.c_str(), why.c_str(),
-                transient ? "its index entry is checked again; " : "");
+                transient ? "its index entry is checked again; " : touched ? "the slot is cleared, " : "");
         if (transient) {
             // a file that is gone leaves the index; one that changed (e.g. replaced) is read again from its header, so a
             // stale entry cannot keep winning the lookup
@@ -3138,6 +3637,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                 entry fresh;
                 fresh.name      = ename;
                 fresh.is_chat   = e.is_chat;
+                fresh.is_open   = e.is_open;
                 fresh.file_size = std::filesystem::file_size(path, ec2);
                 if (ec2) {
                     fresh.file_size = 0;
@@ -3150,24 +3650,18 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
                 index[ei] = std::move(fresh);
             }
         }
-        return RESTORE_REFUSED;
+        return touched ? RESTORE_FAILED : RESTORE_REFUSED;
     }
 
     // the RAM tier's restore (server_prompt_cache::load): the state into the slot's sequence, then the prompt
     try {
-        if (llama_state_seq_set_data_ext(ctx_tgt, main_buf.get(), (size_t) main_len, id_slot, 0) != main_len) {
-            SRV_ERR("cache-disk: failed to restore %s (%llu B) into the slot; the slot is cleared, the request re-reads\n", e.name.c_str(), (unsigned long long) main_len);
-            return RESTORE_FAILED;
-        }
-        main_buf.reset();
-        if (!drft.empty() &&
-            llama_state_seq_set_data_ext(ctx_dft, drft.data(), drft.size(), id_slot, 0) != drft.size()) {
-            SRV_ERR("cache-disk: failed to restore the draft state of %s; the slot is cleared, the request re-reads\n", e.name.c_str());
-            return RESTORE_FAILED;
-        }
+        // (the main and the draft state are in the slot already, read with the file)
         const size_t n_tok = toks.size();
-        p_new.tokens = server_tokens(toks, tokens_new.has_mtmd);   // keeps the multimodal flag, as the RAM tier's clone() does
+        p_new.tokens = std::move(toks);
         prompt = std::move(p_new);
+        if (e.is_open) {
+            openings_used(prompt.tokens);
+        }
 
         SRV_INF("cache-disk: restored %s by %s: %zu tokens (%zu shared with the request of %zu), %zu checkpoints (+%u in snapshot files), %.1f MB in %.1f ms (checksum %.1f ms)\n",
                 e.name.c_str(), pk.how, n_tok, pk.lcp, tokens_new.size(), prompt.checkpoints.size(), n_disk_listed, e.file_size/1e6,
@@ -3180,6 +3674,7 @@ server_cache_disk::restore_result server_cache_disk::restore(const pick & pk, se
 }
 
 int64_t server_cache_disk::erase_chat(const std::string & conv_id, const char * why) {
+    finish();
     namespace fs = std::filesystem;
     const std::string cname = chat_name(conv_id);
     // The chat's snapshot files first (counted in the bytes deleted)
@@ -3212,6 +3707,7 @@ int64_t server_cache_disk::erase_chat(const std::string & conv_id, const char * 
             SRV_WRN("cache-disk: could not delete %s: %s\n", cname.c_str(), ec.message().c_str());
             return -1;
         }
+        fs::remove_all(cd_kvs_dir(path), ec);
         SRV_INF("cache-disk: deleted %s (%.1f MB, %s; not in this server's index)\n", cname.c_str(), size/1e6, why);
         return (int64_t) size;
     }
@@ -3219,6 +3715,7 @@ int64_t server_cache_disk::erase_chat(const std::string & conv_id, const char * 
 }
 
 std::pair<size_t, uint64_t> server_cache_disk::clear() {
+    finish();
     namespace fs = std::filesystem;
     size_t   n_files = 0;
     uint64_t n_bytes = 0;
@@ -3250,6 +3747,7 @@ std::pair<size_t, uint64_t> server_cache_disk::clear() {
             SRV_WRN("cache-disk: clear: could not delete %s: %s\n", name.c_str(), ec2.message().c_str());
             continue;
         }
+        fs::remove_all(cd_kvs_dir(it->path().string()), ec2);
         n_files++;
         n_bytes += size;
         index.erase(std::remove_if(index.begin(), index.end(), [&](const entry & e) { return e.name == name; }), index.end());
@@ -3330,6 +3828,7 @@ static int cd_copy_for_chat(const std::string & src, const std::string & tmp, ui
 }
 
 server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & from, const std::string & to) {
+    finish();
     namespace fs = std::filesystem;
     fork_result res;
     const uint64_t hash_from  = fnv1a(from.data(), from.size());
@@ -3374,7 +3873,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         uint64_t s = 0;
         for (const auto & e : index) {
             if (!is_to(e)) {
-                s += e.file_size;
+                s += e.file_size + e.kv_bytes;
             }
         }
         return s;
@@ -3408,6 +3907,12 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
             res.skipped++;
             continue;
         }
+        // its KV pieces by links in the copy's folder (no copy of their bytes where links work)
+        const std::string kvs_src = cd_kvs_dir((fs::path(dir) / s.name).string());
+        if (fs::is_directory(kvs_src, ec) && !cd_kvs_link_all(kvs_src, cd_kvs_dir(tmp))) {
+            SRV_WRN("cache-disk: fork %s -> %s: %s's KV pieces not all linked: a restore of the copy reads the chat again\n",
+                    lf.c_str(), lt.c_str(), s.name.c_str());
+        }
         while (counted() + staged_bytes + s.file_size > limit_bytes) {
             size_t oldest = SIZE_MAX;
             for (size_t i = 0; i < index.size(); i++) {
@@ -3434,6 +3939,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         }
         if (counted() + staged_bytes + s.file_size > limit_bytes) {
             fs::remove(tmp, ec);
+            fs::remove_all(cd_kvs_dir(tmp), ec);
             SRV_WRN("cache-disk: fork %s -> %s: %s (%.1f MB) not copied: no room under the %.3f GB limit (the rest cannot be deleted)\n",
                     lf.c_str(), lt.c_str(), s.name.c_str(), s.file_size/1e6, limit_bytes/1e9);
             res.skipped++;
@@ -3456,6 +3962,7 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
     if (n_old < 0) {
         for (const auto & s : st) {
             fs::remove(s.tmp, ec);
+            fs::remove_all(cd_kvs_dir(s.tmp), ec);
         }
         res.failed = true;
         res.replace_failed = true;
@@ -3467,8 +3974,16 @@ server_cache_disk::fork_result server_cache_disk::fork_chat(const std::string & 
         if (ec) {
             SRV_ERR("cache-disk: fork %s -> %s: the rename of %s failed (%s); not copied\n", lf.c_str(), lt.c_str(), s.e.name.c_str(), ec.message().c_str());
             fs::remove(s.tmp, ec);
+            fs::remove_all(cd_kvs_dir(s.tmp), ec);
             res.skipped++;
             continue;
+        }
+        if (fs::is_directory(cd_kvs_dir(s.tmp), ec)) {
+            fs::remove_all(cd_kvs_dir(s.path), ec);
+            fs::rename(cd_kvs_dir(s.tmp), cd_kvs_dir(s.path), ec);
+            s.e.kv_bytes = ec ? 0 : cd_kvs_share(cd_kvs_dir(s.path));
+        } else {
+            s.e.kv_bytes = 0;
         }
         index.erase(std::remove_if(index.begin(), index.end(), [&](const entry & x) { return x.name == s.e.name; }), index.end());
         res.bytes += s.e.file_size;
@@ -3536,6 +4051,7 @@ size_t server_cache_disk::remove_snaps_of(uint64_t chat_hash, int64_t newer_than
 }
 
 std::vector<int64_t> server_cache_disk::snapshot_positions(const std::string & conv_id, const server_tokens * tokens) const {
+    finish();
     std::vector<int64_t> pos;
     const uint64_t h = fnv1a(conv_id.data(), conv_id.size());
     for (const auto & e : index) {
@@ -3550,6 +4066,7 @@ std::vector<int64_t> server_cache_disk::snapshot_positions(const std::string & c
 
 bool server_cache_disk::write_snapshot(const common_prompt_checkpoint & c, const server_tokens & tokens, const std::string & conv_id,
                                        uint64_t lora_hash, bool * fresh) {
+    finish();
     namespace fs = std::filesystem;
     if (fresh) {
         *fresh = false;
@@ -3731,6 +4248,7 @@ bool server_cache_disk::write_snapshot(const common_prompt_checkpoint & c, const
 
 size_t server_cache_disk::find_snapshot(const std::string & conv_id, uint64_t lora_hash, int64_t newer_than, int32_t pos_next,
                                         int32_t pos_min_thold, const server_tokens & tokens) const {
+    finish();
     const uint64_t h  = fnv1a(conv_id.data(), conv_id.size());
     const uint64_t hc = chat_check_of(conv_id);
     size_t best = SIZE_MAX;
@@ -3753,6 +4271,7 @@ size_t server_cache_disk::find_snapshot(const std::string & conv_id, uint64_t lo
 }
 
 bool server_cache_disk::snapshot_where(size_t i, int64_t & n_tokens, int32_t & pos_min, int32_t & pos_max) const {
+    finish();
     if (i >= index.size() || !index[i].is_snap) {
         return false;
     }
@@ -3763,6 +4282,7 @@ bool server_cache_disk::snapshot_where(size_t i, int64_t & n_tokens, int32_t & p
 }
 
 bool server_cache_disk::read_snapshot(size_t i, const std::string & conv_id, common_prompt_checkpoint & out) {
+    finish();
     const int64_t t0 = ggml_time_us();
     entry & e = index[i];
     const std::string path = (std::filesystem::path(dir) / e.name).string();
@@ -3782,7 +4302,7 @@ bool server_cache_disk::read_snapshot(size_t i, const std::string & conv_id, com
             cd_reader r { f, fsize };
             cd_header h;
             const bool hdr = cd_get_header(r, h);
-            if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || h.kind != 2u || h.total != fsize || h.lora_hash != e.lora_hash ||
+            if (!hdr || !cd_version_ok(h.version) || !(h.cfg == cfg) || !cfg.fits(h.n_tokens) || h.kind != 2u || h.total != fsize || h.lora_hash != e.lora_hash ||
                 h.chat_hash != fnv1a(conv_id.data(), conv_id.size()) || h.chat_check != chat_check_of(conv_id)) {
                 why = "the header no longer matches (changed on disk, truncated, another chat or other settings)";
             } else {
@@ -3831,6 +4351,7 @@ bool server_cache_disk::read_snapshot(size_t i, const std::string & conv_id, com
 }
 
 size_t server_cache_disk::drop_snapshots_after(const std::string & conv_id, int64_t n_tokens, const server_tokens & tokens) {
+    finish();
     // the chat's snapshots whose tokens before them are no longer the request's: another history, never usable again.
     // At any position, also at or before n_tokens (a snapshot there with another prefix is another history too)
     GGML_UNUSED(n_tokens);
@@ -3851,6 +4372,7 @@ size_t server_cache_disk::drop_snapshots_after(const std::string & conv_id, int6
 
 // A snapshot this reply wrote, when the chat file's save that should list it did not happen (no orphan)
 bool server_cache_disk::remove_snapshot(const std::string & conv_id, int64_t n_tokens, const char * reason) {
+    finish();
     const std::string name = snap_name(conv_id, n_tokens);
     for (size_t i = 0; i < index.size(); i++) {
         if (index[i].name == name) {
@@ -3862,6 +4384,7 @@ bool server_cache_disk::remove_snapshot(const std::string & conv_id, int64_t n_t
 
 // Whether the chat's snapshot at that position, made for this history, is on the disk
 bool server_cache_disk::has_snapshot(const std::string & conv_id, int64_t n_tokens, const server_tokens & tokens) const {
+    finish();
     const auto pos = snapshot_positions(conv_id, &tokens);
     return std::find(pos.begin(), pos.end(), n_tokens) != pos.end();
 }

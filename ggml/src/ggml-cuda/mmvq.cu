@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "quantize.cuh"
+#include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -1779,10 +1780,11 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+    const char * src1_q8_1 = (const char *) ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     const size_t  q8_1_size   = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
-    const char * src1_q8_1 = nullptr;
-    {
+    if (src1_q8_1 == nullptr) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;

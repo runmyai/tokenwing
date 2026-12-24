@@ -5,6 +5,9 @@
 #include <mublas.h>
 #include <musa_bf16.h>
 #include <musa_fp16.h>
+#include <cstdint>
+
+typedef uint32_t ggml_cuda_thread_mask_t;
 
 #ifdef __MUSA_ARCH__
 #define __CUDA_ARCH__ 1300 // GGML_CUDA_CC_RUBIN

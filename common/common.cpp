@@ -1323,7 +1323,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     mparams.moe_stream_ctx_type_k = (int32_t) cparams.type_k;
     mparams.moe_stream_ctx_type_v = (int32_t) cparams.type_v;
     mparams.moe_stream_ctx_rs_seq = cparams.n_rs_seq;
-    mparams.moe_stream_ctx_flags  = (cparams.kv_unified ? 1 : 0) | (cparams.swa_full ? 2 : 0) | (cparams.offload_kqv ? 4 : 0);
+    mparams.moe_stream_ctx_flags  = (cparams.kv_unified ? 1 : 0) | (cparams.swa_full ? 2 : 0) | (cparams.offload_kqv ? 4 : 0) |
+                                    (cparams.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED ? 8 : 0);
 
     if (params.fit_params && params.moe_stream.empty()) {
         // the fit pass loads the model with no_alloc, which the streamed expert pools need to
@@ -1346,13 +1347,13 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         cparams_dft.n_rs_seq = 0;
 
         const common_fit_extra_model extra = {
-            /*.path_model   =*/ params_dft.model.path.c_str(),
+            /*.paths_model  =*/ params_dft.model.get_paths(),
             /*.mparams      =*/ &mparams_dft,
             /*.cparams      =*/ &cparams_dft,
             /*.shares_model =*/ !has_draft, // an MTP context runs on the weights of the main model
         };
 
-        common_fit_params(params.model.path.c_str(), &mparams, &cparams,
+        common_fit_params(params.model.get_paths(), &mparams, &cparams,
             params.tensor_split,
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
@@ -1361,7 +1362,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+    llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
         return;
     }
@@ -1371,6 +1372,41 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     }
 
     pimpl->model.reset(model);
+
+    // The no -c streaming default set at argument time (65536) did not know the model's trained length yet:
+    // clamp it to min(65536, n_ctx_train) now that the model is loaded, so a model trained for less never gets
+    // a context past its training length from the default alone. An explicit -c (cli_explicit, also via env) is
+    // the user's to keep; the context layer still warns past the trained length. This runs for every tool and
+    // the server, which all create their context from these params after the load.
+    if (!params.moe_stream.empty() && params.n_ctx == 65536 && params.cli_explicit.count("-c") == 0 &&
+            params.cli_explicit.count("--ctx-size") == 0) {
+        const int32_t n_ctx_train = (int32_t) llama_model_n_ctx_train(model);
+        if (n_ctx_train > 0 && n_ctx_train < params.n_ctx) {
+            params.n_ctx  = n_ctx_train;
+            cparams.n_ctx = n_ctx_train;
+            COM_INF("%s: no context size given: the streaming default clamps to the trained length (%u tokens)\n",
+                    __func__, llama_model_n_ctx_train(model));
+        }
+    }
+
+    // With streaming and the fast-prefill group, an explicit -c 0 (the trained length) read as 0 at argument time,
+    // so the batch rule there took the small-context branch. Now that the model is loaded, its trained length is
+    // known: re-apply the rule to -b/-ub the user did not set (cli_explicit still holds what was given on the
+    // command line or in the environment). The load's VRAM fit already used the argument-time -ub (the larger,
+    // safer side when this rule shrinks it); only the context created below sees the corrected sizes.
+    if (!params.moe_stream.empty() && params.moe_stream_fast_prefill != 0 && params.n_ctx == 0 &&
+        (int32_t) llama_model_n_ctx_train(model) >= 262144) {
+        if (params.cli_explicit.count("-b") == 0) {
+            params.n_batch = 1024;
+            cparams.n_batch = 1024;
+        }
+        if (params.cli_explicit.count("-ub") == 0) {
+            params.n_ubatch = std::min<int32_t>(1024, params.n_batch);
+            cparams.n_ubatch = params.n_ubatch;
+        }
+        COM_INF("%s: the trained context length (%u tokens) re-applies the fast-prefill batch rule: n_batch %d, n_ubatch %d\n",
+                __func__, llama_model_n_ctx_train(model), params.n_batch, params.n_ubatch);
+    }
 
     if (model_only) {
         return;
@@ -1968,6 +2004,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.moe_stream_vram_follow_pinned   = params.moe_stream_vram_follow_pinned;
     mparams.moe_stream_vram_parallel        = params.moe_stream_vram_parallel;
     mparams.moe_stream_vram_copyback        = params.moe_stream_vram_copyback;
+    mparams.moe_stream_unified_tier         = params.moe_stream_unified_tier;
     mparams.moe_stream_async_h2d            = params.moe_stream_async_h2d;
     mparams.moe_stream_overlap          = params.moe_stream_overlap;
     mparams.moe_stream_ram              = params.moe_stream_ram;
@@ -1978,6 +2015,19 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
     mparams.load_mtp                    = std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
 
     return mparams;
+}
+
+struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams) {
+    if (paths.size() == 1) {
+        return llama_model_load_from_file(paths[0].c_str(), mparams);
+    }
+
+    std::vector<const char *> c_paths;
+    c_paths.reserve(paths.size());
+    for (const auto & path : paths) {
+        c_paths.push_back(path.c_str());
+    }
+    return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
@@ -2012,6 +2062,11 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.kv_store_dir      = params.kv_store_dir.empty() ? nullptr : params.kv_store_dir.c_str();
+    cparams.kv_card_share     = params.kv_card_share;
+    if (params.kv_card_share >= 10 && params.kv_card_share < 100 && params.kv_store_dir.empty()) {
+        LOG_WRN("%s: --kv-card-share needs --kv-store-dir: all of the KV stays in memory\n", __func__);
+    }
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
@@ -2159,6 +2214,9 @@ std::string common_detokenize(const struct llama_vocab * vocab, const std::vecto
     std::string text;
     text.resize(std::max(text.capacity(), tokens.size()));
     int32_t n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);
+    if (n_chars == std::numeric_limits<int32_t>::min()) {
+        throw std::runtime_error("Detokenization failed: output text too large, detokenization result exceeds int32_t limit");
+    }
     if (n_chars < 0) {
         text.resize(-n_chars);
         n_chars = llama_detokenize(vocab, tokens.data(), (int32_t)tokens.size(), &text[0], (int32_t)text.size(), false, special);

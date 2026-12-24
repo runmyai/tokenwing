@@ -15,12 +15,17 @@
 
 #include <atomic>
 #include <clocale>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <signal.h>
 #include <thread> // for std::thread::hardware_concurrency
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -37,6 +42,29 @@ static inline void signal_handler(int signal) {
     shutdown_handler(signal);
 }
 
+static std::atomic<bool> handles_signals{false};
+
+// --exit-with-stdin: the end of standard input ends the server as Ctrl+C does; while the model still loads, at once
+static void exit_with_stdin() {
+    std::thread([]() {
+        char buf[256];
+#if defined(_WIN32)
+        // (not through the C library: its lock on stdin, held by the waiting read, would block an exit for another reason)
+        DWORD n = 0;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &n, nullptr) && n > 0) {}
+#else
+        ssize_t n;
+        do {
+            n = read(STDIN_FILENO, buf, sizeof(buf));
+        } while (n > 0 || (n < 0 && errno == EINTR));
+#endif
+        if (!handles_signals.load()) {
+            _exit(0);
+        }
+        signal_handler(SIGINT);
+    }).detach();
+}
+
 // satisfies -Wmissing-declarations (used by llama command)
 int llama_server(int argc, char ** argv);
 
@@ -50,6 +78,22 @@ void llama_server_terminate() {
     }
 }
 
+
+// A crashed server must be gone at once: with a model loaded, a core dump writes many GiB to the disk first, for minutes, and the
+// process that started it sees no exit until then. TOKENWING_CORE_DUMP=1 keeps the system's setting (to debug a crash).
+static void server_no_core_dump() {
+#ifndef _WIN32
+    const char * keep = getenv("TOKENWING_CORE_DUMP");
+    if (keep && *keep && strcmp(keep, "0") != 0) {
+        return;
+    }
+    struct rlimit lim;
+    if (getrlimit(RLIMIT_CORE, &lim) == 0) {
+        lim.rlim_cur = 1;   // (1 byte: Linux makes no dump at all; at 0 a collecting program like systemd-coredump still gets one)
+        setrlimit(RLIMIT_CORE, &lim);
+    }
+#endif
+}
 
 // wrapper function that handles exceptions and logs errors
 // this is to make sure handler_t never throws exceptions; instead, it returns an error response
@@ -101,6 +145,8 @@ int llama_server(int argc, char ** argv) {
     signal(SIGPIPE, SIG_IGN);
 #endif
 
+    server_no_core_dump();
+
     // own arguments required by this example
     common_params params;
 
@@ -112,6 +158,10 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    if (params.exit_with_stdin && !child.is_child()) {
+        exit_with_stdin();
     }
 
     SRV_INF("%s", "initializing ...\n");
@@ -502,6 +552,9 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         if (!ctx_server.load_model(params)) {
             clean_up();
             ctx_http.join();
+            if (!is_run_by_cli) {
+                server_usage_stats_load_failed(params);
+            }
             SRV_ERR("%s", "exiting due to model loading error\n");
             return 1;
         }
@@ -512,7 +565,8 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         SRV_INF("%s", "model loaded\n");
 
         if (!is_run_by_cli) {
-            server_usage_stats_start(params);
+            llama_context * ctx = ctx_server.get_llama_context();
+            server_usage_stats_start(params, llama_get_model(ctx), (int) llama_n_ctx_seq(ctx), [&ctx_server]() { return ctx_server.moe_stream_figures(); });
         }
 
         shutdown_handler = [&](int) {
@@ -537,6 +591,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
+        handles_signals.store(true);
     }
 
     bool uses_default_port = false;

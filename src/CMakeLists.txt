@@ -31,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp
+    llama-kv-store.cpp
     llama-memory-recurrent.cpp
     llama-mmap.cpp
     llama-model-loader.cpp

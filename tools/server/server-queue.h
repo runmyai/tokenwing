@@ -2,6 +2,7 @@
 
 #include "server-task.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -30,6 +31,15 @@ private:
     std::mutex mutex_tasks;
     std::condition_variable condition_tasks;
 
+    // the first pending CANCEL's task id (-1 = none), recorded in post() from any thread; read lock-free
+    // by the context's abort callback on the decode thread, cleared by the main loop after its decode.
+    // Further distinct cancels noted while one is pending wait in cancel_ids_extra (guarded by
+    // mutex_cancel, taken inside mutex_tasks in post() and on its own everywhere else): a second Stop
+    // must never overwrite the first, or the decode loop loses track of the slot its stop aborted.
+    std::atomic<int>                   cancel_id_target {-1};
+    mutable std::mutex                 mutex_cancel;
+    std::unordered_set<int>            cancel_ids_extra;
+
     // used by yield_to_queue, all fields are guarded by mutex_tasks
     struct worker_t {
         std::thread             thread;
@@ -48,6 +58,57 @@ private:
 
 public:
     ~server_queue() { worker_stop(); }
+
+    void note_cancel(int id_target) {
+        if (id_target < 0) {
+            return;
+        }
+        int cur = cancel_id_target.load(std::memory_order_acquire);
+        while (true) {
+            if (cur == id_target) {
+                return;
+            }
+            if (cur < 0 && cancel_id_target.compare_exchange_weak(cur, id_target, std::memory_order_acq_rel)) {
+                return;
+            }
+            std::lock_guard<std::mutex> lock(mutex_cancel);
+            cancel_ids_extra.insert(id_target);
+            return;
+        }
+    }
+
+    int cancel_id_get() const {
+        return cancel_id_target.load(std::memory_order_acquire);
+    }
+
+    // is a cancel for this task id pending (the fast slot or the extra set)?
+    bool cancel_pending_for(int id_target) const {
+        if (id_target < 0) {
+            return false;
+        }
+        if (cancel_id_target.load(std::memory_order_acquire) == id_target) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex_cancel);
+        return cancel_ids_extra.count(id_target) > 0;
+    }
+
+    // clear this id's pending cancel; if it held the fast slot, promote one waiting cancel into it
+    void clear_cancel(int id_target) {
+        std::lock_guard<std::mutex> lock(mutex_cancel);
+        if (cancel_ids_extra.erase(id_target) > 0) {
+            return;
+        }
+        int cur = cancel_id_target.load(std::memory_order_acquire);
+        while (cur == id_target &&
+               !cancel_id_target.compare_exchange_weak(cur, -1, std::memory_order_acq_rel)) {
+        }
+        if (cur == id_target && !cancel_ids_extra.empty()) {
+            const int promote = *cancel_ids_extra.begin();
+            cancel_ids_extra.erase(cancel_ids_extra.begin());
+            cancel_id_target.store(promote, std::memory_order_release);
+        }
+    }
 
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);

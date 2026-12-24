@@ -5,14 +5,21 @@
 
 #include "build-info.h"
 #include "ggml-backend.h"
+#include "llama.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -35,19 +42,14 @@
 
 namespace fs = std::filesystem;
 
-// The project's public web API key: it names the database, it is not a secret.
-static const char * STATS_URL = "https://firestore.googleapis.com/v1/projects/run-my-ai-5876c/databases/(default)/"
-                                "documents:commit?key=AIzaSyDN01Y9bvnKceKI0wbmnsexVyOdC5M1JBU";
-static const char * STATS_DOC = "projects/run-my-ai-5876c/databases/(default)/documents/engineRuns/";
-// The website's update check: it counts one check a day per install (install id, engine version, system) and answers
-// with the release list.
-static const char * CHECK_URL = "https://runmyai.org/api/releases";
+// Where everything goes. What is sent is listed on runmyai.org/data.
+static const char * SHARE_URL = "https://data.runmyai.org/v1/send";
 
 //
 // OS functions: one small function per question, each OS with its own version
 //
 
-// The folder for the install id and the day files; empty when it cannot be found.
+// The folder for the random ID, the days of use and what waits to be sent; empty when it cannot be found.
 static fs::path os_state_dir() {
 #if defined(_WIN32)
     const wchar_t * v = _wgetenv(L"LOCALAPPDATA");
@@ -201,8 +203,68 @@ static std::string os_utc_day() {
     return buf;
 }
 
+// Where this engine runs: "own" (somebody's own computer), "container" (as on most rented graphics cards) or "rented" (a
+// rental company's machine). A container at home counts as one too.
+static std::string os_place() {
+#if defined(__linux__)
+    std::error_code ec;
+    if (fs::exists("/.dockerenv", ec) || fs::exists("/run/.containerenv", ec) || std::getenv("container")) {
+        return "container";
+    }
+    {
+        std::ifstream f("/proc/1/cgroup");
+        std::string line;
+        while (std::getline(f, line)) {
+            for (const char * w : { "docker", "kubepods", "containerd", "lxc" }) {
+                if (line.find(w) != std::string::npos) {
+                    return "container";
+                }
+            }
+        }
+    }
+    std::string names;
+    for (const char * p : { "sys_vendor", "product_name", "chassis_asset_tag" }) {
+        std::ifstream f(std::string("/sys/class/dmi/id/") + p);
+        std::string line;
+        std::getline(f, line);
+        names += line + " ";
+    }
+    if (names.find("Microsoft Corporation") != std::string::npos && names.find("Virtual Machine") != std::string::npos) {
+        return "rented";
+    }
+    std::transform(names.begin(), names.end(), names.begin(), [](unsigned char c) { return (char) std::tolower(c); });
+    for (const char * w : { "amazon", "ec2", "google", "digitalocean", "hetzner", "linode", "akamai", "vultr", "ovh", "scaleway",
+                            "oraclecloud", "alibaba", "tencent", "runpod", "vast", "upcloud", "cloud" }) {
+        if (names.find(w) != std::string::npos) {
+            return "rented";
+        }
+    }
+#endif
+    return "own";
+}
+
+static double os_ram_gib() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX m;
+    m.dwLength = sizeof(m);
+    return GlobalMemoryStatusEx(&m) ? (double) m.ullTotalPhys / (1024.0*1024.0*1024.0) : 0.0;
+#elif defined(__APPLE__)
+    int64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    return sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0) == 0 ? (double) bytes / (1024.0*1024.0*1024.0) : 0.0;
+#else
+    const std::string kb = read_key_value("/proc/meminfo", "MemTotal", ':');
+    return kb.empty() ? 0.0 : std::atof(kb.c_str()) / (1024.0*1024.0);
+#endif
+}
+
 //
-// the record
+// what is told
+//
+// Everyone: a check on each day the engine is used. It has no ID: since when and how often lately it was used, its version
+// and system, and which of the three kinds below are on.
+// Performance data, usage data, crash reports: under a random ID used for nothing else, each with its own switch.
+// Records wait as files until our server has taken them.
 //
 
 static std::string env_str(const char * name) {
@@ -212,10 +274,6 @@ static std::string env_str(const char * name) {
 
 static bool all_of_chars(const std::string & s, const char * allowed) {
     return s.find_first_not_of(allowed) == std::string::npos;
-}
-
-static bool is_install_id(const std::string & s) {
-    return s.size() == 32 && all_of_chars(s, "0123456789abcdef");
 }
 
 static std::string random_chars(const char * alphabet, size_t n) {
@@ -260,256 +318,523 @@ static std::string cut(std::string s, size_t n) {
     return s;
 }
 
-static json str_value(const std::string & s) {
-    return json{ { "stringValue", s } };
+static int days_between(const std::string & a, const std::string & b) {
+    const auto day = [](const std::string & s) -> int64_t {
+        // days since 1970-01-01 of a date in the Gregorian calendar
+        int y = std::atoi(s.substr(0, 4).c_str()), m = std::atoi(s.substr(5, 2).c_str()), d = std::atoi(s.substr(8, 2).c_str());
+        y -= m <= 2;
+        const int64_t era = (y >= 0 ? y : y - 399) / 400;
+        const int64_t yoe = y - era * 400;
+        const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+        return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    };
+    return (int) (day(b) - day(a));
 }
 
-struct usage_stats_state {
+static bool is_day(const std::string & s) {
+    return s.size() == 10 && s[4] == '-' && s[7] == '-' && all_of_chars(s, "0123456789-");
+}
+
+static std::string random_id() {
+    return random_chars("0123456789abcdef", 32);
+}
+
+static json read_json(const fs::path & p) {
+    std::ifstream f(p, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    json j = json::parse_no_throw(text);
+    return j.is_object() ? j : json::object({});
+}
+
+// a stop in the middle leaves the old file or the new one, never half of one
+static bool write_whole(const fs::path & p, const std::string & text) {
+    fs::path tmp = p;
+    tmp += ".tmp";
+    if (!write_file(tmp, text)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::rename(tmp, p, ec);
+    return !ec;
+}
+
+// The model by its own name when it is one of those Run My AI offers, else "other": a file's name can be private.
+static std::string model_name(const llama_model * model) {
+    const auto meta = [&](const std::string & key) {
+        char v[64] = {};
+        llama_model_meta_val_str(model, key.c_str(), v, sizeof(v));
+        return std::string(v);
+    };
+    const std::string arch = meta("general.architecture");
+    const int n_layer = std::atoi(meta(arch + ".block_count").c_str()), n_expert = std::atoi(meta(arch + ".expert_count").c_str());
+    // (told by its shape: the layers, a draft layer more or less, and the experts)
+    static const struct { const char * arch; int n_layer, n_expert; const char * name; } ours[] = {
+        { "bailingmoe3", 43, 512, "Ling 3.0 Flash"     },
+        { "flint",       49, 256, "Flint 40B"          },
+        { "qwen4exp",    48, 512, "Qwen3.8 Flash Next" },
+        { "qwen4exp",    41, 256, "Qwen4 35B A3B"      },
+    };
+    for (const auto & m : ours) {
+        if (arch == m.arch && std::abs(n_layer - m.n_layer) <= 1 && n_expert == m.n_expert) {
+            return m.name;
+        }
+    }
+    return "other";
+}
+
+struct sharing_state {
     std::mutex mutex;
+    std::condition_variable wake;
     httplib::Client * client = nullptr; // the send in flight, for stop()
     std::atomic<bool> stopping{ false };
     std::atomic<bool> done{ false };
+
+    fs::path    dir;
+    std::string url;
+    std::string version;
+    std::string place;
+    std::string build;
+    bool daily = false, performance = false, usage = false, crashes = false;
+
+    // the requests since the last record (mutex)
+    std::string model;
+    int      context = 0;
+    std::string day;
+    int64_t  replies = 0, n_prompt = 0, n_gen = 0;
+    double   t_prompt = 0, t_gen = 0, slowest = 0;
+    std::vector<double> firsts;
+    std::function<json()> figures;
 };
 
 // Owned by the send thread too, so it stays valid when the thread outlives stop().
-static std::shared_ptr<usage_stats_state> g_state;
+static std::shared_ptr<sharing_state> g_state;
 
-// The install id: TOKENWING_INSTALL_ID (an app that starts the engine passes its own), else the one in [dir], made there on
-// first use (32 random hex characters, tied to nothing).
-static std::string install_id_in(const fs::path & dir) {
-    std::string install_id = env_str("TOKENWING_INSTALL_ID");
-    if (!is_install_id(install_id)) {
-        const fs::path id_file = dir / "install-id";
-        install_id = read_first_line(id_file);
-        if (!is_install_id(install_id)) {
-            install_id = random_chars("0123456789abcdef", 32);
-            if (!write_file(id_file, install_id)) {
-                throw std::runtime_error("cannot write the install id");
+static std::string sharing_id(const fs::path & dir) {
+    const fs::path file = dir / "sharing-id";
+    std::string id = read_first_line(file);
+    if (id.size() != 32 || !all_of_chars(id, "0123456789abcdef")) {
+        id = random_id();
+        if (!write_whole(file, id)) {
+            throw std::runtime_error("cannot write the random ID");
+        }
+    }
+    return id;
+}
+
+// Puts a record where it waits to be sent. [choice]: the switch it belongs to, empty for the daily check
+static void note(const fs::path & dir, const std::string & choice, const std::string & kind, const std::string & day, json fields) {
+    const fs::path waiting = dir / "waiting";
+    std::error_code ec;
+    fs::create_directories(waiting, ec);
+    const std::string n = random_id();
+    json record = { { "choice", choice }, { "kind", kind }, { "day", day }, { "n", n }, { "fields", std::move(fields) } };
+    // (a text from outside may hold bytes that are no UTF-8: replaced, never a failure)
+    write_whole(waiting / (day + "-" + n + ".json"), record.dump_safe());
+}
+
+// Today is a day of use: noted once, with what the days before say
+static void note_day(const sharing_state & st) {
+    const std::string day = os_utc_day();
+    const fs::path file = st.dir / "days.json";
+    json kept = read_json(file);
+    std::vector<std::string> days;
+    if (kept.contains("days") && kept["days"].is_array()) {
+        for (const auto & d : kept["days"]) {
+            if (d.is_string() && is_day(d.get<std::string>())) {
+                days.push_back(d.get<std::string>());
             }
         }
     }
-    return install_id;
-}
-
-static void send_record(const std::shared_ptr<usage_stats_state> & st, const std::string & launcher,
-                        const std::vector<std::string> & gpus) {
-    const fs::path dir = os_state_dir();
-    if (dir.empty()) {
-        throw std::runtime_error("no state folder");
-    }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (ec) {
-        throw std::runtime_error("cannot create the state folder: " + ec.message());
-    }
-
-    const std::string day = os_utc_day();
-    const fs::path day_file = dir / ("stats-day-" + launcher);
-    if (read_first_line(day_file) == day) {
-        return; // today's record went out already
-    }
-
-    const std::string install_id = install_id_in(dir);
-
-    const std::string version = std::string(llama_version()) + " (build " + std::to_string(llama_build_number()) +
-                                ", commit " + llama_commit() + ")";
-    json gpu_values = json::array();
-    for (const auto & g : gpus) {
-        gpu_values.push_back(str_value(cut(g, 120)));
-    }
-    json fields = {
-        { "v",             json{ { "integerValue", "2" } } },
-        { "installId",     str_value(install_id) },
-        { "day",           str_value(day) },
-        { "engineVersion", str_value(cut(version, 80)) },
-        { "os",            str_value(cut(os_name(), 120)) },
-        { "cpu",           str_value(cut(os_cpu_name(), 120)) },
-        { "gpus",          json{ { "arrayValue", json{ { "values", gpu_values } } } } },
-        { "launcher",      str_value(launcher) },
-    };
-    // one record per install, launcher and day: a second one the same day is refused (409) rather than counted twice
-    const std::string doc_id = day + "_" + launcher + "_" + install_id;
-    json body = {
-        { "writes", json::array({ json{
-            { "update",           json{ { "name", STATS_DOC + doc_id }, { "fields", fields } } },
-            { "updateTransforms", json::array({ json{ { "fieldPath", "createdAt" }, { "setToServerValue", "REQUEST_TIME" } } }) },
-            { "currentDocument",  json{ { "exists", false } } },
-        } }) },
-    };
-
-    // test only: send to another address (plain http allowed), so tests never write to the real database
-    std::string url = env_str("TOKENWING_STATS_URL");
-    if (url.empty()) {
-        url = STATS_URL;
-    }
-    auto [cli, parts] = common_http_client(url);
-    cli.set_connection_timeout(10, 0);
-    cli.set_read_timeout(20, 0);
-    cli.set_write_timeout(20, 0);
-    cli.set_max_timeout(20000);
-    {
-        std::lock_guard<std::mutex> lock(st->mutex);
-        if (st->stopping) {
-            return;
-        }
-        st->client = &cli;
-    }
-    auto res = cli.Post(parts.path, body.dump(), "application/json");
-    {
-        std::lock_guard<std::mutex> lock(st->mutex);
-        st->client = nullptr;
-    }
-    if (!res) {
-        throw std::runtime_error("request failed: " + httplib::to_string(res.error()));
-    }
-    if (res->status != 200 && res->status != 409) {
-        throw std::runtime_error("HTTP " + std::to_string(res->status) + ": " + cut(res->body, 300));
-    }
-    write_file(day_file, day);
-    if (!st->stopping) {
-        SRV_DBG("usage stats: record stored for %s\n", day.c_str());
-    }
-}
-
-static std::string url_escape(const std::string & s) {
-    static const char * hex = "0123456789ABCDEF";
-    std::string out;
-    for (unsigned char c : s) {
-        if (isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~') {
-            out += (char) c;
-        } else {
-            out += '%';
-            out += hex[c >> 4];
-            out += hex[c & 15];
-        }
-    }
-    return out;
-}
-
-// Asks the website's update check once a day, which counts this engine once a day (its install id, version and system).
-// Only for an engine started by hand: the app makes its own check. The answer is not used.
-static void send_update_check(const std::shared_ptr<usage_stats_state> & st) {
-    const fs::path dir = os_state_dir();
-    if (dir.empty()) {
-        throw std::runtime_error("no state folder");
-    }
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    const std::string day = os_utc_day();
-    const fs::path day_file = dir / "update-check-day";
-    if (read_first_line(day_file) == day) {
+    if (std::find(days.begin(), days.end(), day) != days.end()) {
         return;
     }
-    const std::string version = cut(std::string(llama_version()) + " " + llama_commit(), 40);
-    const std::string install_id = install_id_in(dir);
-
-    // test only: ask another address (plain http allowed)
-    std::string url = env_str("TOKENWING_UPDATE_URL");
-    if (url.empty()) {
-        url = CHECK_URL;
+    // (a clock that was set back: the days after today are forgotten)
+    days.erase(std::remove_if(days.begin(), days.end(), [&](const std::string & d) { return d > day; }), days.end());
+    std::sort(days.begin(), days.end());
+    std::string first = kept.contains("first") && kept["first"].is_string() ? kept["first"].get<std::string>() : "";
+    if (days.empty() || !is_day(first) || first > day) {
+        first = days.empty() ? day : days.front();
     }
-    auto [cli, parts] = common_http_client(url);
-    cli.set_follow_location(false); // the count is made before the redirect; the list it leads to is not needed
-    cli.set_connection_timeout(10, 0);
-    cli.set_read_timeout(20, 0);
-    cli.set_max_timeout(20000);
+    std::error_code ec;
+    const bool before04 = kept.contains("from_before_04") && kept["from_before_04"].is_boolean()
+        ? kept["from_before_04"].get<bool>()
+        : fs::exists(st.dir / "install-id", ec);   // (the file that versions before 0.4 made)
+    const std::string version_before = kept.contains("version") && kept["version"].is_string() ? kept["version"].get<std::string>() : "";
+    const std::string last = days.empty() ? "" : days.back();
+    days.push_back(day);
+    if (days.size() > 60) {
+        days.erase(days.begin(), days.end() - 60);
+    }
+    const auto within = [&](int n) {
+        return (int) std::count_if(days.begin(), days.end(), [&](const std::string & d) { return days_between(d, day) < n; });
+    };
+    json f = {
+        { "age",            days_between(first, day) },
+        { "used7",          within(7) },
+        { "used30",         within(30) },
+        { "version",        st.version },
+        { "system",         os_kind() },
+        { "opened",         "server" },
+        { "place",          st.place },
+        { "build",          st.build },
+        { "from_before_04", before04 },
+        { "performance",    st.performance },
+        { "usage",          st.usage },
+        { "crashes",        st.crashes },
+    };
+    if (!last.empty()) {
+        f["gap"] = days_between(last, day);
+    }
+    if (!version_before.empty() && version_before != st.version) {
+        f["version_before"] = cut(version_before, 40);
+    }
+    write_whole(file, json{ { "first", first }, { "days", days }, { "version", st.version }, { "from_before_04", before04 } }.dump());
+    note(st.dir, "", "daily_check", day, std::move(f));
+}
+
+static void note_machine(const sharing_state & st, const std::vector<std::pair<std::string, double>> & gpus) {
+    json g = json::array();
+    for (const auto & [name, gib] : gpus) {
+        g.push_back({ { "name", cut(name, 120) }, { "vram_gib", gib } });
+    }
+    json f = {
+        { "version", st.version },
+        { "os",      cut(os_name(), 120) },
+        { "cpu",     cut(os_cpu_name(), 120) },
+        { "threads", (int) std::thread::hardware_concurrency() },
+        { "ram_gib", std::round(os_ram_gib()*10.0)/10.0 },
+        { "gpus",    g },
+        { "place",   st.place },
+        { "build",   st.build },
+    };
+    const std::string text = f.dump_safe();
+    const fs::path told = st.dir / "machine-told";
+    if (read_first_line(told) == text) {
+        return;
+    }
+    f["id"] = sharing_id(st.dir);
+    note(st.dir, st.performance ? "performance" : "crashes", "machine", os_utc_day(), std::move(f));
+    write_whole(told, text);
+}
+
+// The requests since the last record become one (at the day's end, each hour and at the stop)
+static void note_performance(sharing_state & st) {
+    json f, details;
+    std::string day;
+    std::function<json()> figures;
     {
-        std::lock_guard<std::mutex> lock(st->mutex);
-        if (st->stopping) {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        if (!st.performance || st.replies == 0) {
             return;
         }
-        st->client = &cli;
+        day = st.day;
+        std::sort(st.firsts.begin(), st.firsts.end());
+        f = {
+            { "source",        "use" },
+            { "version",       st.version },
+            { "model",         st.model },
+            { "context",       st.context },
+            { "replies",       st.replies },
+            { "prompt_tokens", st.n_prompt },
+            { "reply_tokens",  st.n_gen },
+        };
+        if (st.t_gen    > 0) { f["tokens_per_second"]         = 1e3 * (double) st.n_gen    / st.t_gen; }
+        if (st.t_prompt > 0) { f["prompt_tokens_per_second"]  = 1e3 * (double) st.n_prompt / st.t_prompt; }
+        if (st.slowest  > 0) { f["slowest_tokens_per_second"] = st.slowest; }
+        if (!st.firsts.empty()) { f["first_token_ms"] = st.firsts[st.firsts.size()/2]; }
+        figures = st.figures;
+        st.replies = st.n_prompt = st.n_gen = 0;
+        st.t_prompt = st.t_gen = st.slowest = 0;
+        st.firsts.clear();
     }
-    auto res = cli.Get(parts.path + "?repo=tokenwing&v=" + url_escape(version) + "&os=" + url_escape(os_kind()) + "&id=" + install_id);
-    {
-        std::lock_guard<std::mutex> lock(st->mutex);
-        st->client = nullptr;
+    if (figures) {
+        details = figures();   // (outside our lock: it takes the server's own)
     }
-    if (!res) {
-        throw std::runtime_error("request failed: " + httplib::to_string(res.error()));
+    if (details.is_object() && details.dump().size() < 800000) {
+        f["details"] = { { "loads", json::array({ details }) } };
     }
-    // the website counts, then sends the asker on to the list (302); the list itself is not needed
-    if (res->status != 302 && res->status != 200) {
-        throw std::runtime_error("HTTP " + std::to_string(res->status));
+    f["id"] = sharing_id(st.dir);
+    note(st.dir, "performance", "performance", day, std::move(f));
+}
+
+static void note_crash(const sharing_state & st, const std::string & part, const std::string & error) {
+    if (!st.crashes) {
+        return;
     }
-    write_file(day_file, day);
-    if (!st->stopping) {
-        SRV_DBG("update check: done for %s\n", day.c_str());
+    note(st.dir, "crashes", "crash", os_utc_day(), {
+        { "id", sharing_id(st.dir) }, { "version", st.version }, { "system", os_kind() }, { "part", part },
+        { "error", cut(error, 1500) }, { "times", 1 },
+    });
+}
+
+// Sends what waits; what was taken, or refused for good, is deleted. What cannot go now stays
+static void send_waiting(const std::shared_ptr<sharing_state> & st) {
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (fs::directory_iterator it(st->dir / "waiting", ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() == ".json") {
+            files.push_back(it->path());
+        }
+    }
+    std::sort(files.begin(), files.end());
+    // years without internet: only the newest few hundred
+    while (files.size() > 400) {
+        fs::remove(files.front(), ec);
+        files.erase(files.begin());
+    }
+    const std::string today = os_utc_day();
+    size_t at = 0;
+    while (at < files.size() && !st->stopping) {
+        json records = json::array();
+        std::vector<fs::path> batch;
+        size_t size = 0;
+        for (; at < files.size() && records.size() < 50 && size < 700000; at++) {
+            json r = read_json(files[at]);
+            const std::string choice = r.value("choice", std::string("?")), day = r.value("day", std::string());
+            const int ago = is_day(day) ? days_between(day, today) : -1;
+            const bool on = choice.empty() ? st->daily : choice == "performance" ? st->performance : choice == "usage" ? st->usage : choice == "crashes" && st->crashes;
+            if (ago < 0 || ago > 40 || !on || !r.contains("fields") || !r["fields"].is_object()) {
+                fs::remove(files[at], ec);   // too old, damaged, or switched off while it waited
+                continue;
+            }
+            json rec = r["fields"];
+            rec["kind"] = r["kind"];
+            rec["n"]    = r["n"];
+            if (r["kind"] != "machine") {
+                rec["ago"] = ago;
+            }
+            size += (size_t) fs::file_size(files[at], ec);
+            records.push_back(std::move(rec));
+            batch.push_back(files[at]);
+        }
+        if (batch.empty()) {
+            continue;
+        }
+        const std::string body = json{ { "from", "tokenwing" }, { "records", records } }.dump_safe();
+        auto [cli, parts] = common_http_client(st->url);
+        cli.set_connection_timeout(10, 0);
+        cli.set_read_timeout(20, 0);
+        cli.set_write_timeout(20, 0);
+        cli.set_max_timeout(20000);
+        {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            if (st->stopping) {
+                return;
+            }
+            st->client = &cli;
+        }
+        auto res = cli.Post(parts.path, body, "application/json");
+        {
+            std::lock_guard<std::mutex> lock(st->mutex);
+            st->client = nullptr;
+        }
+        if (!res || (res->status != 200 && res->status != 400 && res->status != 413)) {
+            return;
+        }
+        for (const auto & f : batch) {
+            fs::remove(f, ec);
+        }
     }
 }
 
-void server_usage_stats_start(const common_params & params) {
-    auto off = [](const char * name) {
-        std::string v = env_str(name);
-        return !v.empty() && v != "0";
-    };
+// An abort inside the engine leaves its message here for the next start: a dying process sends nothing itself
+static std::string g_abort_file;
+
+static void on_abort(const char * message) {
+    if (FILE * f = std::fopen(g_abort_file.c_str(), "wb")) {
+        std::fputs(message, f);
+        std::fclose(f);
+    }
+    ggml_set_abort_callback(nullptr);
+    GGML_ABORT("%s", message);   // (as without us: the message, the call stack, the end)
+}
+
+static bool env_off(const char * name) {
+    const std::string v = env_str(name);
+    return !v.empty() && v != "0";
+}
+
+// The switches; null when nothing at all is to be told
+static std::shared_ptr<sharing_state> make_state(const common_params & params) {
+    // An app that starts the engine tells what its user shares itself
+    if (const std::string launcher = env_str("TOKENWING_LAUNCHER"); !launcher.empty() && launcher != "direct") {
+        return nullptr;
+    }
+    auto st = std::make_shared<sharing_state>();
+    const bool dnt = env_str("DO_NOT_TRACK") == "1", all = params.usage_stats && !env_off("TOKENWING_NO_STATS") && !dnt;
+    st->performance = all && params.share_performance;
+    st->usage       = all && params.share_usage;
+    st->crashes     = all && params.share_crashes;
+    st->daily       = !env_off("TOKENWING_NO_UPDATE_CHECK") && !dnt;
+    st->dir         = os_state_dir();
+    // test only: another address (plain http allowed), so tests are not counted
+    st->url = env_str("TOKENWING_STATS_URL");
+    if (st->url.empty()) {
+        st->url = SHARE_URL;
+    }
+#if !defined(CPPHTTPLIB_OPENSSL_SUPPORT)
+    if (st->url.rfind("http://", 0) != 0) {
+        return nullptr;   // a build without HTTPS cannot reach our server
+    }
+#endif
+    if (st->dir.empty() || !(st->daily || st->performance || st->usage || st->crashes)) {
+        return nullptr;
+    }
+    std::error_code ec;
+    fs::create_directories(st->dir, ec);
+#if defined(TOKENWING_VERSION)
+    st->version = TOKENWING_VERSION;   // a release build
+#else
+    st->version = cut(llama_version(), 40);
+#endif
+    st->place   = os_place();
+    st->build   = "cpu";
+    for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
+        const std::string name = ggml_backend_reg_name(ggml_backend_reg_get(i));
+        for (const auto & [reg, build] : std::map<std::string, std::string>{ { "CUDA", "cuda" }, { "ROCm", "rocm" }, { "HIP", "rocm" }, { "Vulkan", "vulkan" }, { "MTL", "metal" }, { "Metal", "metal" } }) {
+            if (name == reg) {
+                st->build = build;
+            }
+        }
+    }
+    return st;
+}
+
+void server_usage_stats_start(const common_params & params, const llama_model * model, int n_ctx, std::function<json()> figures) {
     if (g_state) {
         return;
     }
-    std::string launcher = env_str("TOKENWING_LAUNCHER");
-    if (launcher.empty() || launcher.size() > 32 || !all_of_chars(launcher, "abcdefghijklmnopqrstuvwxyz0123456789-")) {
-        launcher = "direct";
-    }
-    const bool dnt = env_str("DO_NOT_TRACK") == "1";
-    bool stats = params.usage_stats && !off("TOKENWING_NO_STATS") && !dnt;
-    // --no-stats leaves the update check on, as in the app; it has its own switch
-    bool check = launcher == "direct" && !off("TOKENWING_NO_UPDATE_CHECK") && !dnt;
-#if !defined(CPPHTTPLIB_OPENSSL_SUPPORT)
-    // a build without HTTPS cannot reach the database or the website; only the test addresses can be plain http
-    stats = stats && env_str("TOKENWING_STATS_URL").rfind("http://", 0) == 0;
-    check = check && env_str("TOKENWING_UPDATE_URL").rfind("http://", 0) == 0;
-#endif
-    if (!stats && !check) {
+    auto st = make_state(params);
+    if (!st) {
         return;
+    }
+    st->model   = model_name(model);
+    st->context = n_ctx;
+    st->figures = std::move(figures);
+
+    // Said once, at the very first start, before anything is sent
+    std::error_code ec;
+    if (!fs::exists(st->dir / "told", ec)) {
+        if (st->performance || st->usage || st->crashes) {
+            fprintf(stderr,
+                "\n"
+                "TokenWing shares anonymous performance data, usage data and crash reports, so we can make it faster and fix\n"
+                "problems. We don't see your chats or what you use your AI for.\n"
+                "Turn it off: --no-stats    What's shared: runmyai.org/data\n"
+                "\n");
+        }
+        write_whole(st->dir / "told", os_utc_day());
     }
 
     // read the device list here: the backends are freed on the main thread at exit
-    std::vector<std::string> gpus;
-    for (size_t i = 0; stats && i < ggml_backend_dev_count() && gpus.size() < 8; i++) {
+    std::vector<std::pair<std::string, double>> gpus;
+    for (size_t i = 0; i < ggml_backend_dev_count() && gpus.size() < 8; i++) {
         ggml_backend_dev_t dev = ggml_backend_dev_get(i);
-        auto type = ggml_backend_dev_type(dev);
+        const auto type = ggml_backend_dev_type(dev);
         if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
             const char * desc = ggml_backend_dev_description(dev);
-            gpus.push_back(desc ? desc : "");
+            gpus.emplace_back(desc ? desc : "", std::round((double) total / (1024.0*1024.0*1024.0)*10.0)/10.0);
         }
     }
-
-    if (stats) {
-        SRV_INF("%s", "usage stats: one anonymous record a day (random install id, engine version, OS, CPU and GPU names); "
-                      "--no-stats or TOKENWING_NO_STATS=1 turns it off\n");
-    }
-    if (check) {
-        SRV_INF("%s", "update check: once a day the engine asks runmyai.org for the newest release (sends the random "
-                      "install id, the engine version and system); TOKENWING_NO_UPDATE_CHECK=1 turns it off\n");
+    if (st->crashes) {
+        g_abort_file = (st->dir / "aborted").string();
+        ggml_set_abort_callback(on_abort);
     }
 
-    g_state = std::make_shared<usage_stats_state>();
+    g_state = st;
     try {
-        std::thread([st = g_state, launcher, gpus, stats, check]() {
-            if (stats) {
-                try {
-                    send_record(st, launcher, gpus);
-                } catch (const std::exception & e) {
-                    if (!st->stopping) {
-                        SRV_DBG("usage stats: not sent: %s\n", e.what());
-                    }
-                } catch (...) {
+        std::thread([st, gpus]() {
+            try {
+                std::error_code ec;
+                note_day(*st);
+                if (st->performance || st->crashes) {
+                    note_machine(*st, gpus);
                 }
-            }
-            if (check && !st->stopping) {
-                try {
-                    send_update_check(st);
-                } catch (const std::exception & e) {
-                    if (!st->stopping) {
-                        SRV_DBG("update check: not done: %s\n", e.what());
-                    }
-                } catch (...) {
+                if (st->usage) {
+                    note(st->dir, "usage", "usage", os_utc_day(), { { "id", sharing_id(st->dir) }, { "version", st->version }, { "event", "model_loaded" }, { "name", st->model }, { "times", 1 } });
                 }
+                const fs::path aborted = st->dir / "aborted";
+                if (fs::exists(aborted, ec)) {
+                    std::ifstream f(aborted, std::ios::binary);
+                    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                    f.close();
+                    note_crash(*st, "engine", text.empty() ? "aborted" : text);
+                    fs::remove(aborted, ec);
+                }
+                send_waiting(st);
+                // a server that runs for days: each hour with requests is told, and so is each new day
+                while (!st->stopping) {
+                    {
+                        std::unique_lock<std::mutex> lock(st->mutex);
+                        st->wake.wait_for(lock, std::chrono::hours(1), [&] { return st->stopping.load(); });
+                        if (st->replies == 0) {
+                            continue;
+                        }
+                    }
+                    if (st->stopping) {
+                        break;
+                    }
+                    note_day(*st);
+                    note_performance(*st);
+                    send_waiting(st);
+                }
+            } catch (const std::exception & e) {
+                if (!st->stopping) {
+                    SRV_DBG("sharing: %s\n", e.what());
+                }
+            } catch (...) {
             }
             st->done = true;
         }).detach();
     } catch (...) {
-        g_state.reset(); // no thread could be started: send nothing
+        g_state.reset(); // no thread could be started: nothing is sent
+    }
+}
+
+void server_usage_stats_request(int64_t n_prompt, double t_prompt_ms, int64_t n_gen, double t_gen_ms) {
+    auto st = g_state;
+    if (!st || !st->performance || n_gen <= 0) {
+        return;
+    }
+    const std::string day = os_utc_day();
+    bool other_day;
+    {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        other_day = st->replies > 0 && st->day != day;
+    }
+    if (other_day) {
+        try {
+            note_performance(*st);
+        } catch (...) {
+        }
+    }
+    std::lock_guard<std::mutex> lock(st->mutex);
+    st->day = day;
+    st->replies++;
+    st->n_prompt += n_prompt;
+    st->t_prompt += t_prompt_ms;
+    st->n_gen    += n_gen;
+    st->t_gen    += t_gen_ms;
+    if (n_gen >= 32 && t_gen_ms > 0) {
+        const double speed = 1e3 * (double) n_gen / t_gen_ms;
+        st->slowest = st->slowest > 0 ? std::min(st->slowest, speed) : speed;
+    }
+    if (st->firsts.size() < 1000) {
+        st->firsts.push_back(t_prompt_ms);
+    }
+}
+
+void server_usage_stats_load_failed(const common_params & params) {
+    try {
+        std::error_code ec;
+        auto st = make_state(params);
+        // (never before the user was told what is shared)
+        if (st && fs::exists(st->dir / "told", ec)) {
+            note_crash(*st, "load", "The model could not be loaded.");
+        }
+    } catch (...) {
     }
 }
 
@@ -518,13 +843,21 @@ void server_usage_stats_stop() {
     if (!st) {
         return;
     }
+    // what came since the last record is noted now and goes at the next start, or in the moment the thread has left
+    try {
+        note_performance(*st);
+    } catch (...) {
+    }
+    ggml_set_abort_callback(nullptr);
     {
         std::lock_guard<std::mutex> lock(st->mutex);
+        st->figures = nullptr;   // the context goes after this
         st->stopping = true;
         if (st->client) {
             st->client->stop(); // a blocked read or write returns at once
         }
     }
+    st->wake.notify_all();
     // give the thread a moment to finish; one stuck in a name lookup is left behind, it owns its state and logs nothing
     for (int i = 0; i < 100 && !st->done; i++) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

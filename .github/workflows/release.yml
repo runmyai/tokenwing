@@ -38,6 +38,8 @@ permissions:
 env:
   # a tiny model for the release check (a 32-token reply from every package that can run here)
   SMOKE_MODEL_URL: https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+  # the engine tells it with what it shares
+  TOKENWING_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
 
 jobs:
   plan:
@@ -189,6 +191,7 @@ jobs:
             -v "${{ github.workspace }}:/src" \
             -w /src \
             -e SMOKE_MODEL=/src/smoke/model.gguf \
+            -e TOKENWING_VERSION \
             "${{ matrix.image }}" \
             bash -lc "
               set -euo pipefail

@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-usage-stats.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-http.h"
@@ -34,6 +35,7 @@ static void srv_tt(const char * tag, long long arg = 0) {
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cinttypes>
@@ -350,6 +352,14 @@ static server_cache_disk::config server_cache_disk_config(const common_params & 
     }
 
     c.n_ctx      = llama_n_ctx(ctx);
+    {   // (a model with long and short rotation factors picks them by the context's length)
+        const llama_model * model = llama_get_model(ctx);
+        char arch[64] = {}, val[32] = {};
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            llama_model_meta_val_str(model, (std::string(arch) + ".rope.scaling.original_context_length").c_str(), val, sizeof(val)) > 0) {
+            c.n_ctx_rope = (uint32_t) strtoul(val, nullptr, 10);
+        }
+    }
     c.type_k     = (int32_t) params.cache_type_k;
     c.type_v     = (int32_t) params.cache_type_v;
     c.n_seq      = llama_n_seq_max(ctx);
@@ -593,7 +603,7 @@ struct server_slot {
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
-    std::unique_ptr<const server_task> task;
+    std::unique_ptr<server_task> task;   // (not const: a request may be re-cut to the memory's own tokens, see update_slots)
     std::unique_ptr<const server_task> task_prev; // used for debugging
 
     // used to determine the slot that has been used the longest
@@ -632,6 +642,9 @@ struct server_slot {
     // --cache-disk: the chat (X-Conversation-Id) of the last task this slot ran, "" = none; it marks the slot's
     // content and the RAM-cache state saved from it, so POST /cache-disk/erase finds them
     std::string chat_id;
+    bool        chat_saves = false;   // --cache-disk: that task may write the chat's saved state
+
+    std::vector<int> openings;   // --cache-disk: where this prompt's shared openings end that are to be saved once they are read (rising)
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -1011,6 +1024,8 @@ struct server_slot {
     void print_timings() const {
         const double t_prompt_total = stats.t_prompt_ms();
         const double t_gen_total    = stats.t_gen_ms();
+
+        server_usage_stats_request((int64_t) stats.n_prompt_processed, t_prompt_total, (int64_t) stats.n_gen, t_gen_total);
 
         const double t_prompt        = stats.t_prompt_per_token_ms();
         const double n_prompt_second = stats.n_prompt_tps();
@@ -1398,7 +1413,7 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
-        const auto & ptask = task ? task : task_prev;
+        const server_task * ptask = task ? task.get() : task_prev.get();
 
         if (ptask) {
             res["id_task"] = ptask->id;
@@ -1622,7 +1637,8 @@ public:
     // are only read (never locked against the compute), the request each slot is running is remembered under moe_stats_mtx, and so
     // is the context pointer, which destroy() takes away under the same lock before the context is freed.
     // status: 0 = answered, 1 = the model does not stream, 2 = no model loaded now (the server sleeps)
-    json moe_stats_json(int & status) {
+    // experts: also how often each expert of each streamed layer was picked since the model was loaded
+    json moe_stats_json(int & status, bool experts = false) {
         std::lock_guard<std::mutex> lock(moe_stats_mtx);
         status = 2;
         if (ctx_tgt == nullptr) {
@@ -1675,7 +1691,7 @@ public:
             prompt_pass = { { "active", true }, { "layer", pp_layer }, { "layers", pp_layers }, { "tokens", pp_tokens } };
         }
         const double mib = 1.0/1048576.0;
-        return json {
+        json out = {
             { "moe_stream",  true },
             { "timing",      timing },
             { "prompt_pass", prompt_pass },
@@ -1708,6 +1724,16 @@ public:
                 } },
             } },
         };
+        if (experts) {
+            json all = json::array();
+            for (const auto & l : ln) {
+                std::vector<uint32_t> uses((size_t) std::max(llama_moe_stream_get_expert_uses(ctx_tgt, l.il, nullptr, 0), 0));
+                llama_moe_stream_get_expert_uses(ctx_tgt, l.il, uses.data(), (int32_t) uses.size());
+                all.push_back({ { "layer", l.il }, { "uses", uses } });
+            }
+            out["experts"] = std::move(all);
+        }
+        return out;
     }
 
 private:
@@ -1756,6 +1782,7 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     // The chat states on disk (--cache-disk), null = off
+    server_tokens_match match;   // how much of a request a memory or a saved state holds
     std::unique_ptr<server_cache_disk> cache_disk;
     server_cache_disk_pins cd_pins;   // POST /cache-disk/pins
 
@@ -1766,6 +1793,19 @@ private:
         llama_moe_stream_stats base{};
         moe_layers_t           base_layers;
     };
+    // Stop during a long prompt: the abort callback on ctx_tgt (installed at load) runs on the decode thread -
+    // between a layer-major call's layer groups and between ubatches, where the engine checks it - and ends the
+    // call when the task being decoded has a pending cancel, instead of after the whole prompt. Lock-free: the
+    // main loop stores the decoding task's id here around its decode and clears it (and the queue's cancel id)
+    // after; the queue records the cancel id from whichever thread posts the CANCEL task.
+    std::atomic<int> decoding_id {-1};
+
+    static bool decode_abort_cb(void * data) {
+        auto * impl = (server_context_impl *) data;
+        const int cur = impl->decoding_id.load(std::memory_order_acquire);
+        return cur >= 0 && impl->queue_tasks.cancel_id_get() == cur;
+    }
+
     std::mutex                 moe_stats_mtx;   // guards ctx_tgt's lifetime for the route, moe_reqs, moe_last
     std::vector<moe_stats_req> moe_reqs;        // per slot
     int64_t                    moe_req_seq = 0;
@@ -1852,6 +1892,7 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            cache_disk_save_open();
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -2084,6 +2125,7 @@ private:
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
         std::string & mmproj_path = params_base.mmproj.path;
+        const std::string media_marker = get_media_marker();
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {
             mparams.use_gpu          = params_base.mmproj_use_gpu;
@@ -2095,7 +2137,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
-            mparams.media_marker     = get_media_marker();
+            mparams.media_marker     = media_marker.c_str();
             mparams.weights_on_demand = mmproj_od;
             // progress callback
             mparams.progress_callback           = load_progress_callback;
@@ -2244,6 +2286,10 @@ private:
         };
         params_base.moe_stream_srv_set = true;
 
+        // the engine's KV pieces (a full saved state names them) next to the saved chats, unless a store directory is given
+        if (!params_base.cache_disk_dir.empty() && params_base.kv_store_dir.empty()) {
+            params_base.kv_store_dir = (std::filesystem::path(params_base.cache_disk_dir) / "kv").string();
+        }
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -2258,6 +2304,9 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        // a Stop during a long prompt ends its decode at the next layer group / ubatch (decode_abort_cb)
+        llama_set_abort_callback(ctx_tgt, decode_abort_cb, this);
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -2533,6 +2582,14 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
+        match.piece   = [this](llama_token t) { return common_token_to_piece(vocab, t, false); };
+        match.special = [this](llama_token t) {
+            return (llama_vocab_get_attr(vocab, t) &
+                    (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+        };
+        // a memory that only grows (recurrent layers), with no snapshots to go back to
+        const bool can_cut = ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL || params_base.n_ctx_checkpoints > 0;
+
         if (params_base.cache_ram_mib != 0) {
             if (params_base.cache_ram_mib < 0) {
                 SRV_TRC("prompt cache is enabled, size limit: %s\n", "no limit");
@@ -2542,6 +2599,8 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->match   = match;
+            prompt_cache->can_cut = can_cut;
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2564,6 +2623,9 @@ private:
                         "the model's memory can all be cut back, so a request goes back without them");
             }
             cache_disk->n_swa     = n_swa;
+            cache_disk->match     = match;
+            cache_disk->can_cut   = can_cut;
+            cache_disk->has_mtmd  = mctx != nullptr;
             cache_disk->pins      = &cd_pins;
             if (!cache_disk->init(params_base.cache_disk_dir, params_base.cache_disk_gb,
                                   server_cache_disk_config(params_base, ctx_tgt, slots.empty() ? nullptr : slots[0].ctx_dft))) {
@@ -2789,7 +2851,8 @@ private:
 
         // find the slot that has at least n% prompt similarity
         if (slot_prompt_similarity != 0.0f) {
-            float f_sim_best = 0;
+            float  f_sim_best = 0;
+            size_t n_keep     = 0;   // the chosen slot's tokens the request shares
 
             for (server_slot & slot : slots) {
                 if (task.id_slot != -1 && slot.id != task.id_slot) {
@@ -2811,7 +2874,8 @@ private:
                 }
 
                 // fraction of the Longest Common Prefix length with respect to the input prompt length
-                const size_t lcp_len = tokens.get_common_prefix(task.tokens);
+                const auto   shared  = match(tokens, task.tokens);
+                const size_t lcp_len = shared.second;
                 const float f_sim_cur = float(lcp_len) / task.tokens.size();
 
                 SLT_TRC(slot, " - checking sim = %.3f (%zu/%zu) > %.3f\n", f_sim_cur, lcp_len, task.tokens.size(), slot_prompt_similarity);
@@ -2819,13 +2883,14 @@ private:
                 // select the current slot if the criteria match
                 if (f_sim_cur > f_sim_best && f_sim_cur > slot_prompt_similarity) {
                     f_sim_best = f_sim_cur;
+                    n_keep     = shared.first;
 
                     ret = &slot;
                 }
             }
 
             if (ret != nullptr) {
-                const float f_keep = (f_sim_best*task.tokens.size()) / ret->prompt.tokens.size();
+                const float f_keep = float(n_keep) / ret->prompt.tokens.size();
 
                 if (task.id_slot == -1) {
                     SLT_INF(*ret, "selected slot by LCP similarity, f_sim_best = %.3f (> %.3f thold), f_keep = %.3f\n",
@@ -2861,7 +2926,12 @@ private:
             // with the same system prompt - the similarity pick keeps B's slot, but A's file covers much more of A)
             server_cache_disk::pick disk_pick;
             bool saved_for_disk = false;   // the slot's content went to the RAM tier before a chat-file restore
-            if (cache_disk && is_completion && task.params.cache_prompt && !ret->is_processing()) {
+            // (the chat goes on in the slot that holds all of it: nothing on the disk or in RAM can serve it better)
+            const bool goes_on = is_completion && !task.conv_id.empty() && ret->chat_id == task.conv_id && ret->prompt.tokens.size() > 0 &&
+                    server_state_serves(match(ret->prompt.tokens, task.tokens), ret->prompt.tokens.size(), task.tokens.size(), false,
+                            ret->prompt.resumes_from()) > 0;
+            update_cache = update_cache && !goes_on;
+            if (cache_disk && is_completion && task.params.cache_prompt && !ret->is_processing() && !goes_on) {
                 // (a slot named by id_slot can still be answering: the caller defers the task, nothing is restored now)
                 disk_pick = cache_disk->find(ret->prompt, task.tokens, task.conv_id, task_lora_hash(task),
                                              /*chat_only =*/ !update_cache);
@@ -2906,6 +2976,7 @@ private:
                 if (rr == server_cache_disk::RESTORE_DONE) {
                     // the slot now holds that file's state, whatever happens to this task (it may still be deferred)
                     ret->chat_id = cache_disk->index[disk_pick.i].is_chat ? task.conv_id : std::string();
+                    ret->chat_saves = false;   // (what the slot holds is on the disk; the task sets it when it starts)
                 }
                 if (rr == server_cache_disk::RESTORE_FAILED) {
                     ret->prompt_clear();
@@ -3011,10 +3082,45 @@ private:
         }
         const bool saved = cache_disk->save(slot.prompt, slot.ctx_tgt, slot.ctx_dft, slot.id, slot.task->conv_id,
                                             server_cache_disk::lora_hash_of(slot.lora), ggml_time_us());
-        if (snap_fresh && !saved) {
+        if (snap_fresh && !(saved && cache_disk->finish())) {
             // No chat file lists it (the save did not fit, failed, ...): no orphan
             cache_disk->remove_snapshot(slot.task->conv_id, snap_n, "its chat file was not saved");
         }
+    }
+
+    // A reply cut while it was written has its next word picked and not in the memory yet: it is kept with the memory
+    static bool keep_next_word(server_slot & slot) {
+        if (slot.state != SLOT_STATE_GENERATING || slot.i_batch != -1 || slot.can_speculate() || slot.sampled == LLAMA_TOKEN_NULL ||
+                slot.stats.n_gen <= 0) {
+            return false;
+        }
+        slot.prompt.next      = slot.sampled;
+        slot.prompt.next_at   = slot.prompt.n_tokens();
+        slot.prompt.next_from = slot.task->n_tokens();
+        return true;
+    }
+
+    // Before the context goes (the server ends or sleeps): a chat whose state on the disk is not the one in its slot is saved
+    // now - a save that failed, a request that was stopped, a reply being written. Usually nothing is left to do
+    void cache_disk_save_open() {
+        if (!cache_disk) {
+            return;
+        }
+        for (auto & slot : slots) {
+            if (slot.chat_id.empty() || !slot.chat_saves || slot.prompt.n_tokens() == 0) {
+                continue;
+            }
+            if (slot.is_processing() && !keep_next_word(slot)) {
+                continue;   // (inside its prompt: what the disk has stays)
+            }
+            const uint64_t lora = server_cache_disk::lora_hash_of(slot.lora);
+            if (cache_disk->saved_whole(slot.prompt, slot.chat_id, lora) || cache_disk->saved_longer(slot.prompt, slot.chat_id, lora)) {
+                continue;
+            }
+            SLT_INF(slot, "cache-disk: the chat's saved state is not its latest (%d tokens): saved again\n", slot.prompt.n_tokens());
+            cache_disk->save(slot.prompt, slot.ctx_tgt, slot.ctx_dft, slot.id, slot.chat_id, lora, ggml_time_us());
+        }
+        cache_disk->finish();
     }
 
     // The LoRA set a task runs with (as launch_slot_with_task sets it), for matching saved states
@@ -3071,6 +3177,8 @@ private:
         g_srv_tt = srv_tt_on();
         SRV_TT("S launch", (long long) task.n_tokens());
         slot.chat_id = task.conv_id;   // "" unless --cache-disk is on and the request names its chat
+        slot.chat_saves = task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_child() && task.params.cache_prompt && task.params.cache_disk_save;
+        slot.openings.clear();
 
         // process per-request lora adapters
         if (!task.params.lora.empty()) {
@@ -3185,7 +3293,7 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
-        slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.task = std::make_unique<server_task>(std::move(task));
 
         // The streaming engine's counters are cumulative over the life of the model, so the
         // per-request line has to subtract what they were when this request started. The snapshot is
@@ -4215,10 +4323,17 @@ private:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+                            // A reply cut while it was written: its next word is picked and not in the memory yet. It is
+                            // kept with the memory, and the chat's state is saved as at a reply's end, so the same
+                            // request later (a Resume) goes on with that word instead of re-reading the chat.
+                            if (keep_next_word(slot)) {
+                                cache_disk_save(slot);
+                            }
                             slot.release();
                             break;
                         }
                     }
+                    queue_tasks.clear_cancel(task.id_target);
                 } break;
             case SERVER_TASK_TYPE_CONTROL:
                 {
@@ -4245,6 +4360,24 @@ private:
                         }
                         // act on the live slot mid generation, never defer
                         common_sampler_reasoning_budget_force(slot->smpl.get());
+                        res->success = true;
+                    } else if (task.params.control_action == "finish") {
+                        // The reply ends here as at a limit: its client gets every word written so far, so what it has is
+                        // what the memory holds (a cancelled request loses the words written since its last result, and a
+                        // memory that cannot go back then reads the whole chat again).
+                        if (!keep_next_word(*slot)) {
+                            res->success = false;
+                            res->message = "no reply is being written yet";
+                            queue_results.send(std::move(res));
+                            break;
+                        }
+                        slot->stop           = STOP_TYPE_LIMIT;
+                        slot->has_next_token = false;
+                        slot->print_timings();
+                        res->text = slot->generated.text;   // (moved out below for a reply that is not streamed)
+                        send_final_response(*slot);
+                        cache_disk_save(*slot);
+                        slot->release();
                         res->success = true;
                     } else {
                         res->success = false;
@@ -5072,6 +5205,10 @@ private:
                     // used to determine the number of tokens added to the batch for the current slot
                     const auto n_tokens_prev = batch.size();
 
+                    // a reply cut with its next word picked goes on with that word (see server_prompt::next)
+                    bool resume_next = false;
+                    llama_token resume_tok = LLAMA_TOKEN_NULL;
+
                     // TODO: maybe move branch to outside of this loop in the future
                     if (slot.state == SLOT_STATE_STARTED) {
                         slot.stats.update_prompt_start();
@@ -5153,6 +5290,34 @@ private:
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
 
+                                // The memory holds the earlier replies as the model wrote them; the request holds the
+                                // same text tokenized again, which can cut it differently ('"' + 'She' against '"She').
+                                // The token ids then part before the memory's end, and a memory that cannot be cut back
+                                // (recurrent layers) would read the whole chat again. Where the text is the same, the
+                                // request takes the memory's own tokens and only the rest is read.
+                                if ((size_t) n_past < slot.prompt.tokens.size() && slot.can_split()) {
+                                    const auto [n_mem, n_req] = match(slot.prompt.tokens, input_tokens);
+                                    if (n_mem > (size_t) n_past) {
+                                        server_tokens recut = slot.prompt.tokens.spliced(n_mem, input_tokens, n_req);
+                                        // (the context check above, for the new count)
+                                        if ((int) recut.size() < slot.n_ctx) {
+                                            SLT_INF(slot, "the request's text is the memory's up to its token %zu (the request's %zu), cut "
+                                                    "into tokens differently from token %d: the memory's own tokens are kept\n",
+                                                    n_mem, n_req, n_past);
+                                            const int64_t shift = (int64_t) n_mem - (int64_t) n_req;
+                                            for (auto & sp : slot.task->params.message_spans.spans) {
+                                                if (sp.pos >= n_req) {
+                                                    sp.pos = (size_t) ((int64_t) sp.pos + shift);
+                                                } else if (sp.pos + sp.len > n_req) {
+                                                    sp.len = (size_t) ((int64_t) sp.len + shift);
+                                                }
+                                            }
+                                            slot.task->tokens = std::move(recut);
+                                            n_past = (int) n_mem;
+                                        }
+                                    }
+                                }
+
                                 // if there is an alora invoked, don't cache after the invocation start
                                 if (slot.alora_invocation_start > 0) {
                                     SLT_DBG(slot, "only caching to alora invocation start (n_past = %d, alora_invocation_start = %d)\n", n_past, slot.alora_invocation_start);
@@ -5231,6 +5396,16 @@ private:
                             // ref: https://github.com/ggml-org/llama.cpp/pull/24110
                             const bool has_new_tokens = (n_past < slot.task->n_tokens());
 
+                            // The request is the memory, or the memory without some of its cut reply's last words, and that
+                            // reply was cut with its next word picked: the reply goes on with the missing words and that one,
+                            // nothing is re-read or stepped back (see server_prompt::next)
+                            resume_next = !has_new_tokens && n_past > 0 && n_past == slot.task->n_tokens() &&
+                                    slot.prompt.next != LLAMA_TOKEN_NULL && slot.prompt.next_at == slot.prompt.n_tokens() &&
+                                    n_past >= slot.prompt.next_from &&
+                                    slot.task->type == SERVER_TASK_TYPE_COMPLETION && slot.task->need_sampling() &&
+                                    !slot.task->is_parent() && !slot.task->is_child() && !slot.can_speculate() &&
+                                    slot.task->params.sampling.n_probs == 0 && slot.n_predict_max != 0;
+
                             // the first evaluated token attends to the positions > pos_eval - n_swa, so a SWA state
                             // starting at pos_eval - n_swa + 1 is enough, while a state without SWA must end before pos_eval
                             const llama_pos pos_eval = pos_next - (has_new_tokens ? 0 : 1);
@@ -5238,7 +5413,7 @@ private:
                             // a state or a checkpoint is useful when its pos_min is below this threshold
                             const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-                            if (n_past > 0 && n_past <= slot.prompt.n_tokens()) {
+                            if (!resume_next && n_past > 0 && n_past <= slot.prompt.n_tokens()) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -5454,19 +5629,43 @@ private:
                             }
                         }
 
-                        // [TAG_PROMPT_LOGITS]
-                        if (n_past == slot.task->n_tokens() && n_past > 0) {
+                        // [TAG_PROMPT_LOGITS] (not for a resumed reply: its next word is already picked)
+                        if (!resume_next && n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
                             n_past--;
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
+
+                        // the kept word is used by this request or by none
+                        if (resume_next) {
+                            resume_tok = slot.prompt.next;
+                        }
+                        slot.prompt.next    = LLAMA_TOKEN_NULL;
+                        slot.prompt.next_at = -1;
 
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
                         metrics.add_prompt_cached(n_past);
 
-                        slot.prompt.tokens.keep_first(n_past);
+                        // (a resumed reply keeps the memory's words past the request: they are sent again below)
+                        if (!resume_next) {
+                            slot.prompt.tokens.keep_first(n_past);
+                        }
+
+                        // the shared openings, read now and not on the disk yet: a call of the prompt ends with each (a chat that goes
+                        // on in the memory or from its file is past them; also for a request that leaves its own chat's state alone)
+                        if (cache_disk && !slot.task->is_child() && slot.task->params.cache_prompt && slot.can_split()) {
+                            for (const auto & end : slot.task->params.cache_disk_opening) {
+                                const int n = end.empty() ? 0 : (int) slot.task->tokens.size_up_to_text(end, match.piece);
+                                if (n > n_past && n < slot.task->n_tokens() &&
+                                        !cache_disk->has_opening(slot.task->tokens, n, server_cache_disk::lora_hash_of(slot.lora))) {
+                                    slot.openings.push_back(n);
+                                }
+                            }
+                            std::sort(slot.openings.begin(), slot.openings.end());
+                            slot.openings.erase(std::unique(slot.openings.begin(), slot.openings.end()), slot.openings.end());
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5479,6 +5678,55 @@ private:
                             }
                         }
                     } // end of SLOT_STATE_STARTED
+
+                    if (resume_next) {
+                        // Nothing to read: the reply goes on with its kept word, as with a word just picked (post_decode);
+                        // the next pass adds it to the memory and decodes it like any reply word.
+                        const int n_req = slot.task->n_tokens();
+                        SLT_INF(slot, "resumed: the request is the memory's first %d of %d tokens; the reply goes on with its %d "
+                                "missing word(s) and its kept next word, nothing re-read\n", n_req, slot.prompt.n_tokens(),
+                                slot.prompt.n_tokens() - n_req);
+                        slot.init_sampler();   // (the memory's words, the missing ones included, as the sampler's history)
+                        slot.state = SLOT_STATE_GENERATING;
+                        slot.i_batch = -1;
+                        slot.stats.update_prompt_last();
+                        slot.t_print_last = ggml_time_us();
+                        slot.n_gen_last   = 0;
+
+                        // the words in the memory the client has not got, then the kept word: each as a word just picked
+                        std::vector<llama_token> words;
+                        for (int i = n_req; i < slot.prompt.n_tokens(); ++i) {
+                            words.push_back(slot.prompt.tokens[i]);
+                        }
+                        words.push_back(resume_tok);
+                        common_sampler_accept(slot.smpl.get(), resume_tok, true);
+
+                        bool going = true;
+                        for (const llama_token tok : words) {
+                            slot.stats.n_gen += 1;
+                            slot.stats.update_gen_last();
+                            const bool special = params_base.special ||
+                                    slot.task->params.sampling.preserved_tokens.find(tok) != slot.task->params.sampling.preserved_tokens.end();
+                            completion_token_output result;
+                            result.tok          = tok;
+                            result.text_to_send = common_token_to_piece(slot.ctx_tgt, tok, special);
+                            result.prob         = 1.0f;
+                            if (!process_token(result, slot)) {
+                                going = false;
+                                break;
+                            }
+                        }
+                        if (!going) {
+                            slot.print_timings();
+                            send_final_response(slot);
+                            cache_disk_save(slot);
+                            slot.release();
+                            if (std::none_of(slots.begin(), slots.end(), [](const server_slot & s) { return s.is_processing(); })) {
+                                llama_moe_stream_idle(ctx_tgt);   // a reply's end and no other reply running (elastic RAM's take-back)
+                            }
+                        }
+                        return;
+                    }
 
                     if (!slot.can_split()) {
                         // cannot fit the prompt in the current batch - will try next iter
@@ -5579,6 +5827,12 @@ private:
                         has_mtmd = true;
                     }
 
+                    if (!slot.openings.empty() && slot.prompt.n_tokens() == slot.openings.front()) {
+                        slot.openings.erase(slot.openings.begin());
+                        cache_disk->save(slot.prompt, slot.ctx_tgt, slot.ctx_dft, slot.id, "", server_cache_disk::lora_hash_of(slot.lora),
+                                ggml_time_us(), true);
+                    }
+
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
@@ -5612,6 +5866,10 @@ private:
                             /* output    = */ slot.need_embd(),
                             /* is_prompt = */ true);
                         slot.prompt.tokens.push_back(cur_tok);
+
+                        if (!slot.openings.empty() && slot.prompt.n_tokens() == slot.openings.front()) {
+                            break;   // the opening is saved before the next batch
+                        }
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
                         if (do_ckpt && spans.is_user_start(slot.prompt.n_tokens())) {
@@ -5710,7 +5968,7 @@ private:
                     slot.cc_keep.clear();
                     // (only when the rest of the prompt fits in this batch: a later batch of the usual loop starts from an empty batch,
                     // so a capped n_batch would make other batches than the usual loop does)
-                    if (!done_first && call_ckpt_ok(slot) && input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL &&
+                    if (!done_first && slot.openings.empty() && call_ckpt_ok(slot) && input_tokens[slot.prompt.n_tokens()] != LLAMA_TOKEN_NULL &&
                             batch.size() + (slot.task->n_tokens() - slot.prompt.n_tokens()) <= n_batch) {
                         bool    ck_empty = slot.prompt.checkpoints.empty() && !do_checkpoint;
                         int64_t ck_last  = do_checkpoint ? (int64_t) n_tokens_start :
@@ -5842,6 +6100,19 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // the task this sub-batch decodes (a child slot's parent): the abort callback ends the call between
+        // layer groups / ubatches when a cancel for it is pending (see decoding_id)
+        // Only a prompt call is ended this way: a reply word's call (one word's time) always finishes, so after a cancel the
+        // memory holds exactly the slot's words and the reply's next word is picked (a Resume goes on from it, nothing re-read)
+        int decode_task_id = -1;
+        for (int i = off; i < off + (int) batch.view.size() && decode_task_id < 0; ++i) {
+            const server_slot & slot = slots[(size_t) batch.tokens[(size_t) i].id_slot];
+            if (slot.task && slot.state != SLOT_STATE_GENERATING) {
+                decode_task_id = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+            }
+        }
+        decoding_id.store(decode_task_id, std::memory_order_release);
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5854,6 +6125,61 @@ private:
                 SRV_TT("S sync_e", 0);
             }
         });
+
+        const bool cancel_pending = queue_tasks.cancel_pending_for(decode_task_id);
+        decoding_id.store(-1, std::memory_order_release);
+        if (decode_task_id >= 0) {
+            queue_tasks.clear_cancel(decode_task_id);
+        }
+
+        if ((ret == 2 || ret == -3) && cancel_pending) {
+            // a Stop ended this call between layer groups / ubatches (2), or inside a graph on a backend that
+            // checks the callback itself, where the engine's layer-major abort could not cut a sequence in the
+            // middle and cleared it whole (-3 instead of 2): the engine took the call's (layer-major) or this
+            // ubatch's positions out of the memory, so drop this sub-batch's tokens from every slot that had
+            // them in it (and any checkpoint past them); on the -3 path the memory may be cleared whole, so the
+            // slot's prompt goes with it. The cancelled slot is released as a cancel - no error, as for a cancel
+            // processed between batches; the other slots in the batch refill their tokens (their earlier batches
+            // are still in the memory, unless cleared whole). Nothing of this sub-batch is sampled.
+            for (auto & slot : slots) {
+                if (!slot.is_processing() || !slot.task) {
+                    continue;
+                }
+                size_t n_batch_slot = 0;
+                for (int i = off; i < off + (int) batch.view.size(); ++i) {
+                    n_batch_slot += batch.tokens[(size_t) i].id_slot == slot.id ? 1 : 0;
+                }
+                if (n_batch_slot == 0) {
+                    continue;
+                }
+                if (ret == -3) {
+                    slot.prompt_clear();
+                } else {
+                    const int n_keep = std::max(0, slot.prompt.n_tokens() - (int) n_batch_slot);
+                    slot.prompt.tokens.keep_first((size_t) n_keep);
+                    while (!slot.prompt.checkpoints.empty() &&
+                           slot.prompt.checkpoints.back().n_tokens > n_keep) {
+                        slot.prompt.checkpoints.pop_back();
+                    }
+                }
+                const int id_task = slot.task->is_child() ? slot.task->id_parent : slot.task->id;
+                // (the decoded task's own cancel was cleared above, right after the decode: it is this one)
+                if (id_task == decode_task_id || queue_tasks.cancel_pending_for(id_task)) {
+                    SLT_INF(slot, "%s", "stopped by a cancel during its prompt (the decode ended between layer groups / ubatches)\n");
+                    slot.release();
+                    queue_tasks.clear_cancel(id_task);
+                } else {
+                    if (ret == -3) {
+                        slot.state   = SLOT_STATE_STARTED;
+                    } else if (slot.state == SLOT_STATE_DONE_PROMPT) {
+                        slot.state   = SLOT_STATE_PROCESSING_PROMPT;
+                    }
+                    slot.i_batch = -1;
+                    slot.spec_i_batch.clear();
+                }
+            }
+            throw server_reprocess();
+        }
 
         if (ret == 3) {   // the engine could not keep the call's context - its prompt is processed again from the start
             for (auto & slot : slots) {
@@ -6395,6 +6721,14 @@ bool server_context::load_model(common_params & params) {
 void server_context::start_loop() {
     auto & params = impl->params_base;
     impl->queue_tasks.start_loop(params.sleep_idle_seconds * 1000);
+    if (!impl->sleeping) {
+        impl->cache_disk_save_open();
+    }
+}
+
+json server_context::moe_stream_figures() {
+    int status = 0;
+    return impl->moe_stats_json(status, true);
 }
 
 void server_context::terminate() {
@@ -6528,8 +6862,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
-            // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+        if (ctx_server.mctx != nullptr && chat_session.has_template()) {
+            // chat path, only the media markers from the chat template are replaced by files
+            inputs.push_back(process_mtmd_chat_prompt(ctx_server.mctx, chat_session, files, ctx_server.init_opt));
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+            // OAI compatible path with MTMD and a raw prompt string. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, false, file_max_tokens));
         } else {
             // Everything else, including multimodal completions.
@@ -7041,10 +7378,10 @@ void server_routes::init_routes() {
 
     // GET /moe-stream/stats: the streaming engine's figures now, readable at any time (also while a request runs, and it does not wake
     // a sleeping server)
-    this->get_moe_stream_stats = [this](const server_http_req &) {
+    this->get_moe_stream_stats = [this](const server_http_req & req) {
         auto res = create_response(true);
         int status = 2;
-        json data = ctx_server.moe_stats_json(status);
+        json data = ctx_server.moe_stats_json(status, req.get_param("experts") == "1");
         if (status == 1) {
             res->error(format_error_response("This server does not stream experts from the SSD. Start it with `--moe-stream`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
@@ -7270,7 +7607,7 @@ void server_routes::init_routes() {
             res->error(format_error_response("missing completion id", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        if (action != "reasoning_end") {
+        if (action != "reasoning_end" && action != "finish") {
             res->error(format_error_response("unknown control action", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
@@ -7348,7 +7685,9 @@ void server_routes::init_routes() {
             body,
             meta->chat_params,
             files,
-            session);
+            session,
+            /* out_file_max_tokens */ nullptr,
+            /* allow_media_marker_parts */ true);
         return handle_completions_impl(
             req,
             SERVER_TASK_TYPE_COMPLETION,
@@ -8186,7 +8525,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
             return res;
     }
 
-    common_chat_session session; // dummy, unused
+    common_chat_session session;
     json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
             body,
@@ -8200,10 +8539,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     size_t n_tokens;
     if (ctx_server.mctx != nullptr) {
-        if (!prompt.is_string()) {
-            throw std::runtime_error("for mtmd, input prompt must be a string.");
-        }
-        n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true, file_max_tokens).size();
+        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
     } else {
         n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
     }

@@ -24,6 +24,10 @@
 #include <unistd.h>
 #endif
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // OpenProcess
 #include <process.h>   // _getpid
 #endif
 
@@ -2281,8 +2285,7 @@ const std::string & cd_tmp_suffix() {
 #ifndef _WIN32
         const long long pid = (long long) getpid();
 #else
-        const long long pid = (long long) _getpid();   // a real id, so the name parses; on Windows
-                                                                    // cd_pid_alive() cannot tell, so only the age rule removes it
+        const long long pid = (long long) _getpid();
 #endif
         char buf[64];
         snprintf(buf, sizeof(buf), ".%lld.%016llx.tmp", pid, (unsigned long long) nonce);
@@ -2323,8 +2326,14 @@ bool cd_pid_alive(long long pid) {
 #ifndef _WIN32
     return pid > 0 && (kill((pid_t) pid, 0) == 0 || errno == EPERM);
 #else
-    GGML_UNUSED(pid);
-    return true;
+    HANDLE process = pid > 0 && pid <= 0xffffffffll ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD) pid) : nullptr;
+    if (!process) {
+        return pid > 0 && GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD code = 0;   // (an ended process keeps its id while something still holds a handle to it)
+    const bool alive = !GetExitCodeProcess(process, &code) || code == STILL_ACTIVE;
+    CloseHandle(process);
+    return alive;
 #endif
 }
 

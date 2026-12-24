@@ -25,6 +25,7 @@
 #include <windows.h>
 #else
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -39,6 +40,29 @@ static inline void signal_handler(int signal) {
     }
 
     shutdown_handler(signal);
+}
+
+static std::atomic<bool> handles_signals{false};
+
+// --exit-with-stdin: the end of standard input ends the server as Ctrl+C does; while the model still loads, at once
+static void exit_with_stdin() {
+    std::thread([]() {
+        char buf[256];
+#if defined(_WIN32)
+        // (not through the C library: its lock on stdin, held by the waiting read, would block an exit for another reason)
+        DWORD n = 0;
+        while (ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, sizeof(buf), &n, nullptr) && n > 0) {}
+#else
+        ssize_t n;
+        do {
+            n = read(STDIN_FILENO, buf, sizeof(buf));
+        } while (n > 0 || (n < 0 && errno == EINTR));
+#endif
+        if (!handles_signals.load()) {
+            _exit(0);
+        }
+        signal_handler(SIGINT);
+    }).detach();
 }
 
 // satisfies -Wmissing-declarations (used by llama command)
@@ -134,6 +158,10 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    if (params.exit_with_stdin && !child.is_child()) {
+        exit_with_stdin();
     }
 
     SRV_INF("%s", "initializing ...\n");
@@ -563,6 +591,7 @@ int llama_server(common_params & params, int argc, char ** argv, server_child & 
         };
         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
 #endif
+        handles_signals.store(true);
     }
 
     bool uses_default_port = false;

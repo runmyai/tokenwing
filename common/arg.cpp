@@ -6245,6 +6245,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--exit-with-stdin"},
+        "end properly (saving what is being saved) when standard input is closed: for a program that starts the server with a "
+        "pipe as its input. Windows has no other way to ask a program without a window or console to end (default: off)",
+        [](common_params & params) {
+            params.exit_with_stdin = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--no-stats"},
         "do not share anonymous performance data, usage data and crash reports (what they are: runmyai.org/data). The "
         "environment variables TOKENWING_NO_STATS=1 and DO_NOT_TRACK=1 turn them off too (default: shared)",

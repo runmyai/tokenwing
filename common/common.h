@@ -722,6 +722,8 @@ struct common_params {
     bool endpoint_props   = false; // only control POST requests, not GET
     bool endpoint_metrics = false;
 
+    bool exit_with_stdin   = false; // llama-server: end properly when standard input is closed
+
     bool usage_stats       = true; // llama-server: anonymous performance data, usage data and crash reports; each alone:
     bool share_performance = true;
     bool share_usage       = true;

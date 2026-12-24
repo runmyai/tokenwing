@@ -855,6 +855,13 @@ bool llama_kv_store::write_bytes(intptr_t fh, const uint8_t * src, size_t n_byte
     return true;
 }
 
+bool llama_kv_store::has_room(uint32_t n_tokens) const {
+    std::error_code ec;
+    const auto sp = std::filesystem::space(p_.dir, ec);
+    const uint64_t n_seg = n_tokens/(p_.seg_blocks*p_.kpool) + n_slots_ + 1;   // (the ones still in memory too)
+    return ec || sp.available >= n_seg*seg_bytes_;
+}
+
 bool llama_kv_store::write_segment(llama_seq_id seq, uint32_t iseg) {
     auto & sg = seqs_[seq].segs[iseg];
     return sg.slot >= 0 && finish_named(seq, iseg, slot_ptr(sg.slot));

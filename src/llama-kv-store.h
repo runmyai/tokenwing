@@ -138,6 +138,7 @@ public:
     stats get_stats() const;
 
     size_t seg_bytes() const { return seg_bytes_; }
+    bool   has_room(uint32_t n_tokens) const;   // whether the drive has room for the segments of n_tokens more
     size_t ram_bytes() const { return (size_t) n_slots_ * seg_bytes_; }
 
 private:

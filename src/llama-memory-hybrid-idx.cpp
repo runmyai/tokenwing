@@ -253,6 +253,12 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    // (the KV on the SSD: a block that leaves the card is read from the drive again, so one that cannot be written may not be made)
+    if (kvc_ssd && kv_store && !kv_store->has_room(balloc.get_n_tokens())) {
+        LLAMA_LOG_ERROR("%s: the drive with the saved chats is full: no room for the KV of %u tokens more\n", __func__, balloc.get_n_tokens());
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_COMPUTE);
+    }
+
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
         balloc.split_reset();
@@ -478,7 +484,7 @@ static constexpr uint32_t LLAMA_KVC_STATE_TAG = 0x3143564b; // "KVC1"
 // with the KV store: the complete segments by the names of their files in the store's directory, the rest's rows as in KVC1
 // (was "KVC2": segments written before may hold a short prompt's blocks with another layer's rows, so states that name
 // them are not restored)
-static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3343564b; // "KVC3"
+static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3443564b; // "KVC4"
 static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay);
 
 // complete pools of sequence s in the attention cache: its cells in sequence order, kpool at a time
@@ -708,6 +714,13 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     mem_idx_stale[s] = POS_CLEAN;
                 }
             }
+            // the store copies the restored blocks from the card now: the next step may give their card slots to new blocks
+            if (kv_store && !kvc.empty() && !partial) {
+                kpool_layout_update();
+                kv_store_commit({});
+                kv_store->device_done();
+                kv_store->barrier();
+            }
         }
 
     } catch (...) {
@@ -848,6 +861,7 @@ void llama_memory_hybrid_idx::kvc_put_end(const kvc_layer & x, uint32_t n, std::
         st[lay.slot_block + c]      = (int32_t) (n_in_ram + c);
     }
     st[1] = n_in_card < lay.n_slots ? (int32_t) n_in_card : 0;
+    st[15] = st[1];   // (the new blocks' sweep starts at the free slots too)
     ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
     // the KV store copies the restored blocks from these slots (they are committed again all at once)
     for (uint32_t b = 0; b < lay.n_blk; ++b) {

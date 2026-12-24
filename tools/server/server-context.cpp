@@ -6212,6 +6212,12 @@ private:
                 if (ret < -1) {
                     // TODO: update slot state based on llama_memory_seq_pos_min() and llama_memory_seq_pos_max()
                     err = "Compute error.";
+                    // (the KV on the SSD needs room there: the step is refused before anything is lost)
+                    std::error_code ec;
+                    const auto sp = std::filesystem::space(params_base.kv_store_dir, ec);
+                    if (!params_base.kv_store_dir.empty() && !ec && sp.available < (1ull << 30)) {
+                        err = "The drive with the saved chats is full. Free some space on it, then try again.";
+                    }
                 }
 
                 // TODO: handle ret == 2 (abort) when we start aborting

@@ -2828,6 +2828,58 @@ bool server_cache_disk::evicts_before(const entry & a, const entry & b) const {
     return pa != pb ? pb : a.t_write < b.t_write;
 }
 
+size_t server_cache_disk::oldest_entry(const std::function<bool(const entry &)> & kept) const {
+    size_t oldest = SIZE_MAX;
+    for (size_t i = 0; i < index.size(); i++) {
+        if (!kept(index[i]) && (oldest == SIZE_MAX || evicts_before(index[i], index[oldest]))) {
+            oldest = i;
+        }
+    }
+    return oldest;
+}
+
+bool server_cache_disk::make_room(uint64_t room, const std::string & conv_id, const std::string & kv_dir) {
+    finish();
+    std::error_code ec;
+    const auto here = std::filesystem::space(dir, ec), kv = std::filesystem::space(kv_dir, ec);
+    if (ec || here.capacity != kv.capacity) {
+        return false;
+    }
+    const uint64_t chat = conv_id.empty() ? 0 : fnv1a(conv_id.data(), conv_id.size());
+    std::vector<std::string> undeletable;
+    // (counted, not asked again: some file systems show a deletion's room only later)
+    uint64_t freed = 0;
+    while (here.available + freed < room) {
+        const size_t i = oldest_entry([&](const entry & e) {
+            return (chat != 0 && e.chat_hash == chat) || std::find(undeletable.begin(), undeletable.end(), e.name) != undeletable.end();
+        });
+        if (i == SIZE_MAX) {
+            break;
+        }
+        const entry e = index[i];
+        if (!remove_entry(i, "the drive is almost full, written longest ago")) {
+            undeletable.push_back(e.name);
+            continue;
+        }
+        freed += e.file_size + e.kv_bytes;
+        if (e.is_chat) {
+            uint64_t snaps = 0;
+            remove_snaps_of(e.chat_hash, -1, "its chat left for room on the drive", &snaps);
+            freed += snaps;
+        }
+    }
+#ifdef __linux__
+    if (freed > 0) {   // (btrfs gives the room back with its next commit)
+        const int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+        if (fd >= 0) {
+            syncfs(fd);
+            close(fd);
+        }
+    }
+#endif
+    return freed > 0;
+}
+
 bool server_cache_disk::remove_entry(size_t i, const char * reason) {
     std::error_code ec;
     const auto path = std::filesystem::path(dir) / index[i].name;
@@ -2953,18 +3005,11 @@ void server_cache_disk::save_end(pending & P) {
     tp = ggml_time_us();
     std::vector<std::string> undeletable;
     while (counted() + P.total > limit_bytes) {
-        size_t oldest = SIZE_MAX;
-        for (size_t i = 0; i < index.size(); i++) {
-            const auto & e = index[i];
-            if (e.name == name || std::find(P.contained.begin(), P.contained.end(), e.name) != P.contained.end() ||
+        const size_t oldest = oldest_entry([&](const entry & e) {
+            return e.name == name || std::find(P.contained.begin(), P.contained.end(), e.name) != P.contained.end() ||
                 std::find(undeletable.begin(), undeletable.end(), e.name) != undeletable.end() ||
-                (P.e.is_chat && e.is_snap && e.chat_hash == P.e.chat_hash)) {   // This chat's own snapshots (listed, not stored)
-                continue;
-            }
-            if (oldest == SIZE_MAX || evicts_before(e, index[oldest])) {
-                oldest = i;
-            }
-        }
+                (P.e.is_chat && e.is_snap && e.chat_hash == P.e.chat_hash);   // This chat's own snapshots (listed, not stored)
+        });
         if (oldest == SIZE_MAX) {
             break;
         }

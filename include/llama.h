@@ -407,6 +407,7 @@ extern "C" {
         int32_t      moe_stream_ctx_type_v;
         uint32_t     moe_stream_ctx_rs_seq;
         int32_t      moe_stream_ctx_flags;
+        int32_t      moe_stream_ctx_kv_share; // the KV on the SSD (llama_context_params::kv_card_share with a store): 10-99, 0 = off
         int64_t      moe_stream_ram;        // RAM budget for the pools in bytes, 0 = moe_stream_slots decides
         int32_t      moe_stream_plan_only;  // print the streaming plan and stop, load nothing
         const char * moe_stream_oracle;     // trace prefix to replay instead of predicting, NULL = off
@@ -907,6 +908,8 @@ extern "C" {
 
     LLAMA_API const struct llama_model * llama_get_model   (const struct llama_context * ctx);
     LLAMA_API           llama_memory_t   llama_get_memory  (const struct llama_context * ctx);
+    // whether the last llama_decode was refused because the drive the KV goes to is almost full (llama_context_params::kv_store_dir)
+    LLAMA_API                     bool   llama_kv_drive_full(const struct llama_context * ctx);
     LLAMA_API  enum llama_pooling_type   llama_pooling_type(const struct llama_context * ctx); // TODO: rename to llama_get_pooling_type
 
     LLAMA_API const struct llama_vocab * llama_model_get_vocab(const struct llama_model * model);

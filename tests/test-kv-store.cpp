@@ -62,6 +62,8 @@ int main() {
     std::string why;
     auto st = llama_kv_store::create(p, layers, why);
     CHECK(st != nullptr);
+    CHECK(st->has_room(0));
+    CHECK(!st->has_room(UINT32_MAX));   // (over 3 TB)
 
     // sequence 0: 100 blocks in contiguous cells on stream 0; sequence 1: 30 blocks in reversed cells on stream 1
     const auto commit_range = [&](llama_seq_id seq, uint32_t b0, uint32_t b1, bool reversed) {

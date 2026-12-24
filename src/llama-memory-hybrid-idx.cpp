@@ -253,6 +253,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 }
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    // (the KV on the SSD: a block that leaves the card is read from the drive again, so one that cannot be written may not be made)
+    no_drive_room = kvc_ssd && kv_store && !kv_store->has_room(balloc.get_n_tokens());
+    if (no_drive_room) {
+        LLAMA_LOG_ERROR("%s: the drive with the saved chats is almost full: no room for the KV of %u tokens more\n", __func__, balloc.get_n_tokens());
+        return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_COMPUTE);
+    }
+
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
         balloc.split_reset();
@@ -478,7 +485,7 @@ static constexpr uint32_t LLAMA_KVC_STATE_TAG = 0x3143564b; // "KVC1"
 // with the KV store: the complete segments by the names of their files in the store's directory, the rest's rows as in KVC1
 // (was "KVC2": segments written before may hold a short prompt's blocks with another layer's rows, so states that name
 // them are not restored)
-static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3343564b; // "KVC3"
+static constexpr uint32_t LLAMA_KVC_STATE_TAG2 = 0x3443564b; // "KVC4"
 static std::vector<int32_t> llama_kvc_state_empty(const llama_kvc_layout & lay);
 
 // complete pools of sequence s in the attention cache: its cells in sequence order, kpool at a time
@@ -708,6 +715,13 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
                     mem_idx_stale[s] = POS_CLEAN;
                 }
             }
+            // the store copies the restored blocks from the card now: the next step may give their card slots to new blocks
+            if (kv_store && !kvc.empty() && !partial) {
+                kpool_layout_update();
+                kv_store_commit({});
+                kv_store->device_done();
+                kv_store->barrier();
+            }
         }
 
     } catch (...) {
@@ -848,6 +862,7 @@ void llama_memory_hybrid_idx::kvc_put_end(const kvc_layer & x, uint32_t n, std::
         st[lay.slot_block + c]      = (int32_t) (n_in_ram + c);
     }
     st[1] = n_in_card < lay.n_slots ? (int32_t) n_in_card : 0;
+    st[15] = st[1];   // (the new blocks' sweep starts at the free slots too)
     ggml_backend_tensor_set(x.state, st.data(), 0, st.size()*sizeof(int32_t));
     // the KV store copies the restored blocks from these slots (they are committed again all at once)
     for (uint32_t b = 0; b < lay.n_blk; ++b) {
@@ -1191,6 +1206,23 @@ void llama_memory_hybrid_idx::kvc_step(bool on) {
     }
 }
 
+// Before the store's blocks change: the reader first finishes the lists the last step left it (a guess's blocks no lookup waited for)
+void llama_memory_hybrid_idx::kvc_reader_drain() {
+    if (!kvc_ssd || kvc_rd_pool.empty()) {
+        return;
+    }
+    if (kvc_sync) {
+        kvc_sync();
+    }
+    // (two rounds with nothing to do: the first may have begun before the device's last list came)
+    const uint64_t seen = kvc_rd_quiet.load();
+    kvc_step(true);
+    while (kvc_rd_quiet.load() < seen + 2 && !kvc_rd_stop) {
+        std::this_thread::yield();
+    }
+    kvc_step(false);
+}
+
 // While a reply step runs: every layer's mailbox - a lookup's list of blocks it found nowhere (the card waits on it) first, then a
 // read-ahead list (read while the card works on); each list's blocks read into their RAM slots, then its answer
 void llama_memory_hybrid_idx::kvc_reader_loop() {
@@ -1316,6 +1348,7 @@ void llama_memory_hybrid_idx::kvc_reader_loop() {
         }
         if (!any) {
             kvc_rd_idle++;
+            kvc_rd_quiet++;
             llama_os_short_sleep();   // (not a spin: a core spinning through every reply takes CPU from the expert threads)
         }
     }
@@ -1337,6 +1370,7 @@ void llama_memory_hybrid_idx::kv_store_edit(llama_seq_id seq, llama_pos p0, bool
     if (!kv_store) {
         return;
     }
+    kvc_reader_drain();
     kv_store->barrier();
     const uint32_t kpool = get_kpool();
     for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -2301,17 +2335,15 @@ std::unique_ptr<llama_kvc_parts> llama_kvc_prepare(const llama_model & model, gg
     static const int ssd_slots = getenv("MOE_STREAM_TEST_KV_SSD_SLOTS") ? atoi(getenv("MOE_STREAM_TEST_KV_SSD_SLOTS")) : 0;
     const bool ssd = card_share >= 0 && (ssd_slots > 0 || (card_share >= 10 && card_share < 100));
     if (ssd) {
-        const uint32_t want = ssd_slots > 0 ? (uint32_t) ssd_slots : (uint32_t) (((uint64_t) n_blk*card_share + 99)/100);
-        n_slots = std::min<uint32_t>(n_blk, std::max<uint32_t>(2048, want));   // (at least four steps' picks)
+        // (the streaming engine's plan holds the share down to the card's room)
+        n_slots = ssd_slots > 0 ? std::min<uint32_t>(n_blk, std::max(2048, ssd_slots)) :
+                  ms && ms->kvc_ssd ? std::min(n_blk, ms->kvc_card_blocks) : llama_kvc_ssd_blocks(n_blk, card_share);
         fprintf(stderr, "llama_kvc: the KV on the SSD: %u of %u blocks per sparse layer on the card (%.0f %%), the rest read from the "
                 "KV store's drive when a step picks them\n", n_slots, n_blk, 100.0*n_slots/std::max<uint32_t>(1, n_blk));
     }
     // (the KV on the SSD: RAM slots carry only blocks off the card on their way in - never more than the blocks the card cannot
-    // hold, none when it holds them all. A reply step has at most its picks missing (a call of several tokens runs through the
-    // cache only when the card holds every block) and the read-ahead's lists of the same width (one, two with the test switch
-    // for a second guess); a list's slots go back before the next one is made)
-    const uint32_t n_pick      = std::max<uint32_t>(1, hp.indexer_top_k / kpool);
-    const uint32_t n_ram_slots = ssd ? std::min<uint32_t>(n_blk - n_slots, 3*n_pick + 512) : n_blk - n_slots;
+    // hold, none when it holds them all. A call of several tokens runs through the cache only when the card holds every block)
+    const uint32_t n_ram_slots = ssd ? std::min<uint32_t>(n_blk - n_slots, llama_kvc_ssd_ram_slots(hp.indexer_top_k, kpool)) : n_blk - n_slots;
     p->ssd = ssd;
     const llama_kvc_layout lay(n_blk, n_slots, n_ram_slots);
 

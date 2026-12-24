@@ -821,6 +821,10 @@ struct server_cache_disk {
     bool save(const server_prompt & prompt, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot,
               const std::string & conv_id, uint64_t lora_hash, int64_t t_reply_end_us, bool opening = false);
 
+    // the drive is low: deletes entries in the size limit's order, none of the chat conv_id's, until about `room` bytes are free on
+    // it or none is left; true = some were deleted. Only when kv_dir (what needs the room) is on the same drive
+    bool make_room(uint64_t room, const std::string & conv_id, const std::string & kv_dir);
+
     // waits for the last save's end; true = it is on the disk, complete, and find() would take it
     bool finish() const;
 
@@ -922,6 +926,7 @@ private:
     bool     read_header(const std::string & path, entry & e, bool with_tokens) const;
     bool     is_pinned(const entry & e) const;   // a state or snapshot of a pinned chat
     bool     evicts_before(const entry & a, const entry & b) const;   // the size limit's order, see save()
+    size_t   oldest_entry(const std::function<bool(const entry &)> & kept) const;   // the next to delete, SIZE_MAX = none
 };
 
 struct server_task_result_cache_disk : server_task_result {

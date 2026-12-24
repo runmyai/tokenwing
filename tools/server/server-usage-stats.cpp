@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -557,13 +558,22 @@ static void note_performance(sharing_state & st) {
     note(st.dir, "performance", "performance", day, std::move(f));
 }
 
+// An error's text without the paths in it, which can hold the user's name (our own source files keep their names)
+static std::string without_paths(const std::string & text) {
+    static const std::regex quoted("'[^'\n]*[/\\\\][^'\n]*'"), source("(?:[A-Za-z]:)?[/\\\\](?:[^\\s'\"/\\\\]+[/\\\\])*([^\\s'\"/\\\\]+\\.(?:cpp|cuh?|c|h)):(\\d+)"),
+        path("(?:[A-Za-z]:\\\\|/)[^\\s'\"/\\\\]+[/\\\\][^\\s'\"]*");
+    std::string t = std::regex_replace(cut(text, 4000), quoted, "(a file)");
+    t = std::regex_replace(t, source, "$1:$2");
+    return std::regex_replace(t, path, "(a file)");
+}
+
 static void note_crash(const sharing_state & st, const std::string & part, const std::string & error) {
     if (!st.crashes) {
         return;
     }
     note(st.dir, "crashes", "crash", os_utc_day(), {
         { "id", sharing_id(st.dir) }, { "version", st.version }, { "system", os_kind() }, { "part", part },
-        { "error", cut(error, 1500) }, { "times", 1 },
+        { "error", cut(without_paths(error), 1500) }, { "times", 1 },
     });
 }
 

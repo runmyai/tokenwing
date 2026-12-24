@@ -161,6 +161,9 @@ struct llama_moe_stream_p1 {
     int64_t     kvc_block_bytes = 0;
     uint32_t    kvc_n_blk       = 0;
     int64_t     kvc_card_room   = 0;
+    // the KV on the SSD: the blocks asked for on the card, and the RAM slots of blocks on their way in at most; 0 = off
+    uint32_t    kvc_ssd_blocks  = 0;
+    uint32_t    kvc_ssd_ram     = 0;
     bool        guess_skip_full_gpu = false;  // the GPU's guess skips them too (the 'full' bytes copied to the GPU per call)
     int         cpu_fuse_small = 0;       // fewer small CPU steps, a mask (1 router chain, 2 guess chain, 64 same-input matmuls)
     int         cpu_fa         = 0;       // CPU flash attention with q8_0 KV: 1 = tiled prompts + the GQA decode split
@@ -2015,6 +2018,7 @@ struct llama_moe_stream {
     int64_t     cap_margin_b = 0;                                  // the plan's margin under a process memory cap
     bool        cap_settled  = false;
     bool        cap_pinned   = false;                              // --moe-stream-slots N: the check gives nothing back
+    bool        kvc_ssd         = false;   // the KV on the SSD: kvc_card_blocks on the card, the rest on the drive
     uint32_t    kvc_card_blocks = 0;   // the KV card cache: the blocks the card holds (the rest in RAM), decided with the pools; 0 = none
     uint32_t    cap_off      = 0;                                  // slots per layer cap_settle gave back
     bool        cap_settle_due() const;                            // llama_context: fixed pools under a process memory cap, not checked yet

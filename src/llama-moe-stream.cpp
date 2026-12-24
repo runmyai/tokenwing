@@ -1,4 +1,5 @@
 #include "llama-moe-stream.h"
+#include "llama-os-file.h"
 
 // TEST ONLY: MOE_STREAM_TEST_ORACLE_LIST=1 - the oracle feeds the waiting list (chosen once in the constructor; see oracle_list_add below)
 
@@ -28,6 +29,10 @@ extern "C" bool ggml_op_can_inplace(enum ggml_op op);   // (ggml-alloc.c, GGML_A
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/utsname.h>
+#include <time.h>
+#endif
+#if defined(__linux__)
+#include <sys/prctl.h>
 #endif
 #include <cinttypes>
 #include <climits>
@@ -313,6 +318,157 @@ FILE * llama_moe_os_fopen_utf8(const char * utf8_path, const char * mode) {
     return _wfopen(wp.data(), wm.data());
 #else
     return fopen(utf8_path, mode);
+#endif
+}
+
+// The OS layer: the KV store's file (llama-os-file.h). Direct I/O where the file system takes it (Linux O_DIRECT, Windows
+// FILE_FLAG_NO_BUFFERING - written from the documented API, to do: run on Windows; macOS F_NOCACHE), else buffered.
+intptr_t llama_os_file_open_rw(const char * utf8_path, bool & direct) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return -1;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    HANDLE h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    direct = h != INVALID_HANDLE_VALUE;
+    if (h == INVALID_HANDLE_VALUE) {
+        h = CreateFileW(wp.data(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    return h == INVALID_HANDLE_VALUE ? -1 : (intptr_t) h;
+#else
+    int fd = -1;
+#if defined(O_DIRECT)
+    fd = open(utf8_path, O_RDWR | O_CREAT | O_DIRECT | O_CLOEXEC, 0600);
+    direct = fd >= 0;
+#endif
+    if (fd < 0) {
+        fd = open(utf8_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        direct = false;
+#if defined(__APPLE__)
+        if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) {
+            direct = true;
+        }
+#endif
+    }
+    return fd;
+#endif
+}
+
+bool llama_os_file_pwrite(intptr_t fh, const void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD put = 0;
+        if (!WriteFile((HANDLE) fh, (const char *) buf + done, chunk, &put, &ov) || put == 0) {
+            return false;
+        }
+        done += put;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pwrite((int) fh, (const char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+int64_t llama_os_thread_cpu_us() {
+#ifdef _WIN32
+    FILETIME c, e, k, u;
+    if (!GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u)) {
+        return 0;
+    }
+    const auto t = [](const FILETIME & f) { return ((int64_t) f.dwHighDateTime << 32 | f.dwLowDateTime) / 10; };
+    return t(k) + t(u);
+#else
+    timespec ts;
+    return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0 ? (int64_t) ts.tv_sec*1000000 + ts.tv_nsec/1000 : 0;
+#endif
+}
+
+void llama_os_short_sleep() {
+#if defined(__linux__)
+    static thread_local bool slack = prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0) == 0;   // (the default 50 us slack would round it up)
+    (void) slack;
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
+#elif defined(_WIN32)
+    SwitchToThread();
+#else
+    const timespec ts = { 0, 10000 };
+    nanosleep(&ts, nullptr);
+#endif
+}
+
+bool llama_os_file_pread(intptr_t fh, void * buf, size_t n, uint64_t off) {
+#ifdef _WIN32
+    size_t done = 0;
+    while (done < n) {
+        const DWORD chunk = (DWORD) std::min<size_t>(n - done, (size_t) 1 << 30);
+        OVERLAPPED ov = {};
+        ov.Offset     = (DWORD) ((off + done) & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+        DWORD got = 0;
+        if (!ReadFile((HANDLE) fh, (char *) buf + done, chunk, &got, &ov) || got == 0) {
+            return false;
+        }
+        done += got;
+    }
+    return true;
+#else
+    size_t done = 0;
+    while (done < n) {
+        const ssize_t r = ::pread((int) fh, (char *) buf + done, n - done, (off_t) (off + done));
+        if (r < 0 && errno == EINTR) {
+            continue;
+        }
+        if (r <= 0) {
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+#endif
+}
+
+void llama_os_file_close(intptr_t fh) {
+    if (fh < 0) {
+        return;
+    }
+#ifdef _WIN32
+    CloseHandle((HANDLE) fh);
+#else
+    ::close((int) fh);
+#endif
+}
+
+bool llama_os_file_remove(const char * utf8_path) {
+#ifdef _WIN32
+    const int nw = MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, nullptr, 0);
+    if (nw <= 0) {
+        return false;
+    }
+    std::vector<wchar_t> wp((size_t) nw);
+    MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wp.data(), nw);
+    return DeleteFileW(wp.data()) != 0;
+#else
+    return ::unlink(utf8_path) == 0;
 #endif
 }
 
@@ -1458,39 +1614,20 @@ static size_t model_bytes_total(const std::string & path) {
         return 0;
     }
 
+    // sum the shards that are there: a shard given by path from elsewhere is not next to the first file, and
+    // the loader's own opened-file list (the real load) already counts it; here (the plan, which opens no
+    // shards) the sum of what sits next to the first file is the available approximation
     size_t total = 0;
     for (int i = 1; i <= count; i++) {
-        llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
-        if (f.size() == 0) {
-            return 0;   // a missing shard: the caller falls back to the one file it was given
+        try {
+            llama_file f(model_shard_path(path, i - 1).c_str(), "rb");
+            total += f.size();
+        } catch (const std::runtime_error &) {
+            // not next to the first file (given by path instead): not counted here
         }
-        total += f.size();
     }
 
     return total;
-}
-
-// A split GGUF given to --moe-stream model: the number (2, 3 ...) of the first file after the first that holds a routed-expert tensor,
-// 0 when every one is in the first file (the experts are streamed from it; a table that is a file of its own - qwen4exp's n-gram
-// table - stays where it is, read by the loader), -1 when a file's header cannot be read
-static int model_shard_with_experts(const std::string & path) {
-    for (int i = 1; model_shard_path(path, i) != path; i++) {
-        const std::string sp = model_shard_path(path, i);
-        gguf_context * g = gguf_init_from_file(sp.c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
-        if (!g) {
-            return -1;
-        }
-        bool found = false;
-        for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
-            const char * tn = gguf_get_tensor_name(g, t);
-            found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
-        }
-        gguf_free(g);
-        if (found) {
-            return i + 1;
-        }
-    }
-    return 0;
 }
 
 // A split GGUF is several files, so the size the sidecar recorded is the sum of the shards while
@@ -2361,14 +2498,45 @@ llama_moe_stream::llama_moe_stream(
 
     json meta;
 
+    // every file actually opened for this model (the loader's paths, shards given by path included); without
+    // them (the plan), the main file's numbered siblings that sit next to it
+    std::vector<std::string> opened_files = p1_in.model_files;
+    if (opened_files.empty()) {
+        opened_files.push_back(model_path);
+        for (int i = 1;; i++) {
+            const std::string sp = model_shard_path(model_path, i);
+            if (sp == model_path) {
+                break;
+            }
+            try {
+                llama_file f(sp.c_str(), "rb");
+                opened_files.push_back(sp);
+            } catch (const std::runtime_error &) {
+                break;
+            }
+        }
+    }
+
     if (model_file) {
-        if (model_bytes_total(model_path) > 0) {
-            const int k = model_shard_with_experts(model_path);
-            if (k != 0) {
-                throw std::runtime_error(format("'%s' is the first file of a split GGUF and %s: --moe-stream model streams the experts from "
-                            "the first file only (merge the shards with llama-gguf-split --merge, then convert it with "
-                            "tokenwing-tools/experts/make_model_file.py)", model_path.c_str(),
-                            k < 0 ? "another of its files cannot be read" : format("file %d holds routed experts too", k).c_str()));
+        // no opened file after the first may hold routed experts: --moe-stream model streams from the first only
+        for (size_t fi = 1; fi < opened_files.size(); fi++) {
+            gguf_context * g = gguf_init_from_file(opened_files[fi].c_str(), { /* .no_alloc = */ true, /* .ctx = */ nullptr });
+            if (!g) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and another of its files cannot be read: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)", model_path.c_str()));
+            }
+            bool found = false;
+            for (int64_t t = 0; t < gguf_get_n_tensors(g) && !found; t++) {
+                const char * tn = gguf_get_tensor_name(g, t);
+                found = strncmp(tn, "blk.", 4) == 0 && strstr(tn, "_exps.weight") != nullptr;   // ffn_{gate,up,down,gate_up}_exps
+            }
+            gguf_free(g);
+            if (found) {
+                throw std::runtime_error(format("'%s' is the first file of a split GGUF and file %zu holds routed experts too: "
+                            "--moe-stream model streams the experts from the first file only (merge the shards with "
+                            "llama-gguf-split --merge, then convert it with tokenwing-tools/experts/make_model_file.py)",
+                            model_path.c_str(), fi + 1));
             }
         }
 
@@ -2473,7 +2641,7 @@ llama_moe_stream::llama_moe_stream(
 
     // A split GGUF is several files, and a sidecar of one has to say which file each tensor
     // is in before the read-back check can compare anything against the model
-    model_is_split = model_bytes_total(model_path) > 0;
+    model_is_split = opened_files.size() > 1;
 
     // What layout the sidecar stores, and whether that is what the pools will hold
     if (meta.contains("expert_layout") && meta.at("expert_layout").is_string()) {
@@ -3055,6 +3223,26 @@ llama_moe_stream::llama_moe_stream(
                         100.0*pt_frac, (long long) (zero_cap_room >> 20)).c_str()
                             : "no process memory cap",
                 own_cap.has && zero_cap_room < (int64_t) mem_available - ram_free ? "the process cap" : "MemAvailable");
+    }
+
+    // The KV card cache's split (the blocks llama_kvc_prepare puts on the card, kvc_card_blocks): the chat's blocks go where they cost
+    // the experts least - RAM the experts cannot use (all of them, or the pinned pools, fit beside it), then the card up to its room
+    // (the plan's: after the weights, the whole layers and what a long prompt call borrows), then RAM the experts would have used.
+    // The pools below are sized after the RAM part
+    if (p1.kvc_block_bytes > 0 && p1.kvc_n_blk > 0) {
+        const int64_t room_kv  = zero_cap_room >= 0 ? (mem_available > 0 ? std::min<int64_t>((int64_t) mem_available - ram_free, zero_cap_room) : zero_cap_room)
+                                                    : (mem_available > 0 ? (int64_t) mem_available - ram_free : 0);
+        const int64_t kv       = (int64_t) p1.kvc_n_blk*p1.kvc_block_bytes;
+        const int64_t experts  = (int64_t) block_total*(n_slots > 0 ? n_slots : n_expert);   // what the pools can use at most
+        const int64_t spare    = std::max<int64_t>(0, room_kv - other_bytes - experts);
+        const int64_t in_spare = std::min(kv, spare);
+        const int64_t on_card  = std::min(kv - in_spare, std::max<int64_t>(0, p1.kvc_card_room));
+        kvc_card_blocks = (uint32_t) std::clamp<int64_t>(on_card/p1.kvc_block_bytes, 1, p1.kvc_n_blk);
+        const int64_t in_ram   = (int64_t) (p1.kvc_n_blk - kvc_card_blocks)*p1.kvc_block_bytes;
+        other_bytes += in_ram;
+        fprintf(stderr, "%s: KV card cache: %u of %u blocks on the card (%.2f GiB), %.2f GiB in RAM (%.2f GiB of it RAM the experts cannot "
+                "use) - the pools are sized after it\n", __func__, kvc_card_blocks, p1.kvc_n_blk,
+                (double) kvc_card_blocks*p1.kvc_block_bytes/1073741824.0, in_ram/1073741824.0, std::min(in_ram, in_spare)/1073741824.0);
     }
 
     if (n_streamed > 0 && n_slots == 0) {
@@ -4552,6 +4740,7 @@ ggml_tensor * llama_moe_stream::create_pool(int32_t il, const std::string & name
         sl->slot_tailw_gen.assign(nsa, 0);
         sl->slot_ca_gen   .assign(nsa, 0);
         sl->slot_freq    .assign(nsa, 0);
+        sl->expert_uses  .assign(sl->n_expert, 0);
         sl->slot_seg     .assign(nsa, 0);   // every slot starts in probation
         sl->slot_prefetch.assign(nsa, 0);
         sl->slot_early.assign(nsa, 0);
@@ -12677,6 +12866,12 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
         }
     }
 
+    if (wave == 0) {   // +1 per pick, whatever is on (it wraps after four billion)
+        uint32_t * cnt = sl.expert_uses.data();
+        for (int64_t i = 0; i < n; i++) {
+            cnt[ids[i]]++;
+        }
+    }
     if (us_on && wave == 0 && (size_t) sl.il < us_cnt.size() && !us_cnt[sl.il].empty()) {   // the usage table, +1 per pick
         uint32_t * cnt = us_cnt[sl.il].data();
         for (int64_t i = 0; i < n; i++) {
@@ -12684,7 +12879,7 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
         }
         us_dirty = true;
     }
-    if (!sl.vf_recent.empty() && wave == 0) {   // VRAM follow: AI-der's counts, +1 per pick (prompts and replies)
+    if (!sl.vf_recent.empty() && decode_phase && wave == 0) {   // VRAM follow: decode counts only (prompt bulk never decays and would poison ranks + hysteresis)
         for (int64_t i = 0; i < n; i++) {
             const int32_t e = ids[i];
             sl.vf_recent[e] += sl.vf_recent[e] < UINT32_MAX ? 1 : 0;
@@ -12712,12 +12907,14 @@ int64_t llama_moe_stream::remap_needed(llama_moe_stream_layer & sl, const int32_
     // A held expert's pick counts in the RAM pool's keep value as a RAM
     // expert's does (decay: p1_use, as for uniq below; lru: its last-use stamp), so an expert leaving VRAM after hot words comes back
     // with its real value. No RAM decision changes while it is held (it has no slot); VRAM follow's own counts above are separate
-    if (p1.vram_copyback && decode_phase && wave == 0) {
+    if ((p1.vram_copyback || p1.unified_tier) && decode_phase && wave == 0) {
         for (const int32_t e : sl.vx_seen) {
             if (policy == MOE_STREAM_POLICY_DECAY) {
                 p1_use(sl, e, 1.0f);
             }
-            sl.vf_cb_stamp[e] = ++sl.use_counter;
+            if (!sl.vf_cb_stamp.empty()) {
+                sl.vf_cb_stamp[e] = ++sl.use_counter;
+            }
         }
     }
     for (const int32_t e : sl.vx_seen) {
@@ -16145,28 +16342,6 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
                 fprintf(stderr, "%s: tail waves (the gather copy) are off: %s - GPU waves keep the scheduler's pool copy\n", __func__, tailw_why.c_str());
             }
         }
-        // Copy-ahead: one set needs the GPU's "gate/up done" marks (registered with needed-early's GPU producer). The set count
-        // is decided by the GPU's room, not by the free RAM - value 1 = two sets when one set costs at most a quarter of the pool's room
-        // (free VRAM - the zero slices - keep-free - growth; Flint: ~835 MiB of ~5.1 GiB), else one; 2 = one set; 3 = two sets.
-        // (The quarter is a start value for the tuner.) Two sets serve every GPU-wave prompt: each step alternates the set
-        if (p1.copy_ahead) {
-            const auto & Gt  = vx_groups[(size_t) tail_group];
-            const int64_t set_b = T*((int64_t) (2*ggml_row_size(Gt.t_gate, Gt.ne_gate[0])*Gt.ne_gate[1]) +
-                                     (int64_t) (ggml_row_size(Gt.t_down, Gt.ne_down[0])*Gt.ne_down[1]));
-            const int64_t room  = (int64_t) vfree - bytes_zero - p1.vram_free - vx_growth_used;
-            ca_two_room = room > 0 && 4*set_b <= room;
-            const bool two = p1.copy_ahead == 3 || (p1.copy_ahead == 1 && ca_two_room);
-            fprintf(stderr, "%s: --moe-stream-copy-ahead %d: one set of copy places = %lld places, %.1f MiB; the pool's room %.1f MiB -> %s\n", __func__,
-                    p1.copy_ahead, (long long) T, set_b/1048576.0, room/1048576.0, two ? "two sets" : "one set");
-            const char * why = !tailw_ready ? (tailw_why.empty() ? "tail waves do not run here" : tailw_why.c_str())
-                             : !two && !ca_done_ok ? "one copy set needs the GPU's \"gate/up done\" marks (needed-early's GPU producer, NVIDIA)" : "";
-            ca_want     = why[0] == 0;
-            ca_p2       = ca_want && !two;
-            ca_one_wave = ca_want && ca_all_held;
-            if (!ca_want) {
-                fprintf(stderr, "%s: --moe-stream-copy-ahead: off - %s\n", __func__, why);
-            }
-        }
         if (!same_ne) {
             tail_why = "a layer's three pools differ in size";
             tail_proj.clear();
@@ -16205,6 +16380,26 @@ bool llama_moe_stream::vx_setup(ggml_backend_dev_t dev, ggml_backend_buffer_type
                 const int64_t a  = std::max<int64_t>((gu + pd[1] + 2*nb_g0 - 1)/(2*nb_g0), (T*sd + pd[2] + nb_d0 - 1)/nb_d0);   // down in the down tail
                 const int64_t b  = (gu + gap(pd[1]) + T*sd + pd[2] + 2*nb_g0 - 1)/(2*nb_g0);                                // down right after up
                 n_need = std::max<int64_t>(n_need, std::min(a, b));
+            }
+            // Copy-ahead: require both the base quarter-room bound on T (4*set_b_t <= room, preserving single-format
+            // behavior) AND that two multi-format sets (2*set_b) consume at most 3/4 of pool room (8*set_b <= 3*room,
+            // leaving >= 25% for permanent hot experts on mixed-quant models). Value 1 = auto; 2 = one set; 3 = two sets.
+            if (p1.copy_ahead) {
+                const int64_t set_b_t = T*(2*nb_g0 + nb_d0);
+                const int64_t set_b   = n_need*(2*nb_g0 + nb_d0);
+                const int64_t room    = (int64_t) vfree - bytes_zero - p1.vram_free - vx_growth_used;
+                ca_two_room = room > 0 && 4*set_b_t <= room && 8*set_b <= 3*room;
+                const bool two = p1.copy_ahead == 3 || (p1.copy_ahead == 1 && ca_two_room);
+                fprintf(stderr, "%s: --moe-stream-copy-ahead %d: one set of copy places = %lld places (T=%lld), %.1f MiB; the pool's room %.1f MiB -> %s\n", __func__,
+                        p1.copy_ahead, (long long) n_need, (long long) T, set_b/1048576.0, room/1048576.0, two ? "two sets" : "one set");
+                const char * why = !tailw_ready ? (tailw_why.empty() ? "tail waves do not run here" : tailw_why.c_str())
+                                 : !two && !ca_done_ok ? "one copy set needs the GPU's \"gate/up done\" marks (needed-early's GPU producer, NVIDIA)" : "";
+                ca_want     = why[0] == 0;
+                ca_p2       = ca_want && !two;
+                ca_one_wave = ca_want && ca_all_held;
+                if (!ca_want) {
+                    fprintf(stderr, "%s: --moe-stream-copy-ahead: off - %s\n", __func__, why);
+                }
             }
             tail_off_g.assign(vx_groups.size(), { 0, 0, 0 });
             tail_dn_r1.assign(vx_groups.size(), 0);
@@ -17274,11 +17469,16 @@ void llama_moe_stream::vf_setup(ggml_backend_dev_t dev) {
         bounce = format("pageable (--moe-stream-vram-follow-pinned 0): copies straight from the RAM slot");
         if (p1.vram_follow_pinned) {
             ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(dev);
-            vf_bounce_buf = hbt ? ggml_backend_buft_alloc_buffer(hbt, nb) : nullptr;
+            const size_t stride = GGML_PAD(nb, 256);
+            vf_bounce_buf = hbt ? ggml_backend_buft_alloc_buffer(hbt, 2*stride) : nullptr;
             // CUDA's host buffer type falls back to a pageable CPU buffer - then copy straight from the slot
             if (vf_bounce_buf && ggml_backend_buffer_get_type(vf_bounce_buf) == hbt && ggml_backend_buffer_is_host(vf_bounce_buf)) {
-                vf_bounce = (uint8_t *) ggml_backend_buffer_get_base(vf_bounce_buf);
-                bounce = format("pinned %.2f MB (%s)", nb/1e6, ggml_backend_buft_name(hbt));
+                vf_bounce        = (uint8_t *) ggml_backend_buffer_get_base(vf_bounce_buf);
+                vf_bounce_stride = stride;
+                for (int h = 0; h < 2; ++h) {
+                    vf_up_ev[h] = ggml_backend_event_new(dev);
+                }
+                bounce = format("pinned 2x%.2f MB (%s)", stride/1e6, ggml_backend_buft_name(hbt));
             } else {
                 if (vf_bounce_buf) {
                     ggml_backend_buffer_free(vf_bounce_buf);
@@ -17356,12 +17556,16 @@ void llama_moe_stream::vf_setup(ggml_backend_dev_t dev) {
     for (const auto & G : vx_groups) {
         n_places += G.n_real + G.n_tail;
     }
-    fprintf(stderr, "%s: VRAM follow (--moe-stream-vram-follow 1, %s mode): %d VRAM places over %zu streamed layers move with the text - every "
-            "%u reply words up to %u swaps (hot > floor(%.2f x cold) + %u, rank = the recent count halved every %u words, tie = the "
+    const std::string vf_rank_desc = p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY
+            ? std::string("unified RAM/VRAM decayed keep value")
+            : format("the recent count halved every %u words", p1.vram_follow_recent);
+    fprintf(stderr, "%s: VRAM follow (--moe-stream-vram-follow 1, %s mode%s): %d VRAM places over %zu streamed layers move with the text - every "
+            "%u reply words up to %u swaps (hot > floor(%.2f x cold) + %u, rank = %s, tie = the "
             "long-term count halved every %u); bounce %s; a tick never marks more than %d slots of a layer\n", __func__,
-            p1.vram_follow_fixed ? "FIXED (test only: every switch at the next call, waiting for its copy)" : "real", n_places,
+            p1.vram_follow_fixed ? "FIXED (test only: every switch at the next call, waiting for its copy)" : "real",
+            p1.unified_tier ? ", unified-tier" : "", n_places,
             il_of_moe.size(), p1.vram_follow_tick, p1.vram_follow_swaps, p1.vram_follow_ratio, p1.vram_follow_margin,
-            p1.vram_follow_recent, p1.vram_follow_longterm, bounce.c_str(), std::max<int32_t>(0, (int32_t) n_slots - 2*(int32_t) n_expert_used));   // (the start share)
+            vf_rank_desc.c_str(), p1.vram_follow_longterm, bounce.c_str(), std::max<int32_t>(0, (int32_t) n_slots - 2*(int32_t) n_expert_used));   // (the start share)
 }
 
 // mtx held (end_call): one more reply word - AI-der's decays (qwen38_tier.c lfru_tick_locked: the counts are halved before the
@@ -17450,6 +17654,7 @@ void llama_moe_stream::vf_tick() {
         max_fmt = std::max<int32_t>(max_fmt, std::max<int32_t>(0, G.fmt_group));
         auto & hot  = hot_g[gi];
         auto & cold = cold_g[gi];
+        const bool use_key_hi = vf_rank_pe || (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY);
         for (const int32_t il : G.layers) {
             const auto & sl = *layers[il];
             for (uint32_t e = 0; e < n_expert_total; e++) {
@@ -17458,7 +17663,7 @@ void llama_moe_stream::vf_tick() {
                     if (vf_place_il[gi][sl.vx_slot[e]] >= 0) {   // not a place already reserved (OLD_ORDER keeps the leaving held)
                         cold.push_back({ key, il, (int32_t) e });
                     }
-                } else if (!sl.vf_in[e] && (vf_rank_pe ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {
+                } else if (!sl.vf_in[e] && (use_key_hi ? (key >> 32) > 0 : sl.vf_recent[e] > 0)) {
                     hot.push_back({ key, il, (int32_t) e });
                 }
             }
@@ -17497,7 +17702,10 @@ void llama_moe_stream::vf_tick() {
             const cand & h  = hot_g[gi][hi_g[gi]++];
             const cand & c  = cold_g[gi][r_g[gi]];
             const uint32_t hr = (uint32_t) (h.key >> 32), cr = (uint32_t) (c.key >> 32);
-            if (!((uint64_t) hr > (uint64_t) std::floor((double) cr*p1.vram_follow_ratio) + p1.vram_follow_margin)) {
+            const uint64_t margin_eff = (!vf_rank_pe && p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY)
+                ? (uint64_t) p1.vram_follow_margin * 16u
+                : (uint64_t) p1.vram_follow_margin;
+            if (!((uint64_t) hr > (uint64_t) std::floor((double) cr*p1.vram_follow_ratio) + margin_eff)) {
                 vf_hysteresis_stop += 1;
                 stopped_g[gi] = 1;
                 continue;
@@ -17722,9 +17930,46 @@ void llama_moe_stream::vf_cb_take(vf_job_t & j) {
         return;
     }
     if (B.slot_state[v] != MOE_STREAM_SLOT_EMPTY) {
-        // decay: the values; lru (the only other policy the copy-back allows): the last-use stamps
-        const bool above = policy == MOE_STREAM_POLICY_DECAY && decode_phase ? vf_keep_value(B, e) > p1_value(B, v)
-                                                                             : B.vf_cb_stamp[e] > B.slot_last_use[v];
+        // decay: the values; lru (the only other policy the copy-back allows): the last-use stamps.
+        // When both leaving VRAM expert and RAM victim tie (e.g. both 0.0 during early decode), break ties on
+        // unused-prefetch / vram-experts.json rank / usage-seed count so top global experts leaving VRAM are kept in RAM.
+        bool above = false;
+        if (policy == MOE_STREAM_POLICY_DECAY && decode_phase) {
+            const float ev_e = vf_keep_value(B, e);
+            const float ev_v = p1_value(B, v);
+            if (ev_e != ev_v) {
+                above = ev_e > ev_v;
+            } else if (B.slot_prefetch[v] != 0 && B.slot_covered[v] == 0) {
+                above = true;
+            } else {
+                const int32_t ve = B.slot_expert[v];
+                const std::vector<int16_t> * rk = (size_t) B.il < vx_rank_of.size() && !vx_rank_of[B.il].empty() ? &vx_rank_of[B.il] : nullptr;
+                const std::vector<uint32_t> * uc = us_on && (size_t) B.il < us_cnt.size() && !us_cnt[B.il].empty() ? &us_cnt[B.il] : nullptr;
+                const auto rank_of = [&](int32_t ex) -> int32_t {
+                    if (rk == nullptr || ex < 0 || (size_t) ex >= rk->size()) {
+                        return INT32_MAX;
+                    }
+                    const int16_t r = (*rk)[(size_t) ex];
+                    return r >= 0 ? (int32_t) r : INT32_MAX;
+                };
+                const auto usage_of = [&](int32_t ex) -> uint32_t {
+                    return (uc != nullptr && ex >= 0 && (size_t) ex < uc->size()) ? (*uc)[(size_t) ex] : 0u;
+                };
+                const int32_t  rk_e = rank_of(e);
+                const int32_t  rk_v = rank_of(ve);
+                const uint32_t uc_e = usage_of(e);
+                const uint32_t uc_v = usage_of(ve);
+                if (rk_e != rk_v) {
+                    above = rk_e < rk_v;
+                } else if (uc_e != uc_v) {
+                    above = uc_e > uc_v;
+                } else {
+                    above = B.vf_cb_stamp[e] > B.slot_last_use[v];
+                }
+            }
+        } else {
+            above = B.vf_cb_stamp[e] > B.slot_last_use[v];
+        }
         if (!above) {
             vf_cb_skip_value += 1;
             return;
@@ -18834,9 +19079,94 @@ bool llama_moe_stream::tail_claim_cb_slot(int32_t g, int32_t p, int32_t il, int3
     auto & B = *layers[il];
     int32_t v = -1;
     const uint32_t n = std::min<uint32_t>(B.n_slots, n_slots);
+    const auto slot_free_to_take = [&](uint32_t s) -> bool {
+        return !B.keep[s] && !B.slot_off[s] &&
+               (B.vf_mark.empty() || !B.vf_mark[s]) &&
+               (B.slot_cb.empty() || !(B.slot_cb[s] & 1)) &&
+               (B.slot_pending.empty() || B.slot_pending[s] == 0) &&
+               (B.pl_bound_word.empty() || B.pl_bound_word[s] < 0);
+    };
     for (uint32_t s = 0; s < n && v < 0; s++) {
-        if (B.slot_state[s] == MOE_STREAM_SLOT_EMPTY && !B.keep[s] && !B.slot_off[s] && (B.vf_mark.empty() || !B.vf_mark[s])) {
+        if (B.slot_state[s] == MOE_STREAM_SLOT_EMPTY && slot_free_to_take(s)) {
             v = (int32_t) s;
+        }
+    }
+    // When RAM is warm/full (e.g. idle-loaded or long prompts), displace the coldest eligible READY RAM slot
+    // iff the vacated VRAM expert is strictly hotter, avoiding discarding top VRAM experts to slow SSD re-reads.
+    if (v < 0) {
+        const std::vector<int16_t> * rk = (size_t) il < vx_rank_of.size() && !vx_rank_of[il].empty() ? &vx_rank_of[il] : nullptr;
+        const std::vector<uint32_t> * uc = us_on && (size_t) il < us_cnt.size() && !us_cnt[il].empty() ? &us_cnt[il] : nullptr;
+        const auto rank_of = [&](int32_t ex) -> int32_t {
+            if (rk == nullptr || ex < 0 || (size_t) ex >= rk->size()) {
+                return INT32_MAX;
+            }
+            const int16_t r = (*rk)[(size_t) ex];
+            return r >= 0 ? (int32_t) r : INT32_MAX;
+        };
+        const auto usage_of = [&](int32_t ex) -> uint32_t {
+            return (uc != nullptr && ex >= 0 && (size_t) ex < uc->size()) ? (*uc)[(size_t) ex] : 0u;
+        };
+        const bool use_decay = decode_phase && policy == MOE_STREAM_POLICY_DECAY && !B.p1_dval.empty();
+        int32_t  best_s    = -1;
+        bool     best_pref = false;
+        float    best_val  = 0.0f;
+        int32_t  best_rk   = -1;
+        uint32_t best_uc   = UINT32_MAX;
+        uint64_t best_lu   = UINT64_MAX;
+        for (uint32_t s = 0; s < n; s++) {
+            if (B.slot_state[s] != MOE_STREAM_SLOT_READY || !slot_free_to_take(s)) {
+                continue;
+            }
+            const int32_t  se   = B.slot_expert[s];
+            const bool     pref = B.slot_prefetch[s] != 0 && B.slot_covered[s] == 0;
+            const float    val  = use_decay ? p1_value(B, (int32_t) s) : 0.0f;
+            const int32_t  srk  = rank_of(se);
+            const uint32_t suc  = usage_of(se);
+            const uint64_t slu  = B.slot_last_use[s];
+            bool colder = best_s < 0;
+            if (!colder) {
+                if (pref != best_pref) {
+                    colder = pref;
+                } else if (use_decay && val != best_val) {
+                    colder = val < best_val;
+                } else if (srk != best_rk) {
+                    colder = srk > best_rk;   // larger rank (or INT32_MAX unranked) = colder
+                } else if (suc != best_uc) {
+                    colder = suc < best_uc;
+                } else {
+                    colder = slu < best_lu;
+                }
+            }
+            if (colder) {
+                best_s    = (int32_t) s;
+                best_pref = pref;
+                best_val  = val;
+                best_rk   = srk;
+                best_uc   = suc;
+                best_lu   = slu;
+            }
+        }
+        if (best_s >= 0) {
+            const float    ev_e = use_decay ? vf_keep_value(B, e) : 0.0f;
+            const int32_t  rk_e = rank_of(e);
+            const uint32_t uc_e = usage_of(e);
+            const uint64_t st_e = !B.vf_cb_stamp.empty() ? B.vf_cb_stamp[e] : 0u;
+            bool hotter = false;
+            if (best_pref) {
+                hotter = true;
+            } else if (use_decay && ev_e != best_val) {
+                hotter = ev_e > best_val;
+            } else if (rk_e != best_rk) {
+                hotter = rk_e < best_rk;
+            } else if (uc_e != best_uc) {
+                hotter = uc_e > best_uc;
+            } else if (st_e > best_lu) {
+                hotter = true;
+            }
+            if (hotter) {
+                v = best_s;
+                vf_cb_evict += 1;
+            }
         }
     }
     if (v < 0) {
@@ -20794,12 +21124,18 @@ void llama_moe_stream::psplit_end_call() {
 // this call (0 for the others)
 uint64_t llama_moe_stream::vf_key(const llama_moe_stream_layer & sl, uint32_t e) const {
     if (!vf_rank_pe) {
+        if (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY && !sl.p1_dval.empty()) {
+            const float val = vf_keep_value(sl, (int32_t) e);
+            const uint32_t q = val > 0.0f ? (uint32_t) std::min(val*16.0f, 4.0e9f) : 0u;
+            return ((uint64_t) q << 32) | sl.vf_long[e];
+        }
         return ((uint64_t) sl.vf_recent[e] << 32) | sl.vf_long[e];
     }
     if (sl.p1_pe_seq != call_seq || sl.p1_pe_w.empty()) {
         return 0;
     }
-    const float v = sl.p1_pe_w[e]*16.0f;
+    // Require repeated prompt-end weight (>= 1.5) before overriding global vram-experts.json rank
+    const float v = sl.p1_pe_w[e] >= 1.5f ? sl.p1_pe_w[e]*16.0f : 0.0f;
     const uint32_t q = v > 0.0f ? (uint32_t) std::min(v, 4.0e9f) : 0u;
     return ((uint64_t) q << 32) | sl.vf_long[e];
 }
@@ -20863,7 +21199,8 @@ void llama_moe_stream::vf_fill_rank(size_t gi, size_t want, std::vector<vf_cand_
             }
             const int32_t rank = rk ? (int32_t) (*rk)[e] : -1;
             const uint64_t key = vf_key(sl, e);   // the prompt-end weights while the end fill runs
-            if ((vf_rank_pe ? (key >> 32) == 0 : sl.vf_recent[e] == 0 && sl.vf_long[e] == 0) && rank < 0) {
+            const bool use_key_hi = vf_rank_pe || (p1.unified_tier && policy == MOE_STREAM_POLICY_DECAY && !sl.p1_dval.empty());
+            if ((use_key_hi ? (key >> 32) == 0 : sl.vf_recent[e] == 0 && sl.vf_long[e] == 0) && rank < 0) {
                 continue;
             }
             out.push_back({ key, il, (int32_t) e, rank });
@@ -21298,6 +21635,65 @@ void llama_moe_stream::vf_loop() {
         if (vf_queue.empty()) {
             break;   // vf_stop
         }
+        if (vf_queue.size() >= 2 && vf_bounce != nullptr && vf_bounce_stride > 0 && vf_up_ev[0] != nullptr && vf_up_ev[1] != nullptr &&
+                vf_test_slow_copy_us <= 0) {
+            constexpr size_t VF_UP_BATCH = 16;
+            std::vector<vf_job_t *> batch;
+            batch.reserve(std::min(vf_queue.size(), VF_UP_BATCH));
+            while (!vf_queue.empty() && batch.size() < VF_UP_BATCH) {
+                vf_job_t * j = vf_queue.front();
+                GGML_ASSERT(j->cb_done.load() && "VRAM follow: an incoming copy before its place's copy-back");
+                vf_queue.pop_front();
+                batch.push_back(j);
+            }
+            vf_busy += 1;
+            lk.unlock();
+            if (vf_ev_on) {
+                ggml_backend_event_wait(vf_be, vf_ev);   // once per batch instead of once per expert
+            }
+            vf_job_t * prev[2] = { nullptr, nullptr };
+            for (size_t i = 0; i < batch.size(); ++i) {
+                const size_t h = i & 1;
+                if (prev[h] != nullptr) {
+                    ggml_backend_event_synchronize(vf_up_ev[h]);
+                    prev[h]->done.store(true);
+                    vf_copies.fetch_add(1);
+                    prev[h] = nullptr;
+                }
+                vf_job_t * j = batch[i];
+                auto & A = *layers[j->il];
+                const auto & G    = vx_groups[j->group];
+                const size_t nb_g = ggml_row_size(G.t_gate, G.ne_gate[0])*G.ne_gate[1];
+                const size_t nb_d = ggml_row_size(G.t_down, G.ne_down[0])*G.ne_down[1];
+                const size_t o_g  = (size_t) j->place*2*nb_g;
+                const size_t o_d  = (size_t) j->place*nb_d;
+                uint8_t * dst = vf_bounce + h*vf_bounce_stride;
+                const uint8_t * gate = (const uint8_t *) A.weights[0].pool->data + (size_t) j->src*A.weights[0].size;
+                const uint8_t * up   = (const uint8_t *) A.weights[1].pool->data + (size_t) j->src*A.weights[1].size;
+                const uint8_t * down = (const uint8_t *) A.weights[2].pool->data + (size_t) j->src*A.weights[2].size;
+                memcpy(dst,          gate, nb_g);
+                memcpy(dst + nb_g,   up,   nb_g);
+                memcpy(dst + 2*nb_g, down, nb_d);
+                ggml_backend_tensor_set_async(vf_be, G.gate_up, dst,          o_g, 2*nb_g);
+                ggml_backend_tensor_set_async(vf_be, G.down,    dst + 2*nb_g, o_d, nb_d);
+                ggml_backend_event_record(vf_up_ev[h], vf_be);
+                prev[h] = j;
+            }
+            for (int h = 0; h < 2; ++h) {
+                if (prev[h] != nullptr) {
+                    ggml_backend_event_synchronize(vf_up_ev[h]);
+                    prev[h]->done.store(true);
+                    vf_copies.fetch_add(1);
+                }
+            }
+            lk.lock();
+            vf_busy -= 1;
+            vf_cv_done.notify_all();
+            if (!vf_in_call.load()) {
+                vf_copies_outside += (int64_t) batch.size();
+            }
+            continue;
+        }
         vf_job_t * j = vf_queue.front();
         GGML_ASSERT(j->cb_done.load() && "VRAM follow: an incoming copy before its place's copy-back");
         vf_queue.pop_front();
@@ -21331,6 +21727,10 @@ void llama_moe_stream::vf_stop_uploader() {
         vf_thread.join();
     }
     for (int h = 0; h < 2; ++h) {
+        if (vf_up_ev[h]) {
+            ggml_backend_event_free(vf_up_ev[h]);
+            vf_up_ev[h] = nullptr;
+        }
         if (vac_d2h_ev[h]) {
             ggml_backend_event_free(vac_d2h_ev[h]);
             vac_d2h_ev[h] = nullptr;
@@ -21344,8 +21744,9 @@ void llama_moe_stream::vf_stop_uploader() {
     }
     if (vf_bounce_buf) {
         ggml_backend_buffer_free(vf_bounce_buf);
-        vf_bounce_buf = nullptr;
-        vf_bounce     = nullptr;
+        vf_bounce_buf    = nullptr;
+        vf_bounce        = nullptr;
+        vf_bounce_stride = 0;
     }
     for (int s = 0; s < PRING_SLICES; ++s) {
         if (vf_pring_ev[s]) {
@@ -21575,9 +21976,51 @@ static int64_t el_meminfo_bytes(const char * key) {
 // the free the buffer reads as another program's. *lag gets what this process's shared memory fell by in the last two seconds: growth
 // of the returned number up to *lag may be that, and is not taken for another program's.
 // Not seen: memory another program holds inside the system (an integrated GPU's buffers) - a memory-pressure event still answers it
+//
+// In a container - under a memory cap smaller than the machine's RAM (vast.ai, RunPod, Docker -m) - /proc/meminfo is the whole host's,
+// and the memory of other containers on that host moves up and down all the time. They cannot take ours (each has its own cap), but
+// counted as "the other programs" every rise read as a need: the pools were given back step by step and never taken back, since the
+// host's number does not settle (a rented single-GPU container: 13.5 of 18.7 GiB of pools given back with 16 GiB of room under its cap).
+// There the other programs are the other processes under the cap: el_cap_others_all. The host running short still reaches the pools
+// through the free-RAM rule (el_room reads the host's MemAvailable as well as the cap's room)
+
+// Under a binding memory cap: the pages all processes under it hold for themselves in RAM or swap (the capping level's memory.stat - v2
+// anon + shmem and memory.swap.current, v1 total_rss + total_shmem + total_swap), and that level's directory in *where. INT64_MIN with no
+// cap below the machine's RAM, or a memory.stat without those keys: the machine's numbers are used then
+static int64_t el_cap_others_all(int64_t memtotal, std::string * where) {
+    const os_mem_cap c = os_mem_cap_get();
+    if (!c.has || memtotal <= 0 || c.max >= memtotal) {
+        return INT64_MIN;
+    }
+    const std::map<std::string, int64_t> st = os_cg_stat_all(c.path + "/memory.stat");
+    const auto key = [&](std::initializer_list<const char *> keys) {
+        for (const char * k : keys) {
+            const auto it = st.find(k);
+            if (it != st.end()) {
+                return it->second;
+            }
+        }
+        return (int64_t) -1;
+    };
+    int64_t anon = key({ "anon" }), shmem = key({ "shmem" }), swap = -1;
+    if (anon >= 0) {   // v2
+        swap = os_cg_read(c.path + "/memory.swap.current");
+    } else {           // v1: the hierarchical totals where offered (anonymous pages + swap cache, as v2's anon counts them)
+        anon  = key({ "total_rss", "rss" });
+        shmem = key({ "total_shmem", "shmem" });
+        swap  = key({ "total_swap", "swap" });
+    }
+    if (anon < 0 || shmem < 0) {
+        return INT64_MIN;
+    }
+    if (where) {
+        *where = c.path;
+    }
+    return anon + shmem + std::max<int64_t>(0, swap);
+}
+
 static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in_ram) {
     GGML_UNUSED(in_ram);
-    GGML_UNUSED(memtotal);
     enum { K_ANON, K_SHMEM, K_SWAPTOTAL, K_SWAPFREE, K_SWAPCACHED, K_N };
     static const char * const keys[K_N] = { "AnonPages", "Shmem", "SwapTotal", "SwapFree", "SwapCached" };
     int64_t v[K_N];
@@ -21629,7 +22072,16 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
         last = own_shm;
         *lag = std::max<int64_t>(0, hold - own_shm);
     }
-    return v[K_ANON] + v[K_SHMEM] + v[K_SWAPTOTAL] - v[K_SWAPFREE] - std::max<int64_t>(0, v[K_SWAPCACHED]) - own_anon - own_shm - own_swap;
+    const int64_t cap_all = el_cap_others_all(memtotal, nullptr);
+    const int64_t all     = cap_all != INT64_MIN ? cap_all
+                          : v[K_ANON] + v[K_SHMEM] + v[K_SWAPTOTAL] - v[K_SWAPFREE] - std::max<int64_t>(0, v[K_SWAPCACHED]);
+    return all - own_anon - own_shm - own_swap;
+}
+
+// where the other programs' memory is read (for the log line at the first look)
+static std::string el_others_scope(int64_t memtotal) {
+    std::string where;
+    return el_cap_others_all(memtotal, &where) != INT64_MIN ? format("under this container's memory cap (%s)", where.c_str()) : "on this machine";
 }
 
 // the machine's swap (Linux: /proc/swaps): 0 none, 1 compressed RAM only (zram devices), 2 any swap on a drive (a partition or a file;
@@ -21686,29 +22138,13 @@ static std::string el_cgroup_dir() {
     return dir;
 }
 
-static int64_t el_read_i64(const std::string & path) {   // "max" = no limit
-    FILE * f = fopen(path.c_str(), "r");
-    if (!f) {
-        return -1;
-    }
-    char buf[64] = "";
-    int64_t v = -1;
-    if (fgets(buf, sizeof(buf), f)) {
-        v = strncmp(buf, "max", 3) == 0 ? INT64_MAX : (int64_t) strtoll(buf, nullptr, 10);
-    }
-    fclose(f);
-    return v;
-}
-
-// The OS layer: a cgroup's room (memory.max - memory.current; INT64_MAX with no limit or not read) and this process's huge pages
-// (AnonHugePages MiB; -1)
+// The OS layer: the room under this process's memory cap (INT64_MAX with none) and this process's huge pages (AnonHugePages MiB; -1).
+// The room is the start plan's: the tightest level from the process's cgroup up to the container's root, cgroup v2 or v1, with the file
+// cache the kernel drops before anything else left out of the use. memory.current alone counts that cache as used - a downloaded model and
+// saved conversations read as 36 GB taken under a 54 GiB cap, room the pools could not grow into
 static int64_t el_cgroup_room(const std::string & cg) {
-    if (cg.empty()) {
-        return INT64_MAX;
-    }
-    const int64_t mx = el_read_i64(cg + "/memory.max"), cur = el_read_i64(cg + "/memory.current");
-    const int64_t leaf = mx > 0 && mx != INT64_MAX && cur >= 0 ? mx - cur : INT64_MAX;
-    return std::min<int64_t>(leaf, os_mem_cap_get().room());   // an ancestor's cap limits the take-backs too
+    GGML_UNUSED(cg);
+    return os_mem_cap_get().room();
 }
 static int64_t el_own_anon_huge_mib() {
     FILE * f = fopen("/proc/self/smaps_rollup", "r");
@@ -21813,6 +22249,7 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
     *in_ram = ((int64_t) pi.PhysicalTotal - (int64_t) pi.PhysicalAvailable) * (int64_t) pi.PageSize - (int64_t) pc.WorkingSetSize;
     return (int64_t) pi.CommitTotal * (int64_t) pi.PageSize - (int64_t) pc.PrivateUsage;
 }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static int el_read_swap_kind(std::string & desc) {
     desc.clear();
     if (getenv("MOE_STREAM_TEST_NO_SWAP") && atoi(getenv("MOE_STREAM_TEST_NO_SWAP")) != 0) {
@@ -21891,6 +22328,7 @@ static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in
     }
     return memtotal - avail - (int64_t) ti.phys_footprint;
 }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static int el_read_swap_kind(std::string & desc) {
     if (getenv("MOE_STREAM_TEST_NO_SWAP") && atoi(getenv("MOE_STREAM_TEST_NO_SWAP")) != 0) {
         desc = "no swap (TEST ONLY: MOE_STREAM_TEST_NO_SWAP)";
@@ -21927,6 +22365,7 @@ static int64_t el_win_commit_free() { return INT64_MAX; }
 static int64_t el_meminfo_bytes(const char * key) { GGML_UNUSED(key); return -1; }
 static int64_t el_read_others_held(int64_t memtotal, int64_t * lag, int64_t * in_ram) { GGML_UNUSED(memtotal); GGML_UNUSED(lag); GGML_UNUSED(in_ram); return INT64_MIN; }
 static int el_read_swap_kind(std::string & desc) { desc = "not read on this system"; return 0; }
+static std::string el_others_scope(int64_t memtotal) { GGML_UNUSED(memtotal); return "on this machine"; }
 static std::string el_cgroup_dir() { return ""; }
 static int64_t el_cgroup_room(const std::string & cg) { GGML_UNUSED(cg); return INT64_MAX; }
 static int64_t el_own_anon_huge_mib() { return -1; }
@@ -24733,6 +25172,13 @@ void llama_moe_stream::el_serve_pending() {
                 "%.0f MiB - the asks of one call added up", given/1048576.0, el_ask_peak/1048576.0, el_step/1048576.0);
     }
     el_req.fetch_sub(std::min(el_req.load(), given));
+    if (el_req.load() > 0 && !el_givable_any()) {
+        // every layer at its floor: what is left cannot be given (el_give drops a request it could give nothing of; this drops the rest of one
+        // it gave part of). Left pending, it held every take-back off while no call ran - the pools stayed short after the RAM came back
+        fprintf(stderr, "llama_moe_stream: elastic RAM: %.0f MiB of a give-back cannot be given (every layer at its floor) - dropped\n",
+                el_req.load()/1048576.0);
+        el_req.store(0);
+    }
     if (el_req.load() == 0) {
         el_ask_peak = 0;
     }
@@ -24980,8 +25426,9 @@ void llama_moe_stream::el_loop() {
                 el_ref_others  = others;
                 el_ref_ram_d   = in_ram != INT64_MIN ? in_ram - others : 0;
                 el_last_obj_us = now;
-                fprintf(stderr, "llama_moe_stream: elastic RAM: the other programs hold %.0f MiB (in RAM or swap) at %.3f s - the pools follow a "
-                        "change of %.0f MiB or more from here\n", others/1048576.0, now/1e6, el_follow/1048576.0);
+                fprintf(stderr, "llama_moe_stream: elastic RAM: the other programs %s hold %.0f MiB (in RAM or swap) at %.3f s - the pools "
+                        "follow a change of %.0f MiB or more from here\n", el_others_scope(el_memtotal).c_str(), others/1048576.0, now/1e6,
+                        el_follow/1048576.0);
             }
             const int64_t raw   = has_others && el_ref_others != INT64_MIN ? others - el_ref_others : 0;
             int64_t       grown = raw > 0 ? std::max<int64_t>(0, raw - lag) : raw;

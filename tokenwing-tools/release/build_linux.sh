@@ -69,6 +69,9 @@ CMAKE_ARGS=(
 # a compiler newer than the one this release is built with (Ubuntu 22.04, so the engine runs on older Linux too)
 [ "$(uname -m)" = x86_64 ] && CMAKE_ARGS+=(-DGGML_CPU_ALL_VARIANTS=ON)
 
+# the release this is a build of (v0.4.0 -> 0.4.0), told with what the engine shares
+[ -n "${TOKENWING_VERSION:-}" ] && CMAKE_ARGS+=("-DTOKENWING_VERSION=${TOKENWING_VERSION#v}")
+
 case "$BACKEND" in
   cpu)
     ;;

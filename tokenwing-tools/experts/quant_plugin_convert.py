@@ -289,7 +289,7 @@ def _used_type_names(planned_tensors, type_names):
     return [type_names[i] if i in used else "" for i in range(PLUGIN_MAX_TYPES)]
 
 
-def _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, sums, blobs, merge_split, slot_names):
+def _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, sums, blobs, merge_split, slot_names, set_keys=()):
     w = gguf.GGUFWriter(Path("unused"), arch)
     for field in reader.fields.values():
         name = field.name
@@ -299,6 +299,7 @@ def _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, sums, blobs
         vtype = field.types[0]
         sub = field.types[-1] if vtype == GGUFValueType.ARRAY else None
         w.add_key_value(name, field.contents(), vtype, sub_type=sub)
+    mmf.add_set_keys(w, set_keys)
     w.add_custom_alignment(mmf.IO_ALIGN)
     w.add_string(mmf.FORMAT_KEY, mmf.FORMAT_VALUE)
     w.add_string(mmf.SUMS_ALGO_KEY, mmf.SUMS_ALGO)
@@ -329,7 +330,7 @@ def _header_bytes(w, hdr_tmp_path):
             os.remove(hdr_tmp_path)
 
 
-def _check_plugin_output(mmf, out_path, src_reader, planned_tensors, layers, sums, blobs, blob_files, aux_bytes, merge_split, n_jobs):
+def _check_plugin_output(mmf, out_path, src_reader, planned_tensors, layers, sums, blobs, blob_files, aux_bytes, merge_split, n_jobs, set_keys=()):
     print("check: reading the output back ...", flush=True)
     t0 = time.time()
     out = gguf.GGUFReader(out_path)
@@ -359,6 +360,14 @@ def _check_plugin_output(mmf, out_path, src_reader, planned_tensors, layers, sum
                 (list(vb) if hasattr(vb, "__len__") and not isinstance(vb, (str, bytes)) else vb):
             bad.append(f"key {name} has another value in the output")
         n_kv += 1
+    for name, vtype, value in set_keys:
+        g = out.fields.get(name)
+        if g is None:
+            bad.append(f"key {name} (added by --set-key) is missing in the output")
+        elif list(g.types) != [vtype]:
+            bad.append(f"key {name} (added by --set-key) has type {g.types[0].name} in the output, not {vtype.name}")
+        elif not mmf.set_key_matches(g.contents(), vtype, value):
+            bad.append(f"key {name} (added by --set-key) has another value in the output")
     if merge_split and any(k in out.fields for k in SPLIT_KEYS):
         bad.append("split metadata keys remained in merged single-file output")
     if out.fields[mmf.FORMAT_KEY].contents() != mmf.FORMAT_VALUE:
@@ -416,11 +425,12 @@ def _check_plugin_output(mmf, out_path, src_reader, planned_tensors, layers, sum
           f"{time.time() - t0:.1f} s", flush=True)
 
 
-def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_files, blob_sizes, n_jobs, no_check, t_start):
+def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_files, blob_sizes, n_jobs, no_check, t_start, set_keys=()):
     plugin = QuantPluginBridge(plugin_path, mmf.Refuse)
     if not os.path.isfile(src):
         raise mmf.Refuse(f"{src}: no such file")
     reader = _open_raw_reader(src, mmf.Refuse)
+    mmf.check_set_keys(set_keys, reader)
     if reader.endianess != gguf.GGUFEndian.LITTLE:
         raise mmf.Refuse("a big-endian GGUF cannot be converted")
     arch = reader.get_field(gguf.Keys.General.ARCHITECTURE).contents()
@@ -470,7 +480,7 @@ def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_fi
         zero_sums = {il: [0] * 9 for il in layers}
         placeholder = {name: (0, all_blob_sizes[name]) for name in all_blob_sizes}
         init_hdr = _header_bytes(
-            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, zero_sums, placeholder, merge_split, slot_names),
+            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, zero_sums, placeholder, merge_split, slot_names, set_keys),
             hdr_tmp_path,
         )
         hlen = len(init_hdr)
@@ -495,7 +505,7 @@ def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_fi
             raise mmf.Refuse(f"{os.path.dirname(out_path)} has {free / 1e9:.1f} GB free, the file needs {need / 1e9:.1f} GB")
 
         staged_hdr = _header_bytes(
-            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, zero_sums, blobs, merge_split, slot_names),
+            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, zero_sums, blobs, merge_split, slot_names, set_keys),
             hdr_tmp_path,
         )
         if len(staged_hdr) != hlen:
@@ -572,7 +582,7 @@ def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_fi
         print(f"checksums of the first, middle and last expert of every layer ({n_jobs} processes) ...", flush=True)
         sums = mmf.compute_sums(tmp_path, layers, out_expert_offs, n_jobs)
         final_hdr = _header_bytes(
-            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, sums, blobs, merge_split, slot_names),
+            _build_plugin_writer(mmf, reader, arch, planned_tensors, layers, sums, blobs, merge_split, slot_names, set_keys),
             hdr_tmp_path,
         )
         if len(final_hdr) != hlen:
@@ -592,6 +602,6 @@ def convert_with_quant_plugin(mmf, src, out_path, tmp_path, plugin_path, blob_fi
     print(f"wrote {out_path}: {os.path.getsize(out_path)} bytes (source {src_bytes_total}), {done} tensor bytes, "
           f"{time.time() - t_start:.1f} s", flush=True)
     if not no_check:
-        _check_plugin_output(mmf, out_path, reader, planned_tensors, layers, sums, blobs, blob_files, aux_bytes, merge_split, n_jobs)
+        _check_plugin_output(mmf, out_path, reader, planned_tensors, layers, sums, blobs, blob_files, aux_bytes, merge_split, n_jobs, set_keys)
         if others_to_link:
             mmf.check_others(out_path, others_to_link, reader)

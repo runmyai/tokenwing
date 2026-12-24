@@ -33,9 +33,11 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import sys
 import time
 from pathlib import Path
@@ -267,7 +269,85 @@ def check_blob(name, path):
     return size
 
 
-def build_writer(reader, arch, layers, sums, blobs):
+SET_KEY_TYPES = {
+    "f32": GGUFValueType.FLOAT32,
+    "u32": GGUFValueType.UINT32,
+    "i32": GGUFValueType.INT32,
+    "bool": GGUFValueType.BOOL,
+    "str": GGUFValueType.STRING,
+}
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+
+
+def parse_set_keys(specs):
+    """--set-key NAME=TYPE:VALUE: keys to add. Returns [(name, value type, value)]; a value that does not parse refuses."""
+    out, seen = [], set()
+    for spec in specs or ():
+        name, eq, rest = spec.partition("=")
+        type_name, colon, value_text = rest.partition(":")
+        if not eq or not colon or not name:
+            raise Refuse(f"--set-key {spec!r}: expected NAME=TYPE:VALUE, with TYPE one of f32, u32, i32, bool or str")
+        if name in seen:
+            raise Refuse(f"--set-key {spec!r}: the key {name} is given twice")
+        seen.add(name)
+        vtype = SET_KEY_TYPES.get(type_name)
+        if vtype is None:
+            raise Refuse(f"--set-key {spec!r}: unknown type {type_name!r}, expected f32, u32, i32, bool or str")
+        if vtype == GGUFValueType.FLOAT32:
+            try:
+                if "_" in value_text or value_text != value_text.strip():
+                    raise ValueError(value_text)
+                value = float(value_text)
+                if not math.isfinite(value):
+                    raise ValueError(value_text)
+                struct.pack("<f", value)   # a finite number too large for f32 raises here instead of storing inf
+            except (ValueError, OverflowError):
+                raise Refuse(f"--set-key {spec!r}: {value_text!r} is not a number that fits in f32")
+        elif vtype in (GGUFValueType.UINT32, GGUFValueType.INT32):
+            lo, hi = (0, 0xFFFFFFFF) if vtype == GGUFValueType.UINT32 else (-0x80000000, 0x7FFFFFFF)
+            if not _INT_RE.match(value_text) or not lo <= int(value_text) <= hi:
+                raise Refuse(f"--set-key {spec!r}: {value_text!r} is not an integer in the range of {type_name}")
+            value = int(value_text)
+        elif vtype == GGUFValueType.BOOL:
+            low = value_text.lower()
+            if low in ("true", "1"):
+                value = True
+            elif low in ("false", "0"):
+                value = False
+            else:
+                raise Refuse(f"--set-key {spec!r}: {value_text!r} is not a boolean (true or false)")
+        else:
+            value = value_text
+        out.append((name, vtype, value))
+    return out
+
+
+def check_set_keys(set_keys, reader):
+    """Refuse a --set-key the tool writes itself or a key the source already has: only new keys can be added."""
+    for name, _vtype, _value in set_keys:
+        if name.startswith("tokenwing.") or name.startswith("GGUF.") \
+                or name in (gguf.Keys.General.ARCHITECTURE, gguf.Keys.General.ALIGNMENT):
+            raise Refuse(f"--set-key {name}: this name is reserved, the tool writes it itself")
+        if name in reader.fields:
+            raise Refuse(f"--set-key {name}: the source file already has this key, and its value must not be changed")
+
+
+def add_set_keys(w, set_keys):
+    for name, vtype, value in set_keys:
+        w.add_key_value(name, value, vtype)
+
+
+def set_key_matches(contents, vtype, value):
+    if vtype == GGUFValueType.FLOAT32:
+        return struct.pack("<f", float(contents)) == struct.pack("<f", float(value))
+    if vtype == GGUFValueType.BOOL:
+        return bool(contents) == value
+    if vtype in (GGUFValueType.UINT32, GGUFValueType.INT32):
+        return int(contents) == value
+    return contents == value
+
+
+def build_writer(reader, arch, layers, sums, blobs, set_keys=()):
     """blobs: name -> (offset, size). Returns a writer holding the KV data and the tensor infos (nothing written yet)."""
     w = gguf.GGUFWriter(Path("unused"), arch)   # (writes general.architecture itself)
     for field in reader.fields.values():
@@ -278,6 +358,7 @@ def build_writer(reader, arch, layers, sums, blobs):
         vtype = field.types[0]
         sub = field.types[-1] if vtype == GGUFValueType.ARRAY else None
         w.add_key_value(name, field.contents(), vtype, sub_type=sub)
+    add_set_keys(w, set_keys)
     w.add_custom_alignment(IO_ALIGN)
     w.add_string(FORMAT_KEY, FORMAT_VALUE)
     w.add_string(SUMS_ALGO_KEY, SUMS_ALGO)
@@ -333,7 +414,7 @@ def hash_range(fd, off, n, hashers):
     drop_cache(fd)
 
 
-def check_output(src_path, out_path, src_reader, layers, sums, blobs, blob_files, n_jobs):
+def check_output(src_path, out_path, src_reader, layers, sums, blobs, blob_files, n_jobs, set_keys=()):
     """Reads the finished file back: metadata, tensor table, every tensor's bytes, the checksums, the blobs."""
     print("check: reading the output back ...", flush=True)
     t0 = time.time()
@@ -362,12 +443,22 @@ def check_output(src_path, out_path, src_reader, layers, sums, blobs, blob_files
                 (list(vb) if hasattr(vb, "__len__") and not isinstance(vb, (str, bytes)) else vb):
             bad.append(f"key {name} has another value in the output")
         n_kv += 1
+    for name, vtype, value in set_keys:
+        g = out.fields.get(name)
+        if g is None:
+            bad.append(f"key {name} (added by --set-key) is missing in the output")
+        elif list(g.types) != [vtype]:
+            bad.append(f"key {name} (added by --set-key) has type {g.types[0].name} in the output, not {vtype.name}")
+        elif not set_key_matches(g.contents(), vtype, value):
+            bad.append(f"key {name} (added by --set-key) has another value in the output")
     if out.fields[FORMAT_KEY].contents() != FORMAT_VALUE:
         bad.append(f"{FORMAT_KEY} is wrong")
     if bad:
         raise Refuse("check failed:\n  " + "\n  ".join(bad[:12]))
     print(f"check: {n_kv} metadata keys equal, {len(out.tensors)} tensors with the same names, types, shapes and sizes, all "
           f"{IO_ALIGN}-aligned", flush=True)
+    if set_keys:
+        print(f"check: {len(set_keys)} added keys present with the requested types and values", flush=True)
 
     # every tensor's bytes, both files, one running hash over all of them in file order
     hs, hd = hashlib.sha256(), hashlib.sha256()
@@ -444,6 +535,9 @@ def main():
     ap.add_argument("--usage-seed", help="a 'tokenwing usage v1' JSON to append (the usage table's first seed)")
     ap.add_argument("--layer-order", help="a 'tokenwing layer order v1' JSON to append (the hot-first layer order)")
     ap.add_argument("--quant-plugin", help="shared library (.so / .dll) implementing ggml_quant_plugin_get_api for external quant conversion")
+    ap.add_argument("--set-key", action="append", default=[], metavar="NAME=TYPE:VALUE",
+                    help="add a metadata key the source file does not have, as NAME=TYPE:VALUE with TYPE f32, u32, i32, bool or str "
+                         "(repeatable); a key the source already has is refused")
     ap.add_argument("--no-check", action="store_true", help="skip reading the finished file back and comparing it with the source")
     ap.add_argument("--jobs", type=int, default=0, help="processes for the checksums (default: up to 8)")
     args = ap.parse_args()
@@ -462,13 +556,14 @@ def main():
             if val:
                 blob_files[name] = val
         blob_sizes = {name: check_blob(name, p) for name, p in blob_files.items()}
+        set_keys = parse_set_keys(args.set_key)
 
         t_start = time.time()
         if args.quant_plugin:
             from quant_plugin_convert import convert_with_quant_plugin
             convert_with_quant_plugin(
                 sys.modules[__name__], src, out_path, tmp_path, args.quant_plugin,
-                blob_files, blob_sizes, n_jobs, args.no_check, t_start,
+                blob_files, blob_sizes, n_jobs, args.no_check, t_start, set_keys,
             )
             return
         if not os.path.isfile(src):
@@ -482,6 +577,7 @@ def main():
         if plugin_types:
             raise Refuse(f"{src} has tensors of quant plugin types ({', '.join(plugin_types)}): give --quant-plugin with the "
                          f"plugin the file was made with")
+        check_set_keys(set_keys, reader)
         others = check_split(src, reader, out_path)
         n_split = len(others) + 1
         if reader.endianess != gguf.GGUFEndian.LITTLE:
@@ -502,7 +598,7 @@ def main():
         # the header's length does not depend on the values of the blobs' offsets (fixed-width integers), so it is
         # measured once with placeholders and the real offsets are then known before anything is written
         placeholder = {name: (0, blob_sizes[name]) for name in blob_files}
-        hlen = header_length(build_writer(reader, arch, layers, sums, placeholder), tmp_path)
+        hlen = header_length(build_writer(reader, arch, layers, sums, placeholder, set_keys), tmp_path)
         pos = align_up(hlen)
         for t in reader.tensors:
             pos = align_up(pos + t.data.nbytes) if t is not reader.tensors[-1] else pos + t.data.nbytes
@@ -512,7 +608,7 @@ def main():
             if name in blob_files:
                 blobs[name] = (pos, blob_sizes[name])
                 pos = align_up(pos + blob_sizes[name])
-        w = build_writer(reader, arch, layers, sums, blobs)
+        w = build_writer(reader, arch, layers, sums, blobs, set_keys)
 
         if others:
             print(f"split model: file 1 of {n_split} holds every routed expert and is converted; the other files are used as they are",
@@ -558,7 +654,7 @@ def main():
               f"{time.time() - t_start:.1f} s", flush=True)
 
         if not args.no_check:
-            check_output(src, out_path, reader, layers, sums, blobs, blob_files, n_jobs)
+            check_output(src, out_path, reader, layers, sums, blobs, blob_files, n_jobs, set_keys)
             if others:
                 check_others(out_path, others, reader)
     except Refuse as e:

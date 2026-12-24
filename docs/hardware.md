@@ -68,7 +68,7 @@ Most speed-ups are settings that are off by default; the autotuner chooses which
 | VRAM end fill (`--moe-stream-vram-end-fill`) | GPU |
 | Skipping zero-slice pairs in GPU prompt matmuls (`--moe-stream-gpu-wave-skip-zero`) | GPU |
 | Small GPU copies as a kernel (`GGML_CUDA_COPY_KERNEL`) | GPU |
-| GPU kernel fusions (`GGML_CUDA_POOL1D_ROW`, `GGML_CUDA_FUSE_AMAX`, `GGML_CUDA_FUSE_NORM_QUANT`) | GPU |
+| GPU kernel fusions (`GGML_CUDA_POOL1D_ROW`, `GGML_CUDA_FUSE_AMAX`) | GPU |
 | 4-row expert kernels (`--moe-stream-cpu-x4`, `--moe-stream-cpu-x4-prefetch`) | CPU |
 | Fused gate and up step (`--moe-stream-cpu-fuse`) | CPU |
 | Expert work split and weighted sum (`--moe-stream-cpu-dispatch`, `--moe-stream-cpu-weighted-sum`, `--moe-stream-cpu-pieces`, `--moe-stream-cpu-conv1`) | CPU |

@@ -141,6 +141,7 @@ struct llama_moe_stream_p1 {
     bool        prompt_values  = false;   // policy "decay": a prompt's expert uses count as decode words would
     float       prompt_end_halflife = 128.0f;   // tokens
     std::string chance_model;             // probability table for the 1-ahead reads, "" = off
+    std::vector<std::string> model_files; // every file the loader opened for this model (main + shards given by path); empty = derive the numbered siblings next to the main file
     float       read_threshold = 0.3f;    // read a 1-ahead candidate when its probability is at least this
     bool        cpu_skip_zero  = false;   // the CPU expert matmul writes 0 for the zero slices instead of computing them
     int         cpu_x4         = 0;       // 4-row MXFP4 kernel (same bits): 0 off, 1 256-bit, 2 512-bit registers
@@ -154,6 +155,12 @@ struct llama_moe_stream_p1 {
     bool        cpu_mmid_merge = false;   // the tiled MUL_MAT_ID's groups of a thread as one window (ggml_cpu_set_mmid_merge)
     bool        guess_skip_full = false;  // no guess for a target layer that holds every expert in RAM (READY)
     bool        nonpool = false;              // --moe-stream-nonpool-measured 1
+    // the KV card cache (qwen4exp, its K / V on one GPU): the bytes of one 4-token block of every sparse-attention layer's K and V,
+    // the blocks of the context, and the card's room for them (free VRAM less the weights, the whole layers, the compute buffers'
+    // estimate a long prompt call borrows from the VRAM pool, the driver's and --moe-stream-vram-free, the cache's own parts); 0 = none
+    int64_t     kvc_block_bytes = 0;
+    uint32_t    kvc_n_blk       = 0;
+    int64_t     kvc_card_room   = 0;
     bool        guess_skip_full_gpu = false;  // the GPU's guess skips them too (the 'full' bytes copied to the GPU per call)
     int         cpu_fuse_small = 0;       // fewer small CPU steps, a mask (1 router chain, 2 guess chain, 64 same-input matmuls)
     int         cpu_fa         = 0;       // CPU flash attention with q8_0 KV: 1 = tiled prompts + the GQA decode split
@@ -257,6 +264,8 @@ struct llama_moe_stream_p1 {
     // --moe-stream-vram-copyback 1 - an expert leaving VRAM follow's set is copied back into its RAM pool
     // (an empty slot, or a keep value above the pool's lowest), and held experts' picks count in the keep value
     bool        vram_copyback        = false;
+    // --moe-stream-unified-tier: rank VRAM follow by the RAM pool's decayed keep value (single hotness hierarchy across tiers)
+    bool        unified_tier         = false;
     // --moe-stream-async-h2d 1 - CPU -> GPU split inputs in the GPU's pinned host buffer as async
     // H2D copies on the GPU's stream, no host wait (llama-context turns it on in the scheduler: one GPU, no pipeline parallelism)
     bool        async_h2d            = false;
@@ -367,6 +376,7 @@ struct llama_moe_stream_layer {
     // halved every MOE_STREAM_LFU_DECAY accesses (vllm-expert-cache does the same every 64 steps) and
     // slot_seg is 0 = probationary, 1 = protected (only slru uses it).
     std::vector<uint64_t> slot_freq;     // [n_slots]  decayed access count
+    std::vector<uint32_t> expert_uses;   // [n_expert] picks since the model was loaded, prompt and reply (llama_moe_stream_get_expert_uses)
     std::vector<uint8_t>  slot_seg;      // [n_slots]  0 = probation, 1 = protected (slru)
     uint64_t              freq_epoch   = 0;       // accesses since the last halving
     std::vector<int32_t>  expert_slot;    // [n_expert] pool slot, or -1 when not resident
@@ -1207,7 +1217,9 @@ struct llama_moe_stream {
     int32_t                    vf_busy = 0;           // jobs taken by the uploader and not finished (vf_mtx)
     ggml_backend_t             vf_be = nullptr;       // a second backend instance of the GPU: the uploader's own stream
     ggml_backend_buffer_t      vf_bounce_buf = nullptr;
-    uint8_t *                  vf_bounce = nullptr;   // one expert block, pinned (--moe-stream-vram-follow-pinned 1)
+    uint8_t *                  vf_bounce = nullptr;   // 2x expert block, pinned (--moe-stream-vram-follow-pinned 1) for double-buffered H2D upload
+    size_t                     vf_bounce_stride = 0;
+    ggml_backend_event_t       vf_up_ev[2] = {};
     static constexpr int       VAC_D2H_HALF = 8;      // double-buffered pipelined vacate D2H (8 experts/half = 16 total)
     ggml_backend_buffer_t      vac_d2h_buf = nullptr;
     uint8_t *                  vac_d2h_ptr = nullptr;
@@ -2003,6 +2015,7 @@ struct llama_moe_stream {
     int64_t     cap_margin_b = 0;                                  // the plan's margin under a process memory cap
     bool        cap_settled  = false;
     bool        cap_pinned   = false;                              // --moe-stream-slots N: the check gives nothing back
+    uint32_t    kvc_card_blocks = 0;   // the KV card cache: the blocks the card holds (the rest in RAM), decided with the pools; 0 = none
     uint32_t    cap_off      = 0;                                  // slots per layer cap_settle gave back
     bool        cap_settle_due() const;                            // llama_context: fixed pools under a process memory cap, not checked yet
     void        cap_settle();                                      // llama_context, before the start fill: the pools get what the cap really has left

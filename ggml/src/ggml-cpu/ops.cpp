@@ -7825,6 +7825,9 @@ static inline float ggml_conv_2d_dw_knl_f32(const char * data, int64_t i, ggml_t
     if (type == GGML_TYPE_F16) {
         return GGML_FP16_TO_FP32(((const ggml_fp16_t *)data)[i]);
     }
+    if (type == GGML_TYPE_BF16) {
+        return GGML_BF16_TO_FP32(((const ggml_bf16_t *)data)[i]);
+    }
     return ((const float *)data)[i];
 }
 
@@ -7976,7 +7979,7 @@ void ggml_compute_forward_conv_2d_dw(
     p.dilation_x = dst->op_params[4];
     p.dilation_y = dst->op_params[5];
 
-    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16);
+    GGML_ASSERT(kernel->type == GGML_TYPE_F32 || kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_BF16);
     GGML_ASSERT(kernel->ne[3] == p.channels);
     GGML_ASSERT(dst->ne[3] == p.batch);
 
@@ -13093,7 +13096,8 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(   q->type == GGML_TYPE_F32);
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
-    GGML_ASSERT(   m->type == GGML_TYPE_F16);
+    GGML_ASSERT(   m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
+    const bool m_range = m->type == GGML_TYPE_I32; // [start, count) per row instead of an f16 row
 
     GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
@@ -13138,9 +13142,15 @@ void ggml_compute_forward_lightning_indexer(
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            const char        *   m_row =                     (char *)   m->data + t*nbm1 + (s%nem3)*nbm3;
             float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const int32_t m0 = m_range ? ((const int32_t *) m_row)[0] : 0;
+            const int32_t m1 = m_range ? ((const int32_t *) m_row)[1] : 0;
             for (int ik = ir0; ik < ir1; ++ik) {
+                if (m_range && (uint32_t) (ik - m0) >= (uint32_t) m1) {
+                    dst_row[ik] = -INFINITY; // outside the row's range: not scored at all
+                    continue;
+                }
                 char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
                 if (k_to_float) {
                     k_to_float(k_row, k_row_f32, n_embd);
@@ -13157,7 +13167,7 @@ void ggml_compute_forward_lightning_indexer(
                     score += MAX(qk, 0.0f) * w_row[h];
                 }
                 // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                dst_row[ik] = m_range ? score : score + GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) m_row)[ik]);
             }
         }
     }

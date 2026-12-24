@@ -105,6 +105,10 @@ struct server_context {
     // not thread-safe, should only be used from the main thread
     llama_context * get_llama_context() const;
 
+    // the streaming engine's counters since the model was loaded, with the picks of each expert; null when it streams nothing
+    // or no model is loaded. Can be called from any thread
+    json moe_stream_figures();
+
     // get a new response reader, used by CLI application
     server_response_reader get_response_reader();
 

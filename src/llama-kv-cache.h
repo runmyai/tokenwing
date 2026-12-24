@@ -198,6 +198,10 @@ public:
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
     // get views of the current state of the cache
+    // the per-stream K / V tensors of model layer il (rows = cells unless v_trans); false when the cache has no such layer
+    bool get_layer_tensors(int32_t il, std::vector<ggml_tensor *> & k, std::vector<ggml_tensor *> & v) const;
+    bool get_v_trans() const { return v_trans; }
+
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 

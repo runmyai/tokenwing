@@ -102,8 +102,9 @@ std::string random_string();
 std::string gen_chatcmplid();
 std::string gen_tool_call_id();
 
-// get a random marker; note: each time the server restarts, the marker will be different
-const char * get_media_marker();
+// use_global = true: random marker shared by the whole process, it changes each time the server restarts
+// use_global = false: new random marker on each call, use it when user text must not be able to fake the marker
+std::string get_media_marker(bool use_global = true);
 
 //
 // model output modalities
@@ -226,6 +227,8 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 
@@ -247,6 +250,23 @@ public:
 
     size_t get_common_prefix(const server_tokens & b) const;
 
+    // From `from` on (where the token ids first differ): the furthest point up to which this list and `b` hold the same
+    // text, as {tokens of this list, tokens of b}. The same text can be cut into tokens differently - a model may write
+    // '"' + 'She' where tokenizing the text again gives '"She'. Ordinary tokens are compared by their text (`piece`),
+    // special tokens (`special`) and media only by id, so a special token never matches text that merely spells it. White space
+    // next to a special token does not count (chat templates trim it).
+    std::pair<size_t, size_t> get_common_text_prefix(const server_tokens & b, size_t from,
+            const std::function<std::string(llama_token)> & piece,
+            const std::function<bool(llama_token)> & special) const;
+
+    // The first `n` tokens of this list, then the tokens of `b` from `from` on (media included). Up to there both hold the same
+    // text and media (see get_common_text_prefix); the media are `b`'s, so a memory's placeholders never get into a request.
+    server_tokens spliced(size_t n, const server_tokens & b, size_t from) const;
+
+    // How many of the first tokens hold the text up to the end of the first `mark` in it (0 = no such text before the first
+    // media). When `mark` ends inside a token, the count stops before that token.
+    size_t size_up_to_text(const std::string & mark, const std::function<std::string(llama_token)> & piece) const;
+
     // split the tokens into message spans, skipping over media chunks
     common_chat_msg_spans find_message_spans(const common_chat_msg_delimiters & delims) const;
 
@@ -254,6 +274,22 @@ public:
     bool validate(const struct llama_context * ctx) const;
 
     server_tokens clone() const;
+};
+
+// How much of a request a memory or a saved state holds: {its tokens, the request's tokens} they share from the start. By token
+// id, and where the ids part by the text (server_tokens::get_common_text_prefix): a reply as the model wrote it and the same
+// text tokenized again can be cut differently, and one such place early in a long chat must not make all after it look new.
+struct server_tokens_match {
+    std::function<std::string(llama_token)> piece;     // empty = by token id only
+    std::function<bool(llama_token)>        special;
+
+    std::pair<size_t, size_t> operator()(const server_tokens & mem, const server_tokens & req) const {
+        const size_t n = mem.get_common_prefix(req);
+        if (!piece || n >= mem.size() || n >= req.size()) {
+            return { n, n };
+        }
+        return mem.get_common_text_prefix(req, n, piece, special);
+    }
 };
 
 
@@ -293,6 +329,18 @@ server_tokens process_mtmd_prompt(
                                         const mtmd_helper_init_opt & init_opt,
                                         bool is_placeholder = false,
                                         const std::vector<int32_t> & file_max_tokens = {});
+
+// same as process_mtmd_prompt(), but takes the prompt of the chat session
+// only the session's media marker is replaced by files, other markers are normal text
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder = false);
+
+// decode one media url (http/file/data-uri) into out_files; throws on failure
+void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path);
 
 /**
  * break the input "prompt" object into multiple prompt if needed, then tokenize them
@@ -355,7 +403,8 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    std::vector<int32_t> * out_file_max_tokens = nullptr);
+    std::vector<int32_t> * out_file_max_tokens = nullptr,
+    bool allow_media_marker_parts = false); // only for messages built by the server, never from the request
 
 // used by /embeddings endpoint, content has the same format as a chat message content array
 server_tokens tokenize_oai_content_array(

@@ -9,6 +9,7 @@
 
 #include "server-common.h"
 
+#include <algorithm>
 #include <random>
 #include <sstream>
 #include <fstream>
@@ -135,16 +136,19 @@ std::string gen_tool_call_id() {
     return random_string();
 }
 
-const char * get_media_marker() {
+std::string get_media_marker(bool use_global) {
+    if (!use_global) {
+        return std::string("<__media_") + random_string() + "__>";
+    }
     static const std::string marker = []() {
         // allow user to pin a reproducible marker via env var
         const char * env = getenv("LLAMA_MEDIA_MARKER");
         if (env && env[0] != '\0') {
             return std::string(env);
         }
-        return std::string("<__media_") + random_string() + "__>";
+        return get_media_marker(false);
     }();
-    return marker.c_str();
+    return marker;
 }
 
 //
@@ -823,6 +827,184 @@ bool server_tokens::validate(const struct llama_context * ctx) const {
     return n_media == map_idx_to_media.size();
 }
 
+std::pair<size_t, size_t> server_tokens::get_common_text_prefix(const server_tokens & b, size_t from,
+        const std::function<std::string(llama_token)> & piece,
+        const std::function<bool(llama_token)> & special) const {
+    size_t i = from;
+    size_t j = from;
+    size_t best_i = from;
+    size_t best_j = from;
+    std::string ta; // the text of this list since the last common point
+    std::string tb; // the text of b since the last common point
+    const auto is_text  = [&](llama_token t) { return t != LLAMA_TOKEN_NULL && !special(t); };
+    const auto is_space = [](const std::string & s) { return s.find_first_not_of(" \t\r\n") == std::string::npos; };
+    const auto ltrim    = [](std::string & s) { s.erase(0, std::min(s.size(), s.find_first_not_of(" \t\r\n"))); };
+    const auto rtrim    = [](std::string & s) { s.erase(s.find_last_not_of(" \t\r\n") + 1); };
+    // White space right after or right before a special token does not count: a chat template trims a reply and its thinking,
+    // which the memory holds as they were written (" Men" against "Men").
+    bool edge = false; // nothing but white space since a special token
+    {
+        size_t k = from;
+        while (k > 0 && is_text(tokens[k - 1]) && is_space(piece(tokens[k - 1]))) {
+            --k;
+        }
+        edge = k > 0 && tokens[k - 1] != LLAMA_TOKEN_NULL && special(tokens[k - 1]);
+    }
+    // One list has come to a special token (or this one to its end): true if only white space is left before the same one in
+    // the other. Both are then past it.
+    const auto step_special = [&]() {
+        for (; i < tokens.size() && is_text(tokens[i]) && is_space(piece(tokens[i])); ++i) {
+            ta += piece(tokens[i]);
+        }
+        const bool at_end = i >= tokens.size();
+        if (at_end && i == best_i) {
+            return false; // (the memory ends at a common point: what follows in the request is new)
+        }
+        for (; j < b.tokens.size() && is_text(b.tokens[j]) && is_space(piece(b.tokens[j])); ++j) {
+            tb += piece(b.tokens[j]);
+        }
+        rtrim(ta);
+        rtrim(tb);
+        if (ta != tb || j >= b.tokens.size() || is_text(b.tokens[j]) || b.tokens[j] == LLAMA_TOKEN_NULL) {
+            return false;
+        }
+        if (!at_end) {
+            if (tokens[i] != b.tokens[j]) {
+                return false;
+            }
+            ++i;
+            ++j;
+        }
+        best_i = i;
+        best_j = j;
+        ta.clear();
+        tb.clear();
+        edge = true;
+        return !at_end;
+    };
+    while (true) {
+        // at a common point the same token in both is the same text: stepped over without its text
+        if (ta.empty() && tb.empty() && i < tokens.size() && j < b.tokens.size() && tokens[i] == b.tokens[j] && is_text(tokens[i])) {
+            edge = edge && is_space(piece(tokens[i]));
+            best_i = ++i;
+            best_j = ++j;
+            continue;
+        }
+        if (ta.size() <= tb.size()) {
+            if (i >= tokens.size()) {
+                step_special();
+                break;
+            }
+            const llama_token t = tokens[i];
+            if (t == LLAMA_TOKEN_NULL && ta.empty() && tb.empty() && j < b.tokens.size() && b.tokens[j] == LLAMA_TOKEN_NULL) {
+                // the same media in both, at a common point, is stepped over
+                const auto & ca = find_chunk(i);
+                const auto & cb = b.find_chunk(j);
+                const size_t n = mtmd_input_chunk_get_n_tokens(ca.get());
+                if (std::string(mtmd_input_chunk_get_id(ca.get())) != mtmd_input_chunk_get_id(cb.get()) ||
+                        n != mtmd_input_chunk_get_n_tokens(cb.get())) {
+                    break;
+                }
+                i += n;
+                j += n;
+                best_i = i;
+                best_j = j;
+                continue;
+            }
+            if (!is_text(t)) {
+                // a special token matches only itself, at a common point
+                if (t == LLAMA_TOKEN_NULL || !step_special()) {
+                    break;
+                }
+                continue;
+            }
+            ta += piece(t);
+            ++i;
+        } else {
+            if (j >= b.tokens.size()) {
+                break;
+            }
+            const llama_token t = b.tokens[j];
+            if (!is_text(t)) {
+                // (this list's text is pending: only white space may be)
+                if (t == LLAMA_TOKEN_NULL || !step_special()) {
+                    break;
+                }
+                continue;
+            }
+            tb += piece(t);
+            ++j;
+        }
+        if (edge) {
+            ltrim(ta);
+            ltrim(tb);
+        }
+        const size_t n = std::min(ta.size(), tb.size());
+        if (ta.compare(0, n, tb, 0, n) != 0) {
+            break;
+        }
+        if (n > 0) {
+            edge = false;
+        }
+        if (ta.size() == tb.size() && !edge) {
+            best_i = i;
+            best_j = j;
+            ta.clear();
+            tb.clear();
+        }
+    }
+    return { best_i, best_j };
+}
+
+server_tokens server_tokens::spliced(size_t n, const server_tokens & b, size_t from) const {
+    server_tokens out = clone();
+    out.keep_first(n);
+    // the media of the first part are the same in both, in the same order: b's are taken, this list's may be placeholders
+    auto it = b.map_idx_to_media.begin();
+    for (auto & [idx, chunk] : out.map_idx_to_media) {
+        if (it == b.map_idx_to_media.end() || it->first >= from) {
+            break;
+        }
+        chunk.reset(mtmd_input_chunk_copy(it->second.get()));
+        ++it;
+    }
+    for (size_t k = from; k < b.tokens.size();) {
+        if (b.tokens[k] == LLAMA_TOKEN_NULL) {
+            const auto & chunk = b.find_chunk(k);
+            GGML_ASSERT(chunk);
+            out.push_back(chunk.get());
+            k += mtmd_input_chunk_get_n_tokens(chunk.get());
+        } else {
+            out.push_back(b.tokens[k]);
+            ++k;
+        }
+    }
+    return out;
+}
+
+size_t server_tokens::size_up_to_text(const std::string & mark, const std::function<std::string(llama_token)> & piece) const {
+    if (mark.empty()) {
+        return 0;
+    }
+    std::string text;
+    std::vector<size_t> ends;   // where each token's text ends
+    for (size_t i = 0; i < tokens.size() && tokens[i] != LLAMA_TOKEN_NULL; ++i) {
+        const size_t from = text.size() >= mark.size() ? text.size() - mark.size() + 1 : 0;
+        text += piece(tokens[i]);
+        ends.push_back(text.size());
+        const size_t at = text.find(mark, from);
+        if (at != std::string::npos) {
+            const size_t end = at + mark.size();
+            size_t n = ends.size();
+            while (n > 0 && ends[n - 1] > end) {
+                --n;
+            }
+            return n;
+        }
+    }
+    return 0;
+}
+
 server_tokens server_tokens::clone() const {
     server_tokens res;
     res.has_mtmd = has_mtmd;
@@ -962,16 +1144,14 @@ size_t validate_utf8(const std::string& text) {
     return len;
 }
 
-server_tokens process_mtmd_prompt(
+static void load_mtmd_bitmaps(
         mtmd_context * mctx,
-        const std::string & prompt,
         const std::vector<raw_buffer> & files,
         const mtmd_helper_init_opt & init_opt,
         bool is_placeholder,
+        mtmd::bitmaps & bitmaps,
+        std::vector<mtmd_helper::video_ptr> & videos,
         const std::vector<int32_t> & file_max_tokens) {
-    // these will be freed upon going out of scope
-    mtmd::bitmaps bitmaps;
-    std::vector<mtmd_helper::video_ptr> videos;
     for (size_t i = 0; i < files.size(); i++) {
         const auto & file = files[i];
         auto out = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), is_placeholder, init_opt);
@@ -991,6 +1171,81 @@ server_tokens process_mtmd_prompt(
             videos.emplace_back(out.video_ctx);
         }
     }
+}
+
+server_tokens process_mtmd_chat_prompt(
+        mtmd_context * mctx,
+        const common_chat_session & session,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder) {
+    const std::string text = session.prompt().str();
+    const std::string & marker = session.media_marker();
+
+    // the marker is new for each request, so user text cannot contain it
+    // search the full text: jinja ops like replace() or join() can drop COMMON_CHAT_MARK_MEDIA but keep the marker text
+    struct segment {
+        bool        is_media;
+        std::string text;
+    };
+    std::vector<segment> segs;
+    size_t start = 0;
+    if (!marker.empty()) {
+        size_t pos;
+        while ((pos = text.find(marker, start)) != std::string::npos) {
+            if (pos > start) {
+                segs.push_back({ false, text.substr(start, pos - start) });
+            }
+            segs.push_back({ true, "" });
+            start = pos + marker.size();
+        }
+    }
+    if (start < text.size()) {
+        segs.push_back({ false, text.substr(start) });
+    }
+
+    const size_t n_media = std::count_if(segs.begin(), segs.end(), [](const segment & s) { return s.is_media; });
+    if (n_media != files.size()) {
+        throw std::invalid_argument(string_format("number of media markers in the prompt (%zu) does not match number of media files (%zu)", n_media, files.size()));
+    }
+
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, {});
+
+    std::vector<mtmd_input_text> texts(segs.size());
+    std::vector<mtmd_input_part> parts(segs.size());
+    std::vector<const mtmd_input_part *> parts_ptr(segs.size());
+    size_t i_bm = 0;
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (segs[i].is_media) {
+            parts[i] = { nullptr, bitmaps.entries[i_bm++].ptr.get() };
+        } else {
+            texts[i] = { segs[i].text.data(), segs[i].text.size(), /* add_special */ true, /* parse_special */ true };
+            parts[i] = { &texts[i], nullptr };
+        }
+        parts_ptr[i] = &parts[i];
+    }
+
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    if (mtmd_tokenize_from_parts(mctx, chunks.ptr.get(), parts_ptr.data(), parts_ptr.size(), /* add_special */ true) != 0) {
+        throw std::runtime_error("Failed to tokenize prompt");
+    }
+    return server_tokens(chunks, true);
+}
+
+server_tokens process_mtmd_prompt(
+        mtmd_context * mctx,
+        const std::string & prompt,
+        const std::vector<raw_buffer> & files,
+        const mtmd_helper_init_opt & init_opt,
+        bool is_placeholder,
+        const std::vector<int32_t> & file_max_tokens) {
+    // these will be freed upon going out of scope
+    mtmd::bitmaps bitmaps;
+    std::vector<mtmd_helper::video_ptr> videos;
+    load_mtmd_bitmaps(mctx, files, init_opt, is_placeholder, bitmaps, videos, file_max_tokens);
     // process prompt
     std::vector<server_tokens> inputs;
     // multimodal
@@ -1121,7 +1376,7 @@ json oaicompat_completion_params_parse(const json & body) {
 // - file:// for local files (only allowed if media_path is set)
 // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
 // - raw base64 encoded data
-static void handle_media(
+void handle_media(
         std::vector<raw_buffer> & out_files,
         const std::string & url,
         const std::string & media_path) {
@@ -1226,10 +1481,16 @@ static void oaicompat_content_load_media(
         json & content,
         const server_chat_params & opt,
         std::vector<raw_buffer> & out_files,
+        const std::string & marker,
+        bool allow_media_marker_parts = false,
         std::vector<int32_t> * out_file_max_tokens = nullptr) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
-        if (type == "image_url") {
+        if (type == "media_marker" && allow_media_marker_parts) {
+            // the caller already put the file in out_files
+            p["text"] = marker;
+
+        } else if (type == "image_url") {
             if (!opt.allow_image) {
                 throw std::runtime_error("image input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
             }
@@ -1243,7 +1504,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("image_url");
 
         } else if (type == "input_audio") {
@@ -1261,7 +1522,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_audio");
 
         } else if (type == "input_video" || type == "video_url") {
@@ -1279,7 +1540,7 @@ static void oaicompat_content_load_media(
             }
 
             p["type"] = "media_marker";
-            p["text"] = get_media_marker();
+            p["text"] = marker;
             p.erase("input_video");
             p.erase("video_url");
 
@@ -1296,7 +1557,7 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
 
     std::vector<raw_buffer> files;
     std::vector<int32_t> file_max_tokens;
-    oaicompat_content_load_media(content, opt, files, &file_max_tokens);
+    oaicompat_content_load_media(content, opt, files, get_media_marker(), false, &file_max_tokens);
 
     std::string prompt;
     for (const auto & p : content) {
@@ -1316,14 +1577,15 @@ json oaicompat_chat_params_parse(
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    std::vector<int32_t> * out_file_max_tokens)
+    std::vector<int32_t> * out_file_max_tokens,
+    bool allow_media_marker_parts)
 {
     json llama_params;
 
     auto tools = json_value(body, "tools", json());
     auto has_tools = tools.is_array() && !tools.empty();
     auto stream = json_value(body, "stream", false);
-    auto tool_choice = json_value(body, "tool_choice", std::string("auto"));
+    auto tool_choice = json_value(body, "tool_choice", json("auto"));
 
     if (!opt.use_jinja) {
         if (has_tools) {
@@ -1376,6 +1638,8 @@ json oaicompat_chat_params_parse(
     if (!messages.is_array()) {
         throw std::invalid_argument("Expected 'messages' to be an array");
     }
+    // new marker for each request, so the user cannot type it in the message text
+    const std::string media_marker = get_media_marker(false);
     for (auto & msg : messages) {
         std::string role = json_value(msg, "role", std::string());
         if (role != "assistant" && !msg.contains("content")) {
@@ -1398,7 +1662,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, out_file_max_tokens);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, out_file_max_tokens);
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1406,7 +1670,7 @@ json oaicompat_chat_params_parse(
     common_chat_templates_inputs inputs;
     inputs.messages               = common_chat_msgs_parse_oaicompat(messages);
     inputs.tools                  = common_chat_tools_parse_oaicompat(tools);
-    inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice);
+    inputs.tool_choice            = common_chat_tool_choice_parse_oaicompat(tool_choice, inputs.tools);
     inputs.json_schema            = json_schema.is_null() ? "" : json_schema.dump();
     inputs.grammar                = grammar;
     inputs.use_jinja              = opt.use_jinja;
@@ -1460,23 +1724,64 @@ json oaicompat_chat_params_parse(
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
 
-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
-    if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
-        if (reasoning_effort == "none") {
+    // The effort the request asks for, top-level or in chat_template_kwargs (the top-level field wins, as
+    // before): "off" and "none" mean no thinking (enable_thinking=false); "none" is also passed to the
+    // template when it lists that level, and "off" reaches it under that same name. "minimal" is the
+    // lowest level a template may offer: pass it to templates that list it, otherwise map it to the lowest
+    // level they offer (a template that does not use the effort at all is left alone). Any other value
+    // passes through unchanged unless the template raises on it, which the probe recorded as rejected.
+    {
+        std::string reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+
+        if (reasoning_effort.empty() && inputs.chat_template_kwargs.count("reasoning_effort")) {
+            const auto kwarg = json::parse_no_throw(inputs.chat_template_kwargs.at("reasoning_effort"));
+            if (!kwarg.is_discarded() && kwarg.is_string()) {
+                reasoning_effort = kwarg.get<std::string>();
+            }
+        }
+
+        const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+        if (reasoning_effort == "off" || reasoning_effort == "none") {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            // Some templates use reasoning_effort = none and some throw an exception on it, so check
+            // the model's list of effort levels first
+            if (std::find(levels.begin(), levels.end(), std::string("none")) != levels.end()) {
+                inputs.chat_template_kwargs["reasoning_effort"] = json("none").dump();
+            } else {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
         } else if (!reasoning_effort.empty()) {
+            if (reasoning_effort == "minimal" && !levels.empty() &&
+                    std::find(levels.begin(), levels.end(), std::string("minimal")) == levels.end()) {
+                // the lowest level that still thinks ("none" can be listed first and would turn thinking off)
+                const auto lowest = std::find_if(levels.begin(), levels.end(), [](const std::string & l) { return l != "none"; });
+                if (lowest != levels.end()) {
+                    reasoning_effort = *lowest;
+                }
+            }
+            const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
+            if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
+                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+            }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
     }
 
     inputs.force_pure_content = opt.force_pure_content;
 
-    // Apply chat template to the list of messages
+    // Apply chat template to the list of messages. A template that rejects this request (an unknown
+    // reasoning_effort, a bad kwarg, ...) is a client error, not a server one: surface its message as
+    // std::invalid_argument, which the routes answer with HTTP 400.
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    session_params.media_marker = media_marker;
+    try {
+        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (const std::exception & e) {
+        throw std::invalid_argument(e.what());
+    }
 
     llama_params["prompt"] = out_session.prompt().str();
 

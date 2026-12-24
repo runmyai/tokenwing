@@ -986,7 +986,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             if (!has("--moe-stream-conv-silu"))    { params.moe_stream_conv_silu    = 1; }
             if (!has("--moe-stream-gpu-share-q8")) { params.moe_stream_gpu_share_q8 = 1; }
             if (!has("--moe-stream-gpu-skip-zero")){ params.moe_stream_gpu_skip_zero= 1; }
+#ifndef _WIN32
             if (!has("--moe-stream-async-h2d"))    { params.moe_stream_async_h2d    = 1; }
+#endif
             if (!has("--moe-stream-hc-share"))     { params.moe_stream_hc_share     = 1; }
             if (!has("--moe-stream-hc-silu"))      { params.moe_stream_hc_silu      = 1; }
             if (!has("--moe-stream-hc-q8"))        { params.moe_stream_hc_q8        = 1; }
@@ -1008,7 +1010,6 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             if (!has("--moe-stream-cpu-dispatch"))     { params.moe_stream_cpu_dispatch   = 1; }
             if (!has("--moe-stream-cpu-down-scale"))   { params.moe_stream_cpu_down_scale = 1; }
             if (!has("--moe-stream-cpu-topk"))         { params.moe_stream_cpu_topk       = 1; }
-            if (!has("--moe-stream-cpu-q8-tiled"))     { params.moe_stream_cpu_q8_tiled   = 1; }
             if (!has("--moe-stream-cpu-fa"))           { params.moe_stream_cpu_fa         = 1; }
             if (!has("--moe-stream-cpu-mmid-merge"))   { params.moe_stream_cpu_mmid_merge = 1; }
             if (!has("--moe-stream-cpu-iqk"))          { params.moe_stream_cpu_iqk        = 8; }
@@ -1050,6 +1051,15 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     params.moe_stream_vram_copyback = 1;
                 }
             }
+        }
+
+        // No context size given (no -c/--ctx-size, no LLAMA_ARG_CTX_SIZE): with streaming the context defaults to
+        // 65536 tokens instead of the model's trained length (n_ctx 0), which a model trained for e.g. a million
+        // tokens would size a KV cache no PC can hold. An explicit -c 0 keeps meaning the trained length, and
+        // --kv-unified-per-slot keeps its own auto-sizing in the server. Without --moe-stream nothing changes.
+        if (!has("-c") && params.n_ctx == 0 && params.kv_unified_per_slot == 0) {
+            params.n_ctx = 65536;
+            LOG_INF("no context size given: using 65536 tokens; -c 0 = the model's full length\n");
         }
 
         if (g_prefill) {
@@ -2122,7 +2132,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_examples({LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"-c", "--ctx-size"}, "N",
-        string_format("size of the prompt context (default: %d, 0 = loaded from model)", params.n_ctx),
+        string_format("size of the prompt context (default: %d, 0 = loaded from model; with --moe-stream and no -c given, 65536)", params.n_ctx),
         [](common_params & params, int value) {
             params.n_ctx = value;
             if (value == 0) {
@@ -2252,6 +2262,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.kv_unified = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_PERPLEXITY, LLAMA_EXAMPLE_BATCHED, LLAMA_EXAMPLE_BENCH, LLAMA_EXAMPLE_PARALLEL, LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
+        {"--kv-store-dir"}, "DIR",
+        "a directory for the sparse-attention KV store: a copy of those layers' finished KV blocks in RAM and in a file per "
+        "sequence (Qwen4-type models; the files are removed when the context ends; default: none)",
+        [](common_params & params, const std::string & value) {
+            params.kv_store_dir = value;
+        }
+    ).set_env("LLAMA_ARG_KV_STORE_DIR"));
+    add_opt(common_arg(
+        {"--kv-card-share"}, "N",
+        "with --kv-store-dir: the percent (10-100, in steps of 5) of the sparse-attention layers' KV cache kept on the GPU; the "
+        "rest stays on the drive and is read when a step picks it, the GPU memory it frees goes to the experts. Replies get "
+        "slower as the share falls (Qwen4-type models; default: 100 = all of it in memory)",
+        [](common_params & params, int value) {
+            if (value < 10 || value > 100) {
+                throw std::invalid_argument("--kv-card-share: a percent from 10 to 100");
+            }
+            params.kv_card_share = value;
+        }
+    ).set_env("LLAMA_ARG_KV_CARD_SHARE"));
     add_opt(common_arg(
         {"--cache-idle-slots"},
         {"--no-cache-idle-slots"},
@@ -3589,6 +3619,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_QUANT_PLUGIN"));
     add_opt(common_arg(
+        {"--ple", "--shard"}, "FNAME,...",
+        "extra GGUF shards for the model, comma separated; may be given more than once\n"
+        "paths may live anywhere, including on different drives; --ple is an alias for --shard",
+        [](common_params & params, const std::string & value) {
+            for (const auto & item : parse_csv_row(value)) {
+                params.model.shards.push_back(item);
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_COMMON}).set_env("LLAMA_ARG_SHARD"));
+    add_opt(common_arg(
         {"-mu", "--model-url"}, "MODEL_URL",
         "model download url (default: unused)",
         [](common_params & params, const std::string & value) {
@@ -4824,6 +4864,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_internal());
     add_opt(common_arg(
+        {"--moe-stream-unified-tier"}, "auto|0|1",
+        "with --moe-stream-vram-follow 1 and decay policy, rank VRAM-pool swaps by the RAM pool's continuous decayed "
+        "keep value instead of step-halved counts so RAM and VRAM share one hotness hierarchy (default: auto)",
+        [](common_params & params, const std::string & value) {
+            if (value == "auto" || value == "-1") {
+                params.moe_stream_unified_tier = -1;
+            } else if (value == "0") {
+                params.moe_stream_unified_tier = 0;
+            } else if (value == "1") {
+                params.moe_stream_unified_tier = 1;
+            } else {
+                LOG_WRN("--moe-stream-unified-tier must be auto, 0, or 1: '%s' ignored\n", value.c_str());
+            }
+        }
+    ).set_internal());
+    add_opt(common_arg(
         {"--moe-stream-async-h2d"}, "0|1",
         "with --moe-stream (no pipeline parallelism; one or more GPUs), a CPU split's output that lies in the GPU's pinned "
         "host buffer goes to the next GPU split as an async host -> device copy on that GPU's stream, without the host waiting for "
@@ -5144,8 +5200,8 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--moe-stream-cpu-q8-tiled"}, "N",
         "with --moe-stream: q8_0 weights (attention, shared experts, dense layers, output head) take the CPU's tiled matmul "
         "from N activation rows up (1 = from 12 rows, measured on one machine; 2 or more = from N rows, at least the tiled path's own 8) "
-        "- prompts - with Q8_K activations and a float scale per 32 values (rounding-level against the "
-        "Q8_0 path). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
+        "- prompts - with Q8_K activations (one scale per 256 values, so coarser than the Q8_0 path's per-32 scales; "
+        "may reduce quality - opt-in only, not in the fast-cpu group). One row (replies) keeps the default kernel. x86 with AVX2 or AVX-512 VNNI; q8_0 experts (MUL_MAT_ID) stay on "
         "their own path (default: 0 = off)",
         [](common_params & params, int value) {
             params.moe_stream_cpu_q8_tiled = std::max(value, 0);
@@ -5444,7 +5500,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 value = std::min(std::max(value, 0), 1);
                 LOG_WRN("--moe-stream-rs-inplace must be 0 or 1: %d -> %d\n", v0, value);
             }
-            params.moe_stream_rs_inplace = value;
+            params.moe_stream_rs_inplace = value == 1 ? 1 : -1;   // explicit 0 = off everywhere; unset (0) = on for qwen4exp
         }
     ).set_internal());
     add_opt(common_arg(
@@ -5725,6 +5781,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "llama-moe-trace: also dump the input vector of every router",
         [](common_params & params) {
             params.moe_trace_dump_router_input = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_MOE_TRACE}));
+    add_opt(common_arg(
+        {"--attn-picks"},
+        "llama-moe-trace: instead of the experts, record which pooled key blocks every sparse-attention layer picks for\n"
+        "every token (the indexer's top_k), to <prefix>.attn.bin + <prefix>.attn.json; only the last prompt token is an output",
+        [](common_params & params) {
+            params.moe_trace_attn_picks = true;
         }
     ).set_examples({LLAMA_EXAMPLE_MOE_TRACE}));
     add_opt(common_arg(
@@ -6181,12 +6245,40 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_METRICS"));
     add_opt(common_arg(
+        {"--exit-with-stdin"},
+        "end properly (saving what is being saved) when standard input is closed: for a program that starts the server with a "
+        "pipe as its input. Windows has no other way to ask a program without a window or console to end (default: off)",
+        [](common_params & params) {
+            params.exit_with_stdin = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--no-stats"},
-        "do not send the daily anonymous usage record (engine version, OS, CPU and GPU names, and whether the engine "
-        "was started directly or by an app; at most one a day). The environment variables TOKENWING_NO_STATS=1 and "
-        "DO_NOT_TRACK=1 turn it off too (default: sent)",
+        "do not share anonymous performance data, usage data and crash reports (what they are: runmyai.org/data). The "
+        "environment variables TOKENWING_NO_STATS=1 and DO_NOT_TRACK=1 turn them off too (default: shared)",
         [](common_params & params) {
             params.usage_stats = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-performance-data"},
+        "do not share anonymous speeds and what this PC is (default: shared)",
+        [](common_params & params) {
+            params.share_performance = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-usage-data"},
+        "do not share anonymously which model is loaded (default: shared)",
+        [](common_params & params) {
+            params.share_usage = false;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--no-crash-reports"},
+        "do not share anonymous reports of what broke (default: shared)",
+        [](common_params & params) {
+            params.share_crashes = false;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

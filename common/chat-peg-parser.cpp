@@ -131,6 +131,12 @@ static std::string normalize_quotes_to_json(const std::string & input) {
             continue;
         }
 
+        // Models can emit raw control characters inside string literals; escape them to keep the JSON valid.
+        if ((in_single_quoted || in_double_quoted) && static_cast<unsigned char>(c) < 0x20) {
+            result += escape_json_string_inner(std::string(1, c));
+            continue;
+        }
+
         // Handle quote characters
         if (c == '"') {
             if (in_single_quoted) {
@@ -348,7 +354,8 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 
     if (is_tool_id && current_tool) {
-        auto text = trim_trailing_space(node.text);
+        auto sanitized = node.sanitized_text();
+        auto text      = trim_trailing_space(sanitized);
         if (text.size() >= 2 && text.front() == '"' && text.back() == '"') {
             text = text.substr(1, text.size() - 2);
         }
@@ -401,7 +408,7 @@ void common_chat_peg_mapper::map(const common_peg_ast_node & node) {
     }
 
     if ((is_arg_value || is_arg_string_value) && current_tool) {
-        std::string value_content = std::string(node.text);
+        std::string value_content = node.sanitized_text();
 
         std::string value_to_add;
         if (value_content.empty() && is_arg_string_value) {
@@ -630,19 +637,16 @@ static std::pair<std::string, std::string> parse_key_spec(const std::string & ke
 
 // Mode 1: function_is_key — parse {"function_name": {...}}
 common_peg_parser common_chat_peg_builder::build_json_tools_function_is_key(
-    const ordered_json & tools,
-    const std::string &  args_key,
-    const std::string &  effective_args_key,
-    const std::string &  call_id_key,
-    const std::string &  gen_call_id_key) {
+    const ordered_json &            tools,
+    const common_chat_tool_choice & tool_choice,
+    const std::string &             args_key,
+    const std::string &             effective_args_key,
+    const std::string &             call_id_key,
+    const std::string &             gen_call_id_key) {
 
     auto tool_choices = choice();
 
-    for (size_t i = 0; i < tools.size(); i++) {
-        const auto & tool_def = tools[i];
-        if (!tool_def.contains("function")) {
-            continue;
-        }
+    common_chat_foreach_tool(tools, tool_choice, [&](size_t i, const ordered_json & tool_def) {
         const auto &   function = tool_def.at("function");
         std::string    name     = function.at("name");
         ordered_json   params   = common_chat_tool_parameters(function);
@@ -703,18 +707,19 @@ common_peg_parser common_chat_peg_builder::build_json_tools_function_is_key(
         );
 
         tool_choices |= rule("tool-" + std::to_string(i), tool_parser);
-    }
+    });
 
     return tool_choices;
 }
 
 // Mode 2: Nested keys (dot notation like "function.name")
 common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
-    const ordered_json & tools,
-    const std::string &  effective_name_key,
-    const std::string &  effective_args_key,
-    const std::string &  call_id_key,
-    const std::string &  gen_call_id_key) {
+    const ordered_json &            tools,
+    const common_chat_tool_choice & tool_choice,
+    const std::string &             effective_name_key,
+    const std::string &             effective_args_key,
+    const std::string &             call_id_key,
+    const std::string &             gen_call_id_key) {
 
     auto tool_choices = choice();
 
@@ -725,11 +730,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
     std::string nested_name_field = !name_spec.first.empty() ? name_spec.second  : effective_name_key;
     std::string nested_args_field = !args_spec.first.empty() ? args_spec.second  : effective_args_key;
 
-    for (size_t i = 0; i < tools.size(); i++) {
-        const auto & tool_def = tools[i];
-        if (!tool_def.contains("function")) {
-            continue;
-        }
+    common_chat_foreach_tool(tools, tool_choice, [&](size_t i, const ordered_json & tool_def) {
         const auto &   function = tool_def.at("function");
         std::string    name     = function.at("name");
         ordered_json   params   = common_chat_tool_parameters(function);
@@ -776,7 +777,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
         tool_parser_body = tool_parser_body + nested_field + space() + tool_close(literal("}"));
 
         tool_choices |= rule("tool-" + std::to_string(i), tool(tool_parser_body));
-    }
+    });
 
     return tool_choices;
 }
@@ -784,6 +785,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_nested_keys(
 // Mode 3: Flat keys with optional ID fields and parameter ordering
 common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
     const ordered_json &             tools,
+    const common_chat_tool_choice &  tool_choice,
     const std::string &              effective_name_key,
     const std::string &              effective_args_key,
     const std::string &              call_id_key,
@@ -795,11 +797,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
     auto name_key_parser = literal("\"" + effective_name_key + "\"");
     auto args_key_parser = literal("\"" + effective_args_key + "\"");
 
-    for (size_t i = 0; i < tools.size(); i++) {
-        const auto & tool_def = tools[i];
-        if (!tool_def.contains("function")) {
-            continue;
-        }
+    common_chat_foreach_tool(tools, tool_choice, [&](size_t i, const ordered_json & tool_def) {
         const auto &   function = tool_def.at("function");
         std::string    name     = function.at("name");
         ordered_json   params   = common_chat_tool_parameters(function);
@@ -868,7 +866,7 @@ common_peg_parser common_chat_peg_builder::build_json_tools_flat_keys(
         ordered_body = ordered_body + space() + tool_close(literal("}"));
 
         tool_choices |= rule("tool-" + std::to_string(i), tool(ordered_body));
-    }
+    });
 
     return tool_choices;
 }
@@ -922,7 +920,8 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
                                                        const std::string &              call_id_key,
                                                        const std::string &              gen_call_id_key,
                                                        const std::vector<std::string> & parameters_order,
-                                                       bool                             accept_openai_wrapper) {
+                                                       bool                             accept_openai_wrapper,
+                                                       const common_chat_tool_choice &  tool_choice) {
     if (!tools.is_array() || tools.empty()) {
         return eps();
     }
@@ -933,14 +932,14 @@ common_peg_parser common_chat_peg_builder::standard_json_tools(
     // Dispatch to the appropriate builder based on the JSON layout mode
     common_peg_parser tool_choices = eps();
     if (function_is_key) {
-        tool_choices = build_json_tools_function_is_key(tools, args_key, effective_args_key, call_id_key, gen_call_id_key);
+        tool_choices = build_json_tools_function_is_key(tools, tool_choice, args_key, effective_args_key, call_id_key, gen_call_id_key);
     } else {
         auto name_spec = parse_key_spec(effective_name_key);
         auto args_spec = parse_key_spec(effective_args_key);
         if (!name_spec.first.empty() || !args_spec.first.empty()) {
-            tool_choices = build_json_tools_nested_keys(tools, effective_name_key, effective_args_key, call_id_key, gen_call_id_key);
+            tool_choices = build_json_tools_nested_keys(tools, tool_choice, effective_name_key, effective_args_key, call_id_key, gen_call_id_key);
         } else {
-            tool_choices = build_json_tools_flat_keys(tools, effective_name_key, effective_args_key, call_id_key, gen_call_id_key, parameters_order, accept_openai_wrapper);
+            tool_choices = build_json_tools_flat_keys(tools, tool_choice, effective_name_key, effective_args_key, call_id_key, gen_call_id_key, parameters_order, accept_openai_wrapper);
         }
     }
 
@@ -978,7 +977,7 @@ static std::string gemma4_to_json(const common_peg_ast_arena & arena, common_peg
     }
 
     if (node.rule == "gemma4-string-content") {
-        return escape_json_string_inner(std::string(node.text));
+        return escape_json_string_inner(node.sanitized_text());
     }
 
     if (node.rule == "gemma4-string") {
@@ -1195,7 +1194,7 @@ static std::string minimax_m3_value_to_json(const common_peg_ast_arena & arena, 
     }
 
     if (node.tag == common_chat_peg_builder::TOOL_ARG_STRING_VALUE) {
-        return "\"" + escape_json_string_inner(std::string(node.text)) + (closed ? "\"" : "");
+        return "\"" + escape_json_string_inner(node.sanitized_text()) + (closed ? "\"" : "");
     }
 
     // Numbers and booleans are written verbatim by the template

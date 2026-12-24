@@ -272,6 +272,10 @@ def main() -> int:
             "-DLLAMA_BUILD_UI=ON",
             "-DLLAMA_USE_PREBUILT_UI=OFF",
         ]
+        # the release this is a build of (v0.4.0 -> 0.4.0), told with what the engine shares
+        version = os.environ.get("TOKENWING_VERSION", "").removeprefix("v")
+        if version:
+            cmake_args.append(f"-DTOKENWING_VERSION={version}")
         extra_env: dict[str, str] = {}
         rocm_dirs: list[Path] = []
         rocm_targets = os.environ.get("AMDGPU_TARGETS", ROCM_ARCH_DEFAULT)

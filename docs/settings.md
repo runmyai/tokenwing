@@ -304,6 +304,7 @@ Its test-only environment variables: `MOE_STREAM_TEST_DISCARD`, `MOE_STREAM_TEST
 
 | Flag | What it does |
 |---|---|
+| `--exit-with-stdin` | end properly (saving what is being saved) when standard input is closed: for a program that starts the server with a pipe as its input. Windows has no other way to ask a program without a window or console to end (default: off) |
 | `--no-stats` | do not share anonymous performance data, usage data and crash reports ([what they are](https://runmyai.org/data)). The environment variables `TOKENWING_NO_STATS=1` and `DO_NOT_TRACK=1` turn them off too (default: shared) |
 | `--no-performance-data` | do not share anonymous speeds and what this PC is (default: shared) |
 | `--no-usage-data` | do not share anonymously which model is loaded (default: shared) |

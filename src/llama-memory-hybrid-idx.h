@@ -343,6 +343,8 @@ private:
     size_t    kvc_li_of(const kvc_layer & x) const;
 public:
     bool kv_ssd() const override { return kvc_ssd; }
+    bool drive_full() const override { return no_drive_room; }
+    bool no_drive_room = false;   // the last batch was refused: its blocks have no room on the KV store's drive
     bool kv_ssd_drive(uint32_t n_new) const override {
         if (!kvc_ssd) {
             return false;

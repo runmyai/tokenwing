@@ -254,8 +254,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // (the KV on the SSD: a block that leaves the card is read from the drive again, so one that cannot be written may not be made)
-    if (kvc_ssd && kv_store && !kv_store->has_room(balloc.get_n_tokens())) {
-        LLAMA_LOG_ERROR("%s: the drive with the saved chats is full: no room for the KV of %u tokens more\n", __func__, balloc.get_n_tokens());
+    no_drive_room = kvc_ssd && kv_store && !kv_store->has_room(balloc.get_n_tokens());
+    if (no_drive_room) {
+        LLAMA_LOG_ERROR("%s: the drive with the saved chats is almost full: no room for the KV of %u tokens more\n", __func__, balloc.get_n_tokens());
         return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_COMPUTE);
     }
 

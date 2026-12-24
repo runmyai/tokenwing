@@ -866,7 +866,7 @@ bool llama_kv_store::has_room(uint32_t n_tokens) const {
     std::error_code ec;
     const auto sp = std::filesystem::space(p_.dir, ec);
     const uint64_t n_seg = n_tokens/(p_.seg_blocks*p_.kpool) + n_slots_ + 1;   // (the ones still in memory too)
-    return ec || sp.available >= n_seg*seg_bytes_;
+    return ec || sp.available >= n_seg*seg_bytes_ + 1000000000;   // (the last GB is left to the system and other programs)
 }
 
 bool llama_kv_store::write_segment(llama_seq_id seq, uint32_t iseg) {

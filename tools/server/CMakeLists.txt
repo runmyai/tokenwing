@@ -56,6 +56,12 @@ if (WIN32)
     target_link_libraries(${TARGET} PRIVATE advapi32)
 endif()
 
+# the release this is a build of, told with what the engine shares (empty: a development build)
+set(TOKENWING_VERSION "" CACHE STRING "TokenWing: version of the release, e.g. 0.4.0")
+if (TOKENWING_VERSION)
+    set_source_files_properties(server-usage-stats.cpp PROPERTIES COMPILE_DEFINITIONS "TOKENWING_VERSION=\"${TOKENWING_VERSION}\"")
+endif()
+
 add_dependencies(${TARGET} llama-ui-assets)
 
 if(LLAMA_TOOLS_INSTALL)

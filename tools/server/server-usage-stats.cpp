@@ -682,7 +682,11 @@ static std::shared_ptr<sharing_state> make_state(const common_params & params) {
     }
     std::error_code ec;
     fs::create_directories(st->dir, ec);
+#if defined(TOKENWING_VERSION)
+    st->version = TOKENWING_VERSION;   // a release build
+#else
     st->version = cut(llama_version(), 40);
+#endif
     st->place   = os_place();
     st->build   = "cpu";
     for (size_t i = 0; i < ggml_backend_reg_count(); i++) {

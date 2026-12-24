@@ -95,6 +95,7 @@ static __global__ void lightning_indexer_kernel_mma(
             }
         }
     } else {
+#ifdef FP16_AVAILABLE
         constexpr dequantize_V_t dequantize_k = get_dequantize_V<TYPE_K, half, 4>();
         for (int i = tid; i < N_K_VEC; i += THREADS_PER_BLOCK) {
             const int i_k_vec = i / (N_EMBD / 4);
@@ -107,6 +108,9 @@ static __global__ void lightning_indexer_kernel_mma(
                 *(int2 *) &k_shared[i_k_vec][i_embd4*4] = make_int2(0, 0);
             }
         }
+#else
+        NO_DEVICE_CODE; // cards without half floats have no tensor cores and use the other kernels
+#endif // FP16_AVAILABLE
     }
 
     constexpr int N_Q_CHUNK_VEC = HEAD_CHUNK * (N_EMBD / 4);

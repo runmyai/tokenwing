@@ -94,6 +94,7 @@ We're doing the generic work, stage 1, ourselves. You're welcome to help with st
 | [Architecture](docs/architecture.md) | How the code is put together. Also: [design decisions](docs/design-decisions.md), [testing](docs/testing.md) |
 | [FAQ](https://runmyai.org/faq) | Memory, SSDs, quality and other common questions |
 | [What's shared](https://runmyai.org/data) | What TokenWing sends, and how to turn it off |
+| [Terms of use](https://runmyai.org/terms) | What we do, what's up to you, and what we're not responsible for |
 | [Security](.github/SECURITY.md) | Report a security problem |
 
 ## Thanks

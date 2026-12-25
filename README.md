@@ -78,7 +78,7 @@ We want TokenWing to run powerful AI models on almost any consumer hardware, at 
 
 We want TokenWing to run powerful AI models on almost any consumer hardware, even when they're much bigger than its memory.
 
-Pick something from the [checklists](https://runmyai.org/roadmap#next) or build your own idea, and send a PR to [TokenWing](CONTRIBUTING.md#how-a-change-gets-in) or [Run My AI](https://github.com/runmyai/run-my-ai/blob/main/CONTRIBUTING.md#how-a-change-gets-in) on GitHub. The checklists show what we'd love to have next, and with your help, we'll get there sooner. If there's something you think Run My AI should have, you're welcome to build it. Good work that fits our direction gets accepted, and we continue building on it.
+Pick something from the [checklists](https://runmyai.org/roadmap#next) or build your own idea, and send a PR to [TokenWing](.github/CONTRIBUTING.md#how-a-change-gets-in) or [Run My AI](https://github.com/runmyai/run-my-ai/blob/main/CONTRIBUTING.md#how-a-change-gets-in) on GitHub. The checklists show what we'd love to have next, and with your help, we'll get there sooner. If there's something you think Run My AI should have, you're welcome to build it. Good work that fits our direction gets accepted, and we continue building on it.
 
 We're doing the generic work, stage 1, ourselves. You're welcome to help with stage 2, optimizations for a backend like CUDA, ROCm or Vulkan, and stage 3, optimizations for specific hardware, like one GPU generation.
 
@@ -94,7 +94,7 @@ We're doing the generic work, stage 1, ourselves. You're welcome to help with st
 | [Architecture](docs/architecture.md) | How the code is put together. Also: [design decisions](docs/design-decisions.md), [testing](docs/testing.md) |
 | [FAQ](https://runmyai.org/faq) | Memory, SSDs, quality and other common questions |
 | [What's shared](https://runmyai.org/data) | What TokenWing sends, and how to turn it off |
-| [Security](SECURITY.md) | Report a security problem |
+| [Security](.github/SECURITY.md) | Report a security problem |
 
 ## Thanks
 

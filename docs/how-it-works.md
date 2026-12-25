@@ -264,7 +264,7 @@ These projects do some things brilliantly, and we learned from them. Thanks to e
 | slotstream | The trained correction of the predictions |
 | [ProMoE](https://arxiv.org/abs/2410.22134), [FATE](https://arxiv.org/abs/2502.12224), [Pre-gated MoE](https://arxiv.org/abs/2308.12066) | Research on predicting a layer's experts before it runs |
 
-The full list is in the [credits](../CREDITS.md).
+The full list is in the [credits](CREDITS.md).
 
 ## Want to help build it?
 

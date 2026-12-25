@@ -18,13 +18,13 @@ If the model supports multimodal inputs (images or audio), you also need to conv
 To perform these tasks, you need to install the Python requirements:
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m pip install -r conversion/requirements.txt
 ```
 
 Or if you use `uv`:
 
 ```bash
-uv pip install -r requirements.txt --index-strategy unsafe-best-match
+uv pip install -r conversion/requirements.txt --index-strategy unsafe-best-match
 ```
 
 ## Prepare the input GGUF file
@@ -32,7 +32,7 @@ uv pip install -r requirements.txt --index-strategy unsafe-best-match
 To convert a model from a Hugging Face repo, you can use a command like the following:
 
 ```
-python convert_hf_to_gguf.py --outfile gemma-4-E2B-it-bf16.gguf --outtype bf16 --remote google/gemma-4-E2B-it
+python conversion/convert_hf_to_gguf.py --outfile gemma-4-E2B-it-bf16.gguf --outtype bf16 --remote google/gemma-4-E2B-it
 ```
 
 Notes:
@@ -75,7 +75,7 @@ Multimodal components are usually much smaller than the LLMs they come with. In 
 For these reasons, multimodal components are usually kept in a high-quality format such as bf16 or q8. The impact on speed and memory from using a smaller quant is negligible, but overall quality could be impacted.
 
 ```bash
-python convert_hf_to_gguf.py --mmproj --outfile mmproj-gemma-4-E2B-it-Q8_0.gguf --outtype q8_0 --remote google/gemma-4-E2B-it
+python conversion/convert_hf_to_gguf.py --mmproj --outfile mmproj-gemma-4-E2B-it-Q8_0.gguf --outtype q8_0 --remote google/gemma-4-E2B-it
 ```
 
 ## Run the quantized model

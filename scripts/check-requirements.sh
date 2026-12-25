@@ -74,7 +74,7 @@ cd "$(dirname "$this")/.." # PWD should stay in llama.cpp project directory
 
 shellcheck "$this"
 
-readonly reqs_dir=requirements
+readonly reqs_dir=conversion/requirements
 
 if [[ ${1+x} ]]; then
     tmp_dir=$(realpath -- "$1")
@@ -97,7 +97,7 @@ check_requirements() {
 }
 
 check_convert_script() {
-    local py=$1             # e.g. ./convert_hf_to_gguf.py
+    local py=$1             # e.g. ./conversion/convert_hf_to_gguf.py
     local pyname=${py##*/}  # e.g. convert_hf_to_gguf.py
     pyname=${pyname%.py}    # e.g. convert_hf_to_gguf
 
@@ -109,8 +109,8 @@ check_convert_script() {
     fi
 
     # Check that all sub-requirements are added to top-level requirements.txt
-    if ! grep -qF "$reqs" requirements.txt; then
-        fatal "$reqs needs to be added to requirements.txt"
+    if ! grep -qF "requirements/requirements-$pyname.txt" conversion/requirements.txt; then
+        fatal "$reqs needs to be added to conversion/requirements.txt"
     fi
 
     local venv="$workdir/$pyname-venv"
@@ -159,7 +159,7 @@ python3 -m venv "$all_venv"
 (
     # shellcheck source=/dev/null
     source "$all_venv/bin/activate"
-    check_requirements requirements.txt
+    check_requirements conversion/requirements.txt
 )
 
 if (( do_cleanup )); then
@@ -167,11 +167,11 @@ if (( do_cleanup )); then
 fi
 
 check_convert_script examples/convert_legacy_llama.py
-for py in convert_*.py; do
+for py in conversion/convert_*.py; do
     # skip convert_hf_to_gguf_update.py
     # TODO: the check is failing for some reason:
     #       https://github.com/ggml-org/llama.cpp/actions/runs/8875330981/job/24364557177?pr=6920
-    [[ $py == convert_hf_to_gguf_update.py ]] && continue
+    [[ $py == conversion/convert_hf_to_gguf_update.py ]] && continue
 
     check_convert_script "$py"
 done

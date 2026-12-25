@@ -9,10 +9,14 @@ import sys
 from enum import IntEnum
 from pathlib import Path
 
+if __name__ == "__main__":
+    # started as a script, Python looks for modules in this folder first: look in the repository's folder instead
+    sys.path[0] = str(Path(__file__).resolve().parent.parent)
+
 import numpy as np
 
 if 'NO_LOCAL_GGUF' not in os.environ:
-    sys.path.insert(1, str(Path(__file__).parent / 'gguf-py'))
+    sys.path.insert(1, str(Path(__file__).resolve().parent.parent / 'gguf-py'))
 import gguf
 
 logger = logging.getLogger("ggml-to-gguf")

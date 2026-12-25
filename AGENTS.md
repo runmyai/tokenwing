@@ -1,6 +1,6 @@
 # Notes for AI coding tools
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. The person sending the change is responsible for every line and must understand it.
+Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. The person sending the change is responsible for every line and must understand it.
 
 - Build: see [docs/building.md](docs/building.md). After a library change, rebuild all targets.
 - Test: `python3 tokenwing-tools/testing/check.py --model SMALL.gguf --build build`. See [docs/testing.md](docs/testing.md).

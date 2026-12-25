@@ -4,15 +4,15 @@
 
 ### SSD
 
-- **When it matters.** An expert that is in neither RAM nor VRAM when its layer needs it comes from the SSD. With enough free RAM every expert fits in the RAM cache, and the SSD is read only while the cache warms up. With less RAM the cache holds the experts the eviction rule values most, and the rest are read when needed or predicted.
+- **When it matters.** An expert that is in neither RAM nor VRAM when its layer needs it comes from the SSD. The cache is filled before the model counts as loaded, so with enough free RAM every expert fits and the SSD isn't needed for experts after that. With less RAM the cache holds the experts the eviction rule values most, and the rest are read when needed or predicted.
 - **Latency, not bandwidth.** TokenWing hides the latency of the reads. It does not raise memory bandwidth: the CPU and GPU still read every expert from RAM or VRAM. A read is hidden when it lands before its layer starts, so it depends on how long one read takes against one layer's compute. A slower drive or faster compute needs more lead, and `--moe-stream-lookahead` sets how many layers ahead TokenWing reads.
 - **Direct reads.** Every expert read skips the operating system's file cache and lands in its slot in the RAM expert cache, so the file cache never holds a second copy. Direct reads need 4 KiB-aligned offsets, lengths and buffers, so the model file is laid out with every expert on a 4 KiB boundary. If the file system refuses direct reads, TokenWing reads through the file cache and prints one line.
-- **Parallel reads.** `--moe-stream-io-threads` threads (default 8) read at once, so the drive's own queue stays full. Expert streaming only reads from the SSD; it never writes.
+- **Parallel reads.** `--moe-stream-io-threads` threads (default 8; the autotuner picks the number for your SSD) read at once, so the drive's own queue stays full. Expert streaming only reads from the SSD; it never writes. The KV cache of models with sparse attention can be kept on the SSD too (`--kv-store-dir`): its finished blocks are written once.
 - **One drive.** The model file is read from a single drive. There is no striping across drives.
 
 ### RAM
 
-- **The expert cache.** Each streamed layer has a pool of slots, one expert per slot. The slot count per layer is set at start-up from free RAM, minus a headroom for other programs (`--moe-stream-ram-free`), minus TokenWing's own non-expert memory. It stays under the process's memory limit. `--moe-stream-slots` sets it by hand.
+- **The expert cache.** Each streamed layer has a pool of slots, one expert per slot. The slot count per layer is set at start-up from free RAM, minus a headroom for other programs (`--moe-stream-ram-free`), minus TokenWing's own non-expert memory. It stays under the process's memory limit. With `--moe-stream-elastic 1` it then follows the memory other programs use. `--moe-stream-slots` sets it by hand.
 - **Eviction.** When a pool is full, the expert with the lowest use count leaves first. The count is halved every 64 tokens.
 - **CPU-only machines.** There RAM also holds the always-used weights (attention, shared experts, routers, embeddings, output head, dense layers), and the CPU computes every expert. On a GPU machine those weights are in VRAM.
 
@@ -21,7 +21,7 @@
 - **What runs there.** The always-used weights live in VRAM. The GPU that holds a layer runs its attention, router and top-k selection, and computes the guesses for the next two layers.
 - **Experts in VRAM.** Whole MoE layers (`--moe-stream-gpu-layers`; a negative value fits as many as the free VRAM takes), or a VRAM expert cache of the hottest experts of every streamed layer (`--moe-stream-vram-experts`, sized from free VRAM with `--moe-stream-vram-free`). VRAM follow (`--moe-stream-vram-follow`) swaps that set during decode.
 - **GPU and CPU in parallel.** VRAM experts are computed on the GPU while the CPU computes the RAM experts, and the two outputs are summed (`--moe-stream-vram-parallel`).
-- **Prompts.** Large waves of a long prompt run their expert matmuls on the GPU: the wave's experts are copied from RAM to VRAM over PCIe and computed there (`--moe-stream-gpu-waves`). VRAM lending for prompts (`--moe-stream-vram-lend-prompt`) lets a prompt borrow VRAM from the expert cache. It made long prompts slower on small GPUs, so it is a switch.
+- **Prompts.** Large waves of a long prompt run their expert matmuls on the GPU: the wave's experts are copied from RAM to VRAM over PCIe and computed there (`--moe-stream-gpu-waves`). VRAM lending (`--moe-stream-vram-lend-prompt`) lets a prompt borrow VRAM from the expert cache, which is refilled after the prompt.
 - **NVIDIA and AMD.** AMD GPUs build the same source as the CUDA backend, through HIP.
 
 ### CPU
@@ -32,13 +32,14 @@
 
 ## 2. Supported hardware
 
-- **Operating systems:** Windows and Linux. macOS on Apple Silicon comes after launch.
+- **Operating systems:** Windows and Linux. macOS on Apple Silicon is not supported yet. It is on the [roadmap](https://runmyai.org/roadmap#next).
 - **GPUs:** NVIDIA and AMD, one or several, or no GPU (CPU only).
-- **CPUs:** x86 and ARM (ARM builds are untested).
+- **CPUs:** x64 and ARM.
+- **SSD:** we suggest an NVMe SSD on PCIe 3.0 or above.
 
 ## 3. Speed-ups
 
-Most speed-ups are settings that are off by default; the autotuner chooses which to turn on for a machine and a model. A speed-up that cannot run on a machine switches itself off with one line, and the engine still runs.
+Most speed-ups are on with `--moe-stream model`, and the autotuner sets what depends on your machine. A speed-up that cannot run on a machine switches itself off with one line, and the engine still runs.
 
 | Speed-up | Runs on |
 |---|---|

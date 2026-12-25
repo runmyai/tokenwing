@@ -13,7 +13,7 @@ Code, ideas, models, hardware tests, docs: improve or add whatever you'd like. Y
 
 ## How a change gets in
 
-Bug fixes and small changes can go straight to a pull request. For a new feature or a big change, open a short issue first.
+Send a pull request, no issue needed. If you're working on something big, tell us on [Discord](https://runmyai.org/discord), so we're aware of it.
 
 - One topic per pull request.
 - New behaviour comes in as a setting, off by default.
@@ -40,4 +40,4 @@ A change that shouldn't alter the output must still write the same text with the
 
 Open an [issue](https://github.com/runmyai/tokenwing/issues/new/choose) and fill in the bug form. Not sure whether it's the app or the engine? Report it in [Run My AI](https://github.com/runmyai/run-my-ai/issues) and we'll move it.
 
-For a question or an idea, use [Discussions](https://github.com/runmyai/tokenwing/discussions) or [Discord](https://discord.gg/BfpvUFp58).
+For a question or an idea, use [Discussions](https://github.com/runmyai/tokenwing/discussions) or [Discord](https://runmyai.org/discord).

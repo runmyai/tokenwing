@@ -23,7 +23,7 @@
 <p align="center">
   <a href="https://github.com/runmyai/tokenwing/releases/latest"><img src="https://img.shields.io/github/v/release/runmyai/tokenwing?label=version" alt="Latest version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/runmyai/tokenwing" alt="MIT license"></a>
-  <a href="https://github.com/runmyai/tokenwing/stargazers"><img src="https://img.shields.io/github/stars/runmyai/tokenwing?style=flat" alt="Stars on GitHub"></a>
+  <a href="https://github.com/runmyai/tokenwing"><img src="https://img.shields.io/github/stars/runmyai/tokenwing?style=flat" alt="Stars on GitHub"></a>
   <a href="https://runmyai.org/discord"><img src="https://img.shields.io/badge/Discord-join-5865F2" alt="Join our Discord"></a>
 </p>
 

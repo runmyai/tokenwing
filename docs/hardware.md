@@ -8,7 +8,6 @@
 - **Latency, not bandwidth.** TokenWing hides the latency of the reads. It does not raise memory bandwidth: the CPU and GPU still read every expert from RAM or VRAM. A read is hidden when it lands before its layer starts, so it depends on how long one read takes against one layer's compute. A slower drive or faster compute needs more lead, and `--moe-stream-lookahead` sets how many layers ahead TokenWing reads.
 - **Direct reads.** Every expert read skips the operating system's file cache and lands in its slot in the RAM expert cache, so the file cache never holds a second copy. Direct reads need 4 KiB-aligned offsets, lengths and buffers, so the model file is laid out with every expert on a 4 KiB boundary. If the file system refuses direct reads, TokenWing reads through the file cache and prints one line.
 - **Parallel reads.** `--moe-stream-io-threads` threads (default 8; the autotuner picks the number for your SSD) read at once, so the drive's own queue stays full. Expert streaming only reads from the SSD; it never writes. The KV cache of models with sparse attention can be kept on the SSD too (`--kv-store-dir`): its finished blocks are written once.
-- **One drive.** The model file is read from a single drive. There is no striping across drives.
 
 ### RAM
 

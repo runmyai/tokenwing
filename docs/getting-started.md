@@ -174,7 +174,6 @@ prompt eval time = ... ms / N tokens (... ms per token, ... tokens per second)
 What to expect:
 
 - Reply speed falls as a chat fills a long context.
-- After a very long prompt (16k tokens and more), the first reply tokens are slower while the RAM cache moves from the prompt's experts to the reply's.
 - Speed depends on the machine: with more RAM, the RAM holds more experts.
 - `--moe-stream model` enables the fast defaults automatically; if speed is lower than expected, check `llama_moe_stream:` startup lines for VRAM/RAM fallbacks, and on a laptop ensure AC power and full GPU power limits.
 

@@ -1,120 +1,117 @@
 # Getting started
 
-This page takes you from nothing to a running server: build TokenWing, get a model, start `llama-server` with a clean command for your PC, and check that it works. The commands are for Linux.
+This page takes you from nothing to a running server: get TokenWing, get a model, run the autotuner, start `llama-server`, and check that it works. If you'd rather not use the command line, [Run My AI](https://runmyai.org/download) does all of this for you.
 
-Passing `--moe-stream model` now turns on all fast prefill, decode prediction, CPU, RAM cache, and VRAM cache speed-ups automatically and budgets VRAM whole layers for your GPUs and context size. Run `./build/bin/autotuner --file <MODEL.gguf>` if you want hardware-probed CPU thread counts, affinity masks, I/O queue depth, and multi-GPU device selection in JSON `"recommended_args"`.
+## 1. Get TokenWing
 
-## 1. Build
+Download the package for your PC from [Releases](https://github.com/runmyai/tokenwing/releases/latest) and unpack it. You get a folder `tokenwing` with `llama-server` and `autotuner` in it.
 
-You need CMake, a C++ compiler and Git, and for an NVIDIA card the CUDA Toolkit 13.x.
+| Your PC | Linux | Windows |
+|---|---|---|
+| NVIDIA card, RTX 20 or newer, driver 580 or newer | `linux-x64-cuda13` | `windows-x64-cuda13` |
+| Older NVIDIA card or driver | `linux-x64-cuda12` | `windows-x64-cuda12` |
+| AMD card | `linux-x64-rocm` | `windows-x64-hip` |
+| Another graphics card, or AMD without ROCm (not all speed-ups run there) | `linux-x64-vulkan` | `windows-x64-vulkan` |
+| No graphics card | `linux-x64-cpu` | `windows-x64-cpu` |
+| ARM | `linux-arm64-cpu`, or `linux-arm64-cuda13` with an NVIDIA card | `windows-arm64-cpu` |
 
-```bash
-git clone https://github.com/runmyai/tokenwing && cd tokenwing
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build -j
-```
+To build it yourself, see [Building](building.md). The programs are then in `build/bin/`.
 
-For a PC without an NVIDIA card leave out `-DGGML_CUDA=ON`. [Building](building.md) covers AMD and Windows, and the options that shorten the build, such as building for your GPU only. The programs are in `build/bin/`. If you downloaded a release zip instead, use the path of its `llama-server` where the commands below say `./build/bin/llama-server`.
-
-The commands assume a CUDA 13 build. If you build with CUDA 12, change `--moe-stream-async-h2d 1` to `--moe-stream-async-h2d 0` in them.
+Run the commands on this page from that folder. They are written for Linux. On Windows, use `llama-server.exe` and `autotuner.exe`, your own paths, and write each command on one line without the `\`.
 
 ## 2. Get a model
 
-TokenWing runs two models. Each is one GGUF file: the original model's quantization, laid out for TokenWing. Every tensor starts on a 4 KiB boundary, so the engine can read an expert from the SSD straight into memory, and the file ends with data the engine reads at start, such as which experts are used most in each layer. A plain GGUF of the same model from another source is refused with one line, so use these files.
-
-| Model | File | Size on disk | Download |
+| Model | Longest context | Size on disk | Load this file |
 |---|---|---|---|
-| [Flint 40B](https://huggingface.co/runmyai/Flint-40B-TokenWing) | `flint-UD-Q4_K_XL.tokenwing.gguf` | 25.1 GB | `runmyai/Flint-40B-TokenWing` |
-| [Ling 3.0 Flash](https://huggingface.co/runmyai/Ling-3.0-Flash-TokenWing) | `Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf` | 70.2 GB | `runmyai/Ling-3.0-Flash-TokenWing` |
+| [Qwen4 35B A3B](https://huggingface.co/runmyai/Qwen4-35B-A3B-TokenWing) | 1M | 37 GB | `Qwen4-35B-A3B-UD-Q4_K_XL.tokenwing-00001-of-00002.gguf` |
+| [Qwen 3.8 Flash Next](https://huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing) | 262k | 85 GB | `Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf` |
+| [Ling 3.0 Flash](https://huggingface.co/runmyai/Ling-3.0-Flash-TokenWing) | 262k | 70 GB | `Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf` |
+| [Flint 40B](https://huggingface.co/runmyai/Flint-40B-TokenWing) | 262k | 25 GB | `flint-UD-Q4_K_XL.tokenwing.gguf` |
+
+Download all files of a model into one folder:
 
 ```bash
-hf download runmyai/Flint-40B-TokenWing --local-dir $HOME/models/flint
-hf download runmyai/Ling-3.0-Flash-TokenWing --local-dir $HOME/models/ling
+hf download runmyai/Qwen4-35B-A3B-TokenWing --local-dir $HOME/models/qwen4
 ```
 
-Or download the file from the model's page into a folder of your choice and change the path in the command.
+Use these files, not a GGUF of the same model from another source: they are laid out so the engine can read an expert from the SSD straight into memory. With `--moe-stream model`, any other file is refused with one line.
 
-**Put the file on an internal NVMe SSD.** The engine reads experts from it while the model runs, so a slow disk, such as a USB disk, slows the load and every read of an expert that is not in RAM. The disk needs room for the file, 25.1 GB for Flint and 70.2 GB for Ling, and for the files the engine writes next to it, such as the usage table `<model>.gguf.usage.json`. The commands below expect the folders `$HOME/models/flint` and `$HOME/models/ling`.
+**Put the model on an internal NVMe SSD.** The engine reads experts from it while the model runs, so a slow disk, such as a USB disk, makes everything slower.
 
-## 3. Start the server
+## 3. Run the autotuner
 
-Before you start:
+```bash
+./autotuner --file $HOME/models/flint/flint-UD-Q4_K_XL.tokenwing.gguf
+```
 
-- **Close other big programs.** The engine fills the RAM that is free when it starts and keeps `--moe-stream-ram-free` of it free for everything else. Raise that value if your PC needs more.
-- **Set the memory limit.** The commands start the server with `systemd-run`, which gives it its own memory limit and no swap, so that only the server is stopped if something goes wrong. The engine reads the limit and sizes its RAM cache under it. This line sets it to your RAM minus 1 GiB:
+It measures your processor, graphics cards and SSD, and prints one line of JSON. The flags for your PC are in `"recommended_args"`: the number of threads, how many reads at once suit your SSD, and which graphics card does what. Close other big programs first, so they don't disturb the measurement. Run it again when your hardware changes.
 
-  ```bash
-  CAP=$(( $(awk '/MemTotal/{print $2}' /proc/meminfo) - 1048576 ))K
-  ```
+## 4. Start the server
 
-  On a PC with 32 GB of RAM that is about 30G.
-
-Run the command from the `tokenwing` folder. The server answers on `http://127.0.0.1:8080`: a chat page in the browser, and an OpenAI-compatible API. It listens on this PC only.
-
-Every command is for a context length of 65k (`-c 65536`). The unified whole-layer budget automatically sizes VRAM whole layers and the GPU expert cache from free VRAM for your chosen `-c`, GPU count, and card size (and falls back silently to CPU/RAM on CPU-only hosts).
-
-### An NVIDIA card (8 GB / 12 GB / 24 GB) or multiple GPUs
+Close other big programs first: the engine fills the RAM that is free when it starts. Add the autotuner's `recommended_args` to the end of the command (`--moe-stream model` is one of them, it's enough to have it once).
 
 Flint 40B:
 
 ```bash
-systemd-run --user --scope -q -p MemoryMax=$CAP -p MemorySwapMax=0 -- \
-  ./build/bin/llama-server -m $HOME/models/flint/flint-UD-Q4_K_XL.tokenwing.gguf \
-  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-ram-free 0.5GiB --backend-sampling
+./llama-server -m $HOME/models/flint/flint-UD-Q4_K_XL.tokenwing.gguf \
+  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-elastic 1
 ```
 
 Ling 3.0 Flash:
 
 ```bash
-systemd-run --user --scope -q -p MemoryMax=$CAP -p MemorySwapMax=0 -- \
-  ./build/bin/llama-server -m $HOME/models/ling/Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf \
-  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-ram-free 0.5GiB --backend-sampling
+./llama-server -m $HOME/models/ling/Ling-3.0-flash-MXFP4_MOE.tokenwing.gguf \
+  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-elastic 1
 ```
 
-With multiple GPUs, add `--moe-stream-vram-device CUDA0` (or the fastest device reported in `autotuner`'s `"recommended_vram_device"`) to pin the hot expert pool; remaining GPUs automatically pack whole layers into their free VRAM. On 16 GB RAM hosts (or 6 GB VRAM cards), raise `--moe-stream-ram-free` to `1GiB` if the OS needs more headroom.
-
-### CPU only (or Apple / integrated UMA)
-
-`CUDA_VISIBLE_DEVICES=` (or `--moe-stream-vram-cache 0`) disables the discrete VRAM pool while keeping full CPU, RAM cache, and fast-prefill paths active:
+Qwen4 35B A3B, with images:
 
 ```bash
-systemd-run --user --scope -q -p MemoryMax=$CAP -p MemorySwapMax=0 -- env CUDA_VISIBLE_DEVICES= \
-  ./build/bin/llama-server -m $HOME/models/flint/flint-UD-Q4_K_XL.tokenwing.gguf \
-  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-ram-free 0.5GiB
+M=$HOME/models/qwen4
+./llama-server -m $M/Qwen4-35B-A3B-UD-Q4_K_XL.tokenwing-00001-of-00002.gguf \
+  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-elastic 1 \
+  --moe-stream-vram-experts-file $M/Qwen4-35B-A3B-UD-Q4_K_XL.vram-experts.json \
+  --mmproj $M/Qwen4-35B-A3B-mmproj-BF16.gguf --mmproj-on-demand
 ```
 
-On large-memory integrated GPUs (`>= 24 GiB` shared memory, e.g., GB10 or Strix Halo), add `--moe-stream-uma 1`.
-
-### Hardware tuning with `autotuner`
-
-Measure physical P-cores, NUMA nodes, NVMe queue depth, and per-GPU bandwidth on your host:
+Qwen 3.8 Flash Next, with images:
 
 ```bash
-./build/bin/autotuner --file $HOME/models/flint/flint-UD-Q4_K_XL.tokenwing.gguf
+M=$HOME/models/qwen38
+./llama-server -m $M/Qwen3.8-Flash-Next-WV-v5-3.5bpw.tokenwing-00001-of-00002.gguf \
+  -c 65536 -ctk q8_0 -ctv q8_0 --moe-stream model --moe-stream-elastic 1 \
+  --moe-stream-correction $M/Qwen3.8-Flash-Next-WV-v5-3.5bpw.correction \
+  --moe-stream-vram-experts-file $M/Qwen3.8-Flash-Next-WV-v5-3.5bpw.vram-experts.json \
+  --mmproj $M/Qwen3.8-Flash-Next-mmproj-BF16.gguf --mmproj-on-demand
 ```
 
-Append the returned `"recommended_args"` array (or copy `-t`, `-tb`, `--cpu-mask`, `--moe-stream-io-threads`, and `--moe-stream-vram-device`) to your command.
+The server answers on `http://127.0.0.1:8080`: a chat page in the browser, and an OpenAI-compatible API. It listens on this PC only.
 
-### What the flags do
+### For your PC
 
-The full reference, including internal micro-flags hidden under `--help-internal`, is in [Settings](settings.md). In short:
-
-| Flag / Group | What it does |
+| Your PC | What to change |
 |---|---|
-| `--moe-stream model` | Enables Direct-I/O streaming, activates all 5 feature umbrella groups below (`auto`), sets server `-np 1` / `-cram 0`, and auto-budgets whole GPU layers + VRAM expert pool. |
-| `--moe-stream-fast-prefill` | Enables layer-major prompt waves, GPU wave-gather (`512` waves), prompt-split, copy-ahead, CUDA prefill fast kernels, and auto `-ub 2048` (`1024` at `-c >= 262144`). |
-| `--moe-stream-fast-decode` | Enables overlapped Direct-I/O + router plan lookahead, prediction correction (`model`), fused routing/norms, and GPU backend sampling (`-bs` on server). |
-| `--moe-stream-fast-cpu` | Enables fused SIMD CPU MoE matmuls (`iqk 8`, `x4`, `mmid-merge`, `cpu-topk`, `cpu-fa`, `small-ops`, `weighted-sum`) and the linear-attention state read and written in place (`cpu-state-inplace`). |
-| `--moe-stream-vram-cache` | Manages the VRAM hot-expert pool (`vram-free 200MiB`, `vram-follow`, `vram-copyback`, `vram-experts-file model`) and falls back silently on CPU-only runs. |
-| `--moe-stream-ram-cache` | Configures RAM decay eviction, prompt-end recency retention, and startup RAM warm-fill (`--moe-stream-idle-load 2`). |
-| `--moe-stream-ram-free SIZE` | Keeps `SIZE` of system RAM free outside the expert pools (use `0.5GiB` on dedicated servers or `1GiB`–`2GiB` on desktops). |
-| `--moe-stream-timing 1` | Prints per-stage SSD / CPU / GPU / hand-off timing breakdown in stats and logs. |
+| One graphics card | Nothing. The engine decides how much of the model the card holds |
+| Several graphics cards | Nothing. The autotuner names the card for the expert cache (`--moe-stream-vram-device`), the others hold whole layers |
+| No graphics card | Add `--device none`, and leave out `--moe-stream-vram-experts-file` |
+| Shared memory of 24 GB or more (like Strix Halo or DGX Spark) | Leave out `--moe-stream-elastic 1`. The autotuner adds `--moe-stream-uma 1` |
 
-### Other context lengths
+### Useful settings
 
-Change `-c` to `4096`, `8192`, `16384`, `32768`, `65536`, `131072`, or `262144`. No manual layer-list edits are needed: `--moe-stream model` automatically recomputes the whole-layer vs. VRAM-pool split for the active KV size and scales `-b 1024 -ub 1024` at `-c 262144`.
+| Flag | What it does |
+|---|---|
+| `-c N` | The context length, up to the model's longest. A longer context takes more memory |
+| `--moe-stream-elastic 1` | Elastic RAM consumption: gives RAM back when other programs need it, and takes it again when it's free |
+| `--moe-stream-ram-free SIZE` | How much RAM stays free for other programs, like `2GiB` |
+| `--moe-stream-vram-free SIZE` | How much graphics memory stays free, like `512MiB` |
+| `--kv-store-dir DIR --kv-card-share N` | Qwen4: keeps the KV cache in `DIR` on the SSD, and only `N` percent (10 to 100) of it on the graphics card. That makes very long contexts possible. Replies get slower as `N` falls |
+| `--cache-disk DIR` | Saves chats to `DIR`, so an old chat continues without the model reading all of it again |
+| `--api-key KEY` | Asks every app for this key |
+| `--moe-stream-timing 1` | Shows where each token's time goes: SSD, CPU, GPU and the hand-off between them |
 
-## 4. What you see while it loads
+Every flag is in [Settings](settings.md).
+
+## 5. What you see while it loads
 
 The server loads the weights that every token uses, then fills the RAM with experts, and only then does the model count as loaded (`--moe-stream-idle-load 2`). So the load takes longer than plain llama.cpp's, and the first request does not start cold. The progress lines are on the server's output:
 
@@ -130,7 +127,7 @@ A line comes at 0 %, at every 10 % and at 100 %. The `done` line says what was r
 
 The engine prints its plan at the start: the RAM slots per layer, and the VRAM it keeps. Every line that starts with `llama_moe_stream:` comes from the engine. When it has to use a slower path for lack of RAM or VRAM, it prints one line saying what it did.
 
-## 5. Check that it works
+## 6. Check that it works
 
 Send a request, or open `http://127.0.0.1:8080` in a browser:
 
@@ -172,28 +169,28 @@ prompt eval time = ... ms / N tokens (... ms per token, ... tokens per second)
 | `misses/decode token`, `MiB/decode token read` | The experts and bytes read from the SSD for each reply token. |
 | `stall` | The time the engine waited for the SSD, per reply token and per prompt token. The prediction's job is to keep it low. |
 
-`GET /moe-stream/stats` returns the same figures live, per layer too, and the final response of a request carries them in `timings.moe_stream`. With `--moe-stream-timing 1` they also say where each reply token's time went: waiting for the SSD, the CPU, the GPU, and the hand-off between them. It is off in the commands above.
+`GET /moe-stream/stats` returns the same figures live, per layer too, and the final response of a request carries them in `timings.moe_stream`. With `--moe-stream-timing 1` they also say where each reply token's time went: waiting for the SSD, the CPU, the GPU, and the hand-off between them. It is off by default.
 
 What to expect:
 
 - Reply speed falls as a chat fills a long context.
 - After a very long prompt (16k tokens and more), the first reply tokens are slower while the RAM cache moves from the prompt's experts to the reply's.
-- On a PC with an 8 GB NVIDIA card and 16 GiB of free RAM, the 8 GB commands gave Flint 45.8 tokens/s (plain llama.cpp: 25.5) and Ling 22.1 tokens/s (plain llama.cpp: 6.7), at 65k context. Speed depends on the machine: with more RAM, the RAM holds more experts.
+- Speed depends on the machine: with more RAM, the RAM holds more experts.
 - `--moe-stream model` enables the fast defaults automatically; if speed is lower than expected, check `llama_moe_stream:` startup lines for VRAM/RAM fallbacks, and on a laptop ensure AC power and full GPU power limits.
 
-## 6. When something fails
+## 7. When something fails
 
 Open an issue at [github.com/runmyai/tokenwing/issues](https://github.com/runmyai/tokenwing/issues) and send:
 
 - the server's whole output, from the start to the error,
 - the command you ran,
-- your GPU, your RAM and your SSD, and the output of `./build/bin/llama-server --version`.
+- your GPU, your RAM and your SSD, and the output of `./llama-server --version`.
 
 Before that, look at what the output says:
 
 - A line starting with `llama_moe_stream:` says what the engine chose or why it fell back to a slower path.
 - A model file that is refused with one line is not a TokenWing file. Use the file from the table in [Get a model](#2-get-a-model).
-- If the GPU runs out of memory at start, use a shorter context, or the values for your length in [Other context lengths](#other-context-lengths).
+- If the GPU runs out of memory at start, use a shorter context (`-c`), or keep more graphics memory free with `--moe-stream-vram-free`.
 - If the server stops with no error message, the system probably ran out of memory. Close other programs, or raise `--moe-stream-ram-free` so more RAM stays free, and start again.
 
 [Hardware](hardware.md) says what each part of your PC does for the speed, and [Inside TokenWing](how-it-works.md) covers the whole pipeline.

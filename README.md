@@ -2,148 +2,89 @@
   <img src="docs/images/tokenwing.png" alt="TokenWing" width="720">
 </p>
 
-<p align="center"><b>The model you want. On the machine you have. Fast, private, no limits.</b></p>
+<p align="center"><b>An inference engine that runs AI models larger than your memory.</b></p>
 
 <p align="center">
-  <a href="https://github.com/runmyai/tokenwing/releases">Download</a> ·
+  <a href="https://runmyai.org">Website</a> ·
+  <a href="https://runmyai.org/download#engine">Download</a> ·
   <a href="https://github.com/runmyai/tokenwing">⭐ Star us on GitHub</a> ·
   <a href="https://github.com/sponsors/HarinManiK">❤️ Sponsor</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/runmyai">GitHub</a> ·
-  <a href="https://discord.gg/BfpvUFp58">Discord</a> ·
+  <a href="https://runmyai.org/discord">Discord</a> ·
   <a href="https://www.youtube.com/@RunMyAI">YouTube</a> ·
   <a href="https://x.com/runmyai7">X</a> ·
   <a href="https://www.linkedin.com/company/run-my-ai">LinkedIn</a> ·
   <a href="https://huggingface.co/runmyai">Hugging Face</a>
 </p>
 
-<p align="center"><b>Download:</b> the build for your GPU from the <a href="https://github.com/runmyai/tokenwing/releases/latest">latest release</a>, or get <a href="https://runmyai.org/download.html">Run My AI</a>, which sets it up for you.</p>
+<p align="center">
+  <a href="https://github.com/runmyai/tokenwing/releases/latest"><img src="https://img.shields.io/github/v/release/runmyai/tokenwing?label=version" alt="Latest version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/runmyai/tokenwing" alt="MIT license"></a>
+  <a href="https://github.com/runmyai/tokenwing"><img src="https://img.shields.io/github/stars/runmyai/tokenwing?style=flat" alt="Stars on GitHub"></a>
+  <a href="https://runmyai.org/discord"><img src="https://img.shields.io/badge/Discord-join-5865F2" alt="Join our Discord"></a>
+</p>
 
-TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai). It streams the routed experts of MoE models from NVMe, so models far larger than your memory run at a usable speed. It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp).
+<p align="center"><b>Download:</b> the build for your GPU from the <a href="https://github.com/runmyai/tokenwing/releases/latest">latest release</a>, or get <a href="https://runmyai.org/download">Run My AI</a>, which sets it up for you.</p>
 
-## How it works
+TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai), built on [llama.cpp](https://github.com/ggml-org/llama.cpp). It works out which parts of a model come next and loads them from your SSD into memory ahead of time. So models far larger than your memory run at a usable speed. [How it works →](docs/how-it-works.md)
 
-You download a 50 GB game, yet while you play it uses maybe 8 GB of RAM and 4 GB of VRAM. The engine never holds the whole world in memory: it streams in what's about to appear and evicts what you've left behind.
+<p align="center"><img src="https://raw.githubusercontent.com/runmyai/run-my-ai/main/docs/images/demo-ling.gif" alt="Ling 3.0 Flash running on a laptop with TokenWing" width="960" height="600"></p>
 
-A Mixture-of-Experts model is built in a way that fits this: it's split into many small experts, and each token uses only a few of them, so most of the model sits unused at any moment. The difference is that a game knows what lies around the next corner, while a model decides which experts it needs at the last moment, right before it uses them. TokenWing works that out two layers early: it predicts the next layers' experts and reads them from the SSD into RAM and VRAM while the current layer computes, so the compute rarely waits on the disk.
+<p align="center"><b>Ling 3.0 Flash on a laptop</b><br>A 124B model in MXFP4, a 70 GB file, on a laptop with a 12 GB graphics card and 32 GB of RAM.<br>~50 tokens per second decode, ~1,000 tokens per second prefill.</p>
 
-Your memory's size stops being the limit, but not its speed: your CPU and GPU still read every expert they use from RAM or VRAM.
+## How to use it
 
-### This isn't magic
-
-With TokenWing you could technically run even a trillion-parameter model, if the math checks out with:
-
-- the active parameters per token;
-- how fast your SSD reads;
-- how much of the model your memory can already hold;
-- how many layers ahead the prefetcher looks, and how accurate it is.
-
-[Inside TokenWing](docs/how-it-works.md) covers the whole pipeline.
-
-## Models
-
-| Model | What it is | File |
-|---|---|---|
-| [Flint 40B](https://huggingface.co/runmyai/Flint-40B-TokenWing) | Coding model by Recursive. 40B total, about 2.5B active per token. | Q4_K_XL, about 25 GB |
-| [Ling 3.0 Flash](https://huggingface.co/runmyai/Ling-3.0-Flash-TokenWing) | 124B total, 5.1B active per token, 262k context, by Ant Group | MXFP4, about 70 GB |
-| [Qwen 3.8 Flash Next](https://huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing) | 180B total, 6B active per token. 262k context, by Alibaba | 3.5 bpw by Grawnch, about 84 GB with its n-gram table |
-
-## What you need
-
-| | |
-|---|---|
-| **SSD** | NVMe, PCIe 3.0 or above. |
-| **Memory** | 16 GB of RAM runs all three models, CPU only. More RAM and a GPU make them faster. |
-| **GPU** | NVIDIA or AMD, one or several, or CPU only. |
-| **System** | Windows or Linux. macOS on Apple Silicon is coming soon. |
-
-## Get started
-
-1. Download the zip for your machine from [Releases](https://github.com/runmyai/tokenwing/releases).
-2. Download a model from the list above.
-3. Run `autotuner --file <model>`. It prints one JSON line. Start `llama-server -m <model> -c 32768` followed by the flags in its `"recommended_args"`, then open http://localhost:8080 for the chat page, or use the API.
-
-`llama-server` serves an OpenAI-compatible API, so any tool that can use one works with it:
+1. **Download TokenWing** for your PC from [Releases](https://github.com/runmyai/tokenwing/releases/latest) and unpack it.
+2. **Download a model** from the list below, with all of its files, into one folder on your SSD.
+3. **Run the autotuner, then start the server.** The autotuner measures your PC and prints the flags for it, as `recommended_args`. Put them at the end of the second command:
 
 ```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"messages": [{"role": "user", "content": "Why is the sky blue?"}]}'
+./autotuner --file MODEL.gguf
+./llama-server -m MODEL.gguf -c 65536 --moe-stream model
 ```
 
-The full commands for each model are in [Getting started](docs/getting-started.md).
+Open http://localhost:8080 to chat, or use it with any app that works with an OpenAI-compatible API. The full commands for each model and PC are in [Getting started](docs/getting-started.md).
 
-## Features
+Don't want to use the command line? [Run My AI](https://runmyai.org/download) does all of this for you.
 
-| What you get | Flag |
-|---|---|
-| Experts streamed from the SSD into a RAM cache, the next layers' experts predicted and read ahead | `--moe-stream model` |
-| An autotuner that measures your PC and prints the flags for it | `autotuner --file MODEL` |
-| Elastic RAM: uses free RAM for the expert cache and gives it back when other programs need it | `--moe-stream-elastic 1` |
-| The hottest experts kept in VRAM, the set following what the text uses | `--moe-stream-vram-free`, `--moe-stream-vram-follow` |
-| Whole MoE layers kept on the GPU | `--moe-stream-gpu-layers` |
-| Long prompts run layer by layer, so each expert is read about once per prompt | on with `--moe-stream model` |
-| Several GPUs in one PC | `--moe-stream-vram-device`, `--moe-stream-gpu-layers-device` |
-| Chat states saved on disk, so an old chat continues without re-reading its prompt | `--cache-disk` |
-| An OpenAI-compatible server with a built-in web chat page | `llama-server` |
+## Supported models
 
-Every size is computed at startup from what the machine has free. For lack of RAM or VRAM, TokenWing falls back to a slower path and prints one line saying what it did. It stops hard only for wrong data, such as a model file that fails its checksums.
+| Model | By | Size | Context | Input | File |
+|---|---|---|---|---|---|
+| [Qwen4 35B A3B](https://huggingface.co/runmyai/Qwen4-35B-A3B-TokenWing) | Alibaba | 35B total, 3B active | 1M | Text and images | UD-Q4_K_XL by Unsloth, about 37 GB with its n-gram table |
+| [Qwen 3.8 Flash Next](https://huggingface.co/runmyai/Qwen3.8-Flash-Next-TokenWing) | Alibaba | 180B total, 6B active | 262k | Text and images | 3.5 bpw by Grawnch, about 84 GB with its n-gram table |
+| [Ling 3.0 Flash](https://huggingface.co/runmyai/Ling-3.0-Flash-TokenWing) | Ant Group | 124B total, 5.1B active | 262k | Text | MXFP4, about 70 GB |
+| [Flint 40B](https://huggingface.co/runmyai/Flint-40B-TokenWing) | Recursive | 40B total, about 2.5B active | 262k | Text | UD-Q4_K_XL by Unsloth, about 25 GB |
 
-The full list, with what each flag measured, is in [Settings](docs/settings.md).
+## Where we're going
 
-## Roadmap
-
-- **More hardware.** NVIDIA Blackwell, Ada, Ampere, Turing and Pascal; AMD and Intel GPUs; CUDA, ROCm, HIP and Vulkan; and more multi-GPU setups.
-- **Speculative decoding.** The model drafts a few tokens ahead and checks them in one step, so replies come faster.
-- **Fewer wasted SSD reads.** Fewer wrong guesses among the experts that are still on the SSD, without losing the right ones. With, say, 200 of a layer's 512 experts in memory, a wrong guess for an expert already in memory costs nothing; one that has to be read from the SSD does.
-- **macOS on Apple Silicon.**
-- **Image and video input**, starting with Qwen 3.8 Flash Next.
-- **More models.** Next: Inkling 2 Mini.
-- **Several SSDs at once**, reading a model from two or more drives for more speed.
-
-## FAQ
-
-**Does it change the model's answers or skip experts?**<br>
-No. Every expert the model picks is computed, with its full weights in the file's own quantization: no expert skipping, no top-k cut. Computers round numbers slightly differently depending on the order they add them in, so no two engines give bit-identical results. Even llama.cpp gives slightly different results from itself when you only change its batch size. We measured ours against llama.cpp: the difference is no bigger than that.
-
-**What SSD do I need?**<br>
-We suggest an NVMe SSD on PCIe 3.0 or above.
-
-**Will it wear out my SSD?**<br>
-No. SSDs wear when they're written, not when they're read. That's why every SSD's endurance rating counts terabytes written (TBW) and nothing else. Running a model only reads.
-
-**Can I use it with Hermes Agent, Pi or my own tools?**<br>
-Yes. `llama-server` serves an OpenAI-compatible API. Hermes Agent, Pi, or any tool that can use an OpenAI-compatible endpoint can use the models it runs.
-
-**Can I add my own model?**<br>
-Yes, with an experts file and code for its architecture. See [Adding a model](docs/adding-a-model.md).
-
-**Does it send anything?**<br>
-`llama-server` shares anonymous performance data, usage data and crash reports, so we can make it faster and fix problems. We don't see your chats or what you use your AI for. It says so at its first start, before anything is sent. `--no-stats` turns it off, `--no-performance-data`, `--no-usage-data` and `--no-crash-reports` turn off one of them. Once a day it also counts that it was used, without any ID. Started by the Run My AI app it sends nothing itself. `DO_NOT_TRACK=1` turns everything off. What is shared, field by field: [runmyai.org/data](https://runmyai.org/data). See [Settings](docs/settings.md#usage-statistics).
-
-## Build it yourself
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build -j
-```
-
-That is the NVIDIA build. [Building](docs/building.md) covers the others.
-
-## Docs
-
-[Getting started](docs/getting-started.md) · [How it works](docs/how-it-works.md) · [Architecture](docs/architecture.md) · [Design decisions](docs/design-decisions.md) · [Settings](docs/settings.md) · [Hardware](docs/hardware.md) · [Building](docs/building.md) · [Testing](docs/testing.md) · [Adding a model](docs/adding-a-model.md) · [Credits](CREDITS.md)
+We want TokenWing to run powerful AI models on almost any consumer hardware, at usable to high speeds. It's already really good at streaming a model from the SSD. But when the experts are in VRAM and RAM, it isn't as good as we want it to be yet, so that's what we're working on first, with a big overhaul of the engine. [See the plan →](https://runmyai.org/roadmap#next)
 
 ## Contributing
 
-Bug fixes and small changes can go straight to a pull request. For a new feature or a big change, open a short issue first. See [Contributing](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and [Security](SECURITY.md).
+Pick something from the [checklist](https://runmyai.org/roadmap#next) or build your own idea, and send a PR. Good work that fits our direction gets accepted, and we continue building on it. [How to contribute →](CONTRIBUTING.md)
+
+## Learn more
+
+| | |
+|---|---|
+| [How it works](docs/how-it-works.md) | Why we built it, the whole pipeline, and what isn't solved yet |
+| [Getting started](docs/getting-started.md) | The commands for each model and PC, and the autotuner |
+| [Settings](docs/settings.md) | Every feature and its flag |
+| [Hardware](docs/hardware.md) | Graphics cards, processors and systems |
+| [Building](docs/building.md) | Build it yourself |
+| [Architecture](docs/architecture.md) | How the code is put together. Also: [design decisions](docs/design-decisions.md), [adding a model](docs/adding-a-model.md), [testing](docs/testing.md) |
+| [FAQ](https://runmyai.org/faq) | Memory, SSDs, quality and other common questions |
+| [What's shared](https://runmyai.org/data) | What TokenWing sends, and how to turn it off |
+| [Security](SECURITY.md) | Report a security problem |
 
 ## Thanks
 
-Thanks to [llama.cpp](https://github.com/ggml-org/llama.cpp), [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), [ktransformers](https://github.com/kvcache-ai/ktransformers) and the other projects and papers TokenWing builds on. The full list is in [CREDITS.md](CREDITS.md).
+To [llama.cpp](https://github.com/ggml-org/llama.cpp), [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) and all the [projects that inspired us](docs/how-it-works.md#thanks-to-these-projects).
 
 ## License
 
-[MIT](LICENSE). The TokenWing and Run My AI names and logos are not part of the licence, so a fork needs its own name.
+[MIT](LICENSE). The TokenWing and Run My AI names and logos are not included, so a fork needs its own name.

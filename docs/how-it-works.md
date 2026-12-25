@@ -10,7 +10,7 @@ Local AI has no usage limits, it's completely free and fully private, and it wor
 
 ## Think of how a video game runs
 
-You download a 50 GB game, yet while you play it consumes maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. That works because the engine never holds the whole world in memory: it streams in what’s about to appear just before you reach it, and evicts what you’ve left behind. Games are predictable: the engine knows what’s around the next corner just before you get there.
+You download a 50 GB game, yet while you play it consumes maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. That works because the engine never holds the whole world in memory: it streams in what’s about to appear just before you reach it, and evicts what you’ve left behind. This works because games are predictable: the engine knows what’s around the next corner just before you get there.
 
 A Mixture-of-Experts model is built in a way that fits this perfectly. Inside, it’s split into many small experts, and each token needs only a few of them, so most of the model sits unused at any moment. That’s exactly the situation game engines handle so well. So why can’t an AI model stream itself from the disk, the way a game streams its world?
 
@@ -238,20 +238,13 @@ Everything above works the same on any hardware; how fast it runs comes down to 
 | SSD | WD SN5000S NVMe, PCIe 4.0 |
 | System | Fedora Linux |
 
-## 16. Known limits
-
-### What isn't solved yet
-
-- After a very long prompt (16k tokens and more), the first reply tokens are slower while the RAM cache moves from the prompt's experts to the reply's.
-- One SSD at a time: the model file is read from a single drive, with no striping across drives.
-
-## 17. Settings
+## 16. Settings
 
 ### Every part is a flag
 
 Each mechanism on this page is a `--moe-stream-*` flag. With `--moe-stream model`, they're on by default, in five groups: `fast-prefill`, `fast-decode`, `fast-cpu`, `vram-cache` and `ram-cache`. The autotuner sets what depends on your machine. Without `--moe-stream`, TokenWing behaves like llama.cpp. The full flag reference is in [Settings](settings.md).
 
-## 18. Credits
+## 17. Credits
 
 ### Thanks to these projects
 
@@ -271,7 +264,7 @@ These projects do some things brilliantly, and we learned from them. Thanks to e
 | slotstream | The trained correction of the predictions |
 | [ProMoE](https://arxiv.org/abs/2410.22134), [FATE](https://arxiv.org/abs/2502.12224), [Pre-gated MoE](https://arxiv.org/abs/2308.12066) | Research on predicting a layer's experts before it runs |
 
-The full list is in the [credits](../CREDITS.md).
+The full list is in the [credits](CREDITS.md).
 
 ## Want to help build it?
 

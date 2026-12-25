@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# usage: ./build-xcframework.sh [BUILD ...] (default: all builds)
+# usage, from the repository's folder: ./scripts/apple/build-xcframework.sh [BUILD ...] (default: all builds)
 # builds: ios-sim ios-device macos visionos visionos-sim tvos-sim tvos-device
 #
 # Options

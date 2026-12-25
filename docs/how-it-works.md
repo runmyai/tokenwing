@@ -10,7 +10,7 @@ Local AI has no usage limits, it's completely free and fully private, and it wor
 
 ## Think of how a video game runs
 
-You download a 50 GB game, yet while you play it consumes maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. That works because the engine never holds the whole world in memory: it streams in what’s about to appear just before you reach it, and evicts what you’ve left behind. That works because a game is surely predictable: the engine always knows what lies around the next corner.
+You download a 50 GB game, yet while you play it consumes maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. That works because the engine never holds the whole world in memory: it streams in what’s about to appear just before you reach it, and evicts what you’ve left behind. Games are predictable: the engine knows what’s around the next corner just before you get there.
 
 A Mixture-of-Experts model is built in a way that fits this perfectly. Inside, it’s split into many small experts, and each token needs only a few of them, so most of the model sits unused at any moment. That’s exactly the situation game engines handle so well. So why can’t an AI model stream itself from the disk, the way a game streams its world?
 

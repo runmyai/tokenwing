@@ -29,11 +29,19 @@
 
 <p align="center"><b>Download:</b> the build for your GPU from the <a href="https://github.com/runmyai/tokenwing/releases/latest">latest release</a>, or get <a href="https://runmyai.org/download">Run My AI</a>, which sets it up for you.</p>
 
-TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai), built on [llama.cpp](https://github.com/ggml-org/llama.cpp). It works out which parts of a model come next and loads them from your SSD into memory ahead of time. So models far larger than your memory run at a usable speed. [How it works →](docs/how-it-works.md)
+TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai), built on [llama.cpp](https://github.com/ggml-org/llama.cpp). It works out which parts of a model come next and loads them from your SSD into memory ahead of time. So models far larger than your memory run at a usable speed.
 
 <p align="center"><img src="https://raw.githubusercontent.com/runmyai/run-my-ai/main/docs/images/demo-ling.gif" alt="Ling 3.0 Flash running on a laptop with TokenWing" width="960" height="600"></p>
 
 <p align="center"><b>Ling 3.0 Flash on a laptop</b><br>A 124B model in MXFP4, a 70 GB file, on a laptop with a 12 GB graphics card and 32 GB of RAM.<br>~50 tokens per second decode, ~1,000 tokens per second prefill.</p>
+
+## How it works
+
+You download a 50 GB game, yet while you play it uses maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. The engine never holds the whole world in memory: it streams in what's about to appear and evicts what you've left behind. Games are predictable: the engine knows what's around the next corner just before you get there.
+
+A Mixture-of-Experts model is built in a way that fits this: it's split into many small experts, and each token uses only a few of them, so most of the model sits unused at any moment. The difference is that a model isn't predictable. It decides which experts it needs at the last moment, right before it uses them. TokenWing works that out two layers early, and reads them from the SSD into memory while the current layer computes.
+
+[See the whole pipeline →](docs/how-it-works.md)
 
 ## How to use it
 

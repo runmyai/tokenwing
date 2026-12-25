@@ -2,11 +2,10 @@
   <img src="docs/images/tokenwing.png" alt="TokenWing" width="720">
 </p>
 
-<p align="center"><b>An inference engine that runs AI models larger than your memory.</b></p>
+<p align="center"><b>The model you want. On the machine you have. Fast, private, no limits.</b></p>
 
 <p align="center">
-  <a href="https://runmyai.org">Website</a> ·
-  <a href="https://runmyai.org/download#engine">Download</a> ·
+  <a href="https://github.com/runmyai/tokenwing/releases">Download</a> ·
   <a href="https://github.com/runmyai/tokenwing">⭐ Star us on GitHub</a> ·
   <a href="https://github.com/sponsors/HarinManiK">❤️ Sponsor</a>
 </p>
@@ -20,28 +19,32 @@
   <a href="https://huggingface.co/runmyai">Hugging Face</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/runmyai/tokenwing/releases/latest"><img src="https://img.shields.io/github/v/release/runmyai/tokenwing?label=version" alt="Latest version"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/runmyai/tokenwing" alt="MIT license"></a>
-  <a href="https://github.com/runmyai/tokenwing"><img src="https://img.shields.io/github/stars/runmyai/tokenwing?style=flat" alt="Stars on GitHub"></a>
-  <a href="https://runmyai.org/discord"><img src="https://img.shields.io/badge/Discord-join-5865F2" alt="Join our Discord"></a>
-</p>
+<p align="center"><b>Download:</b> the build for your GPU from the <a href="https://github.com/runmyai/tokenwing/releases/latest">latest release</a>, or get <a href="https://runmyai.org/download.html">Run My AI</a>, which sets it up for you.</p>
 
-<p align="center"><b>Download:</b> the build for your GPU from the <a href="https://github.com/runmyai/tokenwing/releases/latest">latest release</a>, or get <a href="https://runmyai.org/download">Run My AI</a>, which sets it up for you.</p>
-
-TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai), built on [llama.cpp](https://github.com/ggml-org/llama.cpp). It works out which parts of a model come next and loads them from your SSD into memory ahead of time. So models far larger than your memory run at a usable speed.
-
-<p align="center"><img src="https://raw.githubusercontent.com/runmyai/run-my-ai/main/docs/images/demo-ling.gif" alt="Ling 3.0 Flash running on a laptop with TokenWing" width="960" height="600"></p>
-
-<p align="center"><b>Ling 3.0 Flash on a laptop</b><br>A 124B model in MXFP4, a 70 GB file, on a laptop with a 12 GB graphics card and 32 GB of RAM.<br>~50 tokens per second decode, ~1,000 tokens per second prefill.</p>
+TokenWing is the engine inside [Run My AI](https://github.com/runmyai/run-my-ai). It streams the routed experts of MoE models from NVMe, so models far larger than your memory run at a usable speed. It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ## How it works
 
 You download a 50 GB game, yet while you play it uses maybe 8 GB of RAM and 4 GB of VRAM. And the game still runs fine. The engine never holds the whole world in memory: it streams in what's about to appear and evicts what you've left behind. Games are predictable: the engine knows what's around the next corner just before you get there.
 
-A Mixture-of-Experts model is built in a way that fits this: it's split into many small experts, and each token uses only a few of them, so most of the model sits unused at any moment. The difference is that a model isn't predictable. It decides which experts it needs at the last moment, right before it uses them. TokenWing works that out two layers early, and reads them from the SSD into memory while the current layer computes.
+A Mixture-of-Experts model is built in a way that fits this: it's split into many small experts, and each token uses only a few of them, so most of the model sits unused at any moment. The difference is that a model decides which experts it needs at the last moment, right before it uses them. TokenWing works that out two layers early: it predicts the next layers' experts and reads them from the SSD into RAM and VRAM while the current layer computes, so the compute rarely waits on the disk.
 
-[See the whole pipeline →](docs/how-it-works.md)
+Your memory's size stops being the limit, but not its speed: your CPU and GPU still read every expert they use from RAM or VRAM.
+
+### This isn't magic
+
+With TokenWing you could technically run even a trillion-parameter model, if the math checks out with:
+
+- the active parameters per token;
+- how fast your SSD reads;
+- how much of the model your memory can already hold;
+- how many layers ahead the prefetcher looks, and how accurate it is.
+
+[Inside TokenWing](docs/how-it-works.md) covers the whole pipeline.
+
+<p align="center"><img src="https://raw.githubusercontent.com/runmyai/run-my-ai/main/docs/images/demo-ling.gif" alt="Ling 3.0 Flash running on a laptop with TokenWing" width="960" height="600"></p>
+
+<p align="center"><b>Ling 3.0 Flash on a laptop</b><br>A 124B model in MXFP4, a 70 GB file, on a laptop with a 12 GB graphics card and 32 GB of RAM.<br>~50 tokens per second decode, ~1,000 tokens per second prefill.</p>
 
 ## How to use it
 

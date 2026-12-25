@@ -5,6 +5,11 @@ import logging
 import os
 import pathlib
 import re
+import sys
+
+if __name__ == "__main__":
+    # started as a script, Python looks for modules in this folder first: look in the repository's folder instead
+    sys.path[0] = str(pathlib.Path(__file__).resolve().parent.parent)
 
 import requests
 import json
@@ -501,6 +506,6 @@ logger.info("\nRun the following commands to generate the vocab files for testin
 for model in models:
     name = model["name"]
 
-    print(f"python3 convert_hf_to_gguf.py models/tokenizers/{name}/ --outfile models/ggml-vocab-{name}.gguf --vocab-only") # noqa: NP100
+    print(f"python3 conversion/convert_hf_to_gguf.py models/tokenizers/{name}/ --outfile models/ggml-vocab-{name}.gguf --vocab-only") # noqa: NP100
 
 logger.info("\n")
